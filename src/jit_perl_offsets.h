@@ -57,6 +57,7 @@ STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(tainting)    == 1);
 #ifdef PERL_RC_STACK
 STATIC_ASSERT_DECL(sizeof(((PERL_SI *)0)->si_stack_nonrc_base) == 4);
 #endif
+STATIC_ASSERT_DECL(offsetof(XPVIV, xiv_u.xivu_iv) == offsetof(XPVNV, xiv_u.xivu_iv));
 
 /* Verified SvFLAGS read & write bitmasks */
 #define JIT_SV_READ_IV_MASK   (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)
@@ -69,9 +70,28 @@ STATIC_ASSERT_DECL(sizeof(((PERL_SI *)0)->si_stack_nonrc_base) == 4);
 #define JIT_SV_READ_NV_MASK   (SVf_NOK | SVf_ROK | SVs_GMG)
 #define JIT_SV_READ_NV_EXPECT (SVf_NOK)
 
-#define JIT_SV_WRITE_MASK      0xFFFFFFFFU
-#define JIT_SV_WRITE_IV_EXPECT (SVt_IV | SVf_IOK | SVp_IOK)
-#define JIT_SV_WRITE_NV_EXPECT (SVt_NV | SVf_NOK | SVp_NOK)
+#define JIT_SV_WRITE_MASK       0xFFFFFFFFU
+#define JIT_SV_WRITE_IV_EXPECT  (SVt_IV | SVf_IOK | SVp_IOK)
+#define JIT_SV_WRITE_NV_EXPECT  (SVt_NV | SVf_NOK | SVp_NOK)
+#define JIT_SV_WRITE_FLAGS_MASK (~((U32)SVTYPEMASK))
+#define JIT_SV_WRITE_IV_FLAGS   (SVf_IOK | SVp_IOK)
+#define JIT_SV_WRITE_NV_FLAGS   (SVf_NOK | SVp_NOK)
+
+PERL_STATIC_INLINE bool
+jit_sv_flags_writable_iv(U32 f)
+{
+    U32 svt = f & SVTYPEMASK;
+    return (f & JIT_SV_WRITE_FLAGS_MASK) == JIT_SV_WRITE_IV_FLAGS
+        && (svt == SVt_IV || svt == SVt_PVIV || svt == SVt_PVNV);
+}
+
+PERL_STATIC_INLINE bool
+jit_sv_flags_writable_nv(U32 f)
+{
+    U32 svt = f & SVTYPEMASK;
+    return (f & JIT_SV_WRITE_FLAGS_MASK) == JIT_SV_WRITE_NV_FLAGS
+        && (svt == SVt_NV || svt == SVt_PVNV);
+}
 
 /* Uniform SvANY C-side address helpers for ABI verification */
 #define JIT_C_SV_IV_PTR(sv) \
@@ -110,7 +130,7 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         goto cleanup;
     }
 
-    /* 2. SVt_PVIV dualvar ("42" + SvIV) */
+    /* 2. SVt_PVIV dualvar ("42" + SvIV), plus clean recycled SVt_PVIV / SVt_PVNV */
     sv_pviv = newSVpvs("42");
     if (SvIV(sv_pviv) != 42
         || SvTYPE(sv_pviv) != SVt_PVIV
@@ -119,6 +139,13 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         || (SvFLAGS(sv_pviv) & JIT_SV_READ_BOUND_IV_MASK) != JIT_SV_READ_BOUND_IV_EXPECT
         || (SvFLAGS(sv_pviv) & JIT_SV_WRITE_MASK) == JIT_SV_WRITE_IV_EXPECT) {
         err = "SVt_PVIV layout or flags mismatch";
+        ok = FALSE;
+        goto cleanup;
+    }
+    sv_setiv(sv_pviv, 7);
+    if (!jit_sv_flags_writable_iv(SvFLAGS(sv_pviv))
+        || JIT_C_SV_IV_PTR(sv_pviv) != (const void *)&SvIVX(sv_pviv)) {
+        err = "recycled SVt_PVIV write flags or offset mismatch";
         ok = FALSE;
         goto cleanup;
     }
@@ -133,7 +160,7 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         goto cleanup;
     }
 
-    /* 4. SVt_PVNV dualvar ("3.5" + SvNV) */
+    /* 4. SVt_PVNV dualvar ("3.5" + SvNV), plus clean recycled SVt_PVNV */
     sv_pvnv = newSVpvs("3.5");
     if (SvNV(sv_pvnv) != 3.5
         || SvTYPE(sv_pvnv) < SVt_PVNV
@@ -141,6 +168,13 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         || (SvFLAGS(sv_pvnv) & JIT_SV_READ_NV_MASK) != JIT_SV_READ_NV_EXPECT
         || (SvFLAGS(sv_pvnv) & JIT_SV_WRITE_MASK) == JIT_SV_WRITE_NV_EXPECT) {
         err = "SVt_PVNV layout or flags mismatch";
+        ok = FALSE;
+        goto cleanup;
+    }
+    sv_setnv(sv_pvnv, 2.5);
+    if (!jit_sv_flags_writable_nv(SvFLAGS(sv_pvnv))
+        || JIT_C_SV_NV_PTR(sv_pvnv) != (const void *)&SvNVX(sv_pvnv)) {
+        err = "recycled SVt_PVNV write flags or offset mismatch";
         ok = FALSE;
         goto cleanup;
     }

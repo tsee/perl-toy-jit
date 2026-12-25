@@ -39,14 +39,13 @@ if ($kind eq 'oneshot') {
         check_cpu_governor => 0,
         cpu_warnings       => 0,
     );
-    $bench->add_instances(
-        Dumbbench::Instance::PerlSub->new(
-            name => $spec->{name} // $script,
-            code => sub { $run->($setup) },
-        )
+    my $inst = Dumbbench::Instance::PerlSub->new(
+        name => $spec->{name} // $script,
+        code => sub { $run->($setup) },
     );
+    $inst->batch_fit({ batch_size => 1 });
+    $bench->add_instances($inst);
     $bench->run();
-    my ($inst) = $bench->instances();
     my $res    = $inst->result();
     $median_s  = $res->median();
     my $ci     = $res->ci();

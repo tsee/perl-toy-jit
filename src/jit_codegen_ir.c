@@ -584,10 +584,23 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         f_sv = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
 
         if (vi->flags & JIT_VAR_WRITTEN) {
-            U32 expect_f = (vi->entry_type == JT_F64)
-                           ? JIT_SV_WRITE_NV_EXPECT : JIT_SV_WRITE_IV_EXPECT;
+            U32 expect_flags = (vi->entry_type == JT_F64)
+                               ? JIT_SV_WRITE_NV_FLAGS : JIT_SV_WRITE_IV_FLAGS;
             ir_ref rc, exp_rc, if_rc;
-            if_f = ir_IF(ir_NE(f_sv, ir_CONST_U32(expect_f)));
+            ir_ref f_hi_ok, sv_t, type_ok;
+            f_hi_ok = ir_EQ(ir_AND_U32(f_sv, ir_CONST_U32(JIT_SV_WRITE_FLAGS_MASK)),
+                            ir_CONST_U32(expect_flags));
+            sv_t    = ir_AND_U32(f_sv, ir_CONST_U32(SVTYPEMASK));
+            if (vi->entry_type == JT_F64) {
+                type_ok = ir_OR_B(ir_EQ(sv_t, ir_CONST_U32(SVt_NV)),
+                                  ir_EQ(sv_t, ir_CONST_U32(SVt_PVNV)));
+            }
+            else {
+                type_ok = ir_OR_B(ir_EQ(sv_t, ir_CONST_U32(SVt_IV)),
+                                  ir_OR_B(ir_EQ(sv_t, ir_CONST_U32(SVt_PVIV)),
+                                          ir_EQ(sv_t, ir_CONST_U32(SVt_PVNV))));
+            }
+            if_f = ir_IF(ir_EQ(ir_AND_B(f_hi_ok, type_ok), ir_CONST_BOOL(0)));
             ir_IF_TRUE_cold(if_f);
             ir_END_list(bail_list);
             ir_IF_FALSE(if_f);

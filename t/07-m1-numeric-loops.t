@@ -327,4 +327,41 @@ PERL
     is($out, "50:0:55:1\n", 'Default lazy tiering compiles on 50th entry');
 }
 
+# 11. Recycled SVt_PVIV / SVt_PVNV pad lexicals after stringification
+{
+    my $bail0 = Perl::JIT::stats()->{entry_bailouts};
+    my $dis0  = Perl::JIT::stats()->{regions_disabled};
+    my $iv_sub = sub {
+        my ($n) = @_;
+        my ($a, $b, $c, $d) = (0, 0, 0, 0);
+        for (my $i = 0; $i < $n; $i++) {
+            $a += $i;
+            $b = $b + $i * 2;
+            $c -= $i;
+            $d = $d + 1;
+        }
+        return "$a:$b:$c:$d";
+    };
+    my $nv_sub = sub {
+        my ($n) = @_;
+        my $s = 0.0;
+        for (my $i = 0; $i < $n; $i++) {
+            $s += $i * 0.5;
+        }
+        return "$s";
+    };
+    my $got_iv = '';
+    my $got_nv = '';
+    for (1 .. 25) {
+        $got_iv = $iv_sub->(50);
+        $got_nv = $nv_sub->(50);
+    }
+    is($got_iv, '1225:2450:-1225:50', 'Recycled SVt_PVIV pad lexicals match stock Perl');
+    is($got_nv, '612.5', 'Recycled SVt_PVNV pad lexical matches stock Perl');
+    is(Perl::JIT::stats()->{entry_bailouts}, $bail0,
+        'Zero entry_bailouts on recycled SVt_PVIV/SVt_PVNV pad lexicals');
+    is(Perl::JIT::stats()->{regions_disabled}, $dis0,
+        'Zero regions_disabled on recycled SVt_PVIV/SVt_PVNV pad lexicals');
+}
+
 done_testing();

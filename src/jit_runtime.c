@@ -678,7 +678,7 @@ jit_enteriter_pop_2_clean_ivs(pTHX)
 void
 jit_sv_setiv_safe(pTHX_ SV *sv, IV val)
 {
-    if ((SvFLAGS(sv) & JIT_SV_WRITE_MASK) == JIT_SV_WRITE_IV_EXPECT) {
+    if (jit_sv_flags_writable_iv(SvFLAGS(sv))) {
         SvIV_set(sv, val);
     }
     else {
@@ -689,7 +689,7 @@ jit_sv_setiv_safe(pTHX_ SV *sv, IV val)
 void
 jit_sv_setnv_safe(pTHX_ SV *sv, NV val)
 {
-    if ((SvFLAGS(sv) & JIT_SV_WRITE_MASK) == JIT_SV_WRITE_NV_EXPECT) {
+    if (jit_sv_flags_writable_nv(SvFLAGS(sv))) {
         SvNV_set(sv, val);
     }
     else {
