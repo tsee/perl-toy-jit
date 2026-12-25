@@ -11,3 +11,7 @@ Revision history for Perl::JIT
     - M0.3: Vendor pinned dstogov/ir, wire minilua + gen_ir_fold_hash build in
       Makefile.PL, implement jit_codegen_ir.[ch] (Kernel 0A JMPENV croak and
       Kernel 0B Pattern A loop), and add t/01-jmpenv.t + t/02-pattern-a-smoke.t.
+    - M0.4: Add torture tests t/02-rc-stack-and-lifecycle.t through
+      t/06-arithmetic-edge-cases.t, harden jit_verify_perl_abi against
+      PERL_RC_STACK/SVpav_REAL mismatches, and add tools/run-hermetic-tests.pl;
+      verified across 5.44-thr, 5.44-rc-dbg, 5.44-nothr, 5.44-asan, and Valgrind.
