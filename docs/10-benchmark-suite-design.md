@@ -12,19 +12,20 @@
 Standard `Benchmark.pm` (`cmpthese`) is **not sufficient** for evaluating a JIT compiler: it reports unguarded means without uncertainty intervals, blends JIT compilation time into steady-state execution, and silently absorbs OS scheduling jitter and laptop thermal drift. This suite enforces six empirical rules:
 
 1. **Separate Cold/Compile Latency From Steady-State Throughput:**
-   * **Cold / Startup (`kind => "oneshot"`):** Measures fresh-process startup (`perl -MPerl::JIT -e 1`), cold-script overhead (`PERL_JIT_THRESHOLD=50` with 0 regions compiled), and single-region JIT compilation latency (budget: **< 2 ms** per loop/sub).
-   * **Steady-State (`kind => "steady"`):** Uses **`Dumbbench`** (`variability_measure => 'mad'`, `target_rel_precision => 0.01`, `initial_runs => 20`) to perform warmup, reject outliers via Median Absolute Deviation (MAD), and stop only when relative uncertainty converges. *(Falls back cleanly to a `Time::HiRes` median/MAD loop in M0.0 before `Dumbbench` is vendored.)*
-2. **Fresh Process Per Configuration + Interleaved A/B Blocks:**
+   * **Cold / Startup (`kind => "startup"` / `kind => "oneshot"`):** `startup` measures fresh-process startup (`perl -MPerl::JIT -e 1` vs `perl -e 1`) directly from `run-benchmarks.pl` without loading the benchmark harness inside the timed child; `oneshot` times the **first** `$run->($setup)` invocation directly (zero pre-timing warmup) for cold-script overhead (`PERL_JIT_THRESHOLD=50`, 0 regions compiled) and single-region JIT compilation latency (budget: **< 2 ms** per loop/sub).
+   * **Steady-State (`kind => "steady"`):** Uses **`Dumbbench` v6+** (`estimator => 'median'`, `target_rel_precision => 0.01`, `initial_runs => 20`, leaving `Dumbbench` v6's modern bootstrap CI and autocorrelation/multimodality diagnostics enabled) to perform warmup, reject outliers, and stop only when relative uncertainty converges. *(Falls back cleanly to a `Time::HiRes` median/MAD loop in M0.0 before `Dumbbench` is vendored.)*
+2. **Fresh Process Per Configuration, CPU Pinning & Interleaved A/B Blocks:**
    * Never benchmark stock Perl and `Perl::JIT` inside the same interpreter process (allocator fragmentation, SV arena warming, and `PL_sub_generation` mutations bias whichever runs second).
+   * Pin workers to a single P-core on Linux (`taskset -c 0` by default when `taskset` is present, configurable via `--pin-cpu`) to eliminate hybrid P/E-core scheduling jitter.
    * Run interleaved A/B blocks (`stock, jit` on odd blocks; `jit, stock` on even blocks) across `N >= 3` blocks to cancel thermal throttling and background load drift.
-3. **Mandatory Output Correctness Digest Before Timing:**
+3. **Mandatory Output Correctness Digest Before Recording Results:**
    * Every benchmark returns a deterministic result value (numeric sum, record count, or SHA-256 of rendered output). `bench/bench-worker.pl` hashes the result (`SHA-256`), and `bench/run-benchmarks.pl` **aborts immediately on any digest mismatch between `stock` and `jit`**. You can never accidentally record a speedup from a miscompilation.
 4. **Hermetic Environment & Offline Fixtures:**
    * Reuses Artifact 09's `%ENV` allowlist scrubbing, pinned Perl binaries, vendored `vendor/cpan/` offline mirror, and deterministic checked-in input fixtures (`bench/fixtures/`).
 5. **Memory, Arena & Deopt Telemetry Alongside Speed:**
    * Every run captures peak RSS (`VmHWM` / `max_rss_kb`) and `Perl::JIT::stats()` (compiled regions, executable arena bytes used, entry bailouts, mid-loop deopts, permanently disabled polymorphic regions).
 6. **Uncertainty-Aware Regression Gating (`bench/compare-results.pl`):**
-   * Reports per-benchmark speedup ratios with propagated 95% confidence bounds and per-tier **geometric means** (never arithmetic mean of ratios). Flags a regression only when a slowdown exceeds the threshold (default **3%**) *and* lies outside the `1.96 * rel_err` uncertainty band.
+   * Reports per-benchmark speedup ratios with log-scale 95% confidence bounds (`exp(log(r) +/- 1.96 * se_log)`, guaranteed positive) and per-tier **geometric means** (never arithmetic mean of ratios). Flags a regression only when a slowdown exceeds the threshold (default **3%**) *and* lies outside the log-ratio `1.96 * rel_err` uncertainty band.
 
 ---
 
@@ -69,7 +70,7 @@ All inputs are deterministic, checked-in files under `bench/fixtures/` and all m
 ### Tier E — Startup, Cold-Code & Anti-Regression Guardrails *(Mandatory on Every Milestone)*
 | Benchmark ID | Script (`bench/guardrails/`) | Workload | Hard Pass Ceiling |
 | :--- | :--- | :--- | :--- |
-| `e_cold_startup` | `e_startup.pl` (`oneshot`) | `perl -MPerl::JIT -e 1` vs `perl -e 1` (`BOOT:` ABI self-test + hooks) | **< +5 ms** absolute delta |
+| `e_cold_startup` | `e_startup.pl` (`startup`) | `perl -MPerl::JIT -e 1` vs `perl -e 1` (`BOOT:` ABI self-test + hooks) | **< +5 ms** absolute delta |
 | `e_cold_oneshot_loops` | `e_cold_loops.pl` (`oneshot`) | 200 distinct loops executed **once** each (`PERL_JIT_THRESHOLD=50` → 0 compiles) | **≤ 1.02×** of stock Perl |
 | `e_eval_churn` | `e_eval_churn.pl` | 2,000 `eval STRING` loops exercising `PL_opfreehook` & 32 MB arena cap | **≤ 1.05×** of stock Perl, bounded RSS |
 | `e_polymorphic_breaker` | `e_poly_breaker.pl` | Hot loop fed alternating int/string/tied scalars 10,000× | **≤ 1.05×** of stock Perl (`deopt_count` permanently restores `orig_ppaddr`) |
@@ -170,6 +171,7 @@ my $rel_prec     = 0.01;
 my $initial_runs = 20;
 my $json_out     = '';
 my $modes_str    = 'stock,jit';
+my $pin_cpu      = ($^O eq 'linux' && grep { -x "$_/taskset" } split(/:/, $ENV{PATH} // '')) ? 0 : -1;
 
 GetOptions(
     'perl=s'         => \$perl_bin,
@@ -180,8 +182,9 @@ GetOptions(
     'rel-prec=f'     => \$rel_prec,
     'initial-runs=i' => \$initial_runs,
     'modes=s'        => \$modes_str,
+    'pin-cpu=i'      => \$pin_cpu,
     'json-out=s'     => \$json_out,
-) or die "Usage: $0 [--perl BIN] [--local-lib DIR] [--tier A|B|C|D|E|all] [--threshold N] [--ab-blocks N] [--json-out FILE]\n";
+) or die "Usage: $0 [--perl BIN] [--local-lib DIR] [--tier A|B|C|D|E|all] [--threshold N] [--ab-blocks N] [--pin-cpu N] [--json-out FILE]\n";
 
 die "Perl binary not executable: $perl_bin\n" unless -x $perl_bin;
 
@@ -209,17 +212,27 @@ for my $block (1 .. $ab_blocks) {
     for my $bench (@selected) {
         my @order = ($block % 2 == 1) ? @modes : reverse(@modes);
         for my $mode (@order) {
-            my $sample = run_single_child(
-                perl_bin     => $perl_bin,
-                repo_root    => $repo_root,
-                local_lib    => $local_lib,
-                tmp_home     => $tmp_home,
-                bench        => $bench,
-                mode         => $mode,
-                threshold    => $threshold,
-                rel_prec     => $rel_prec,
-                initial_runs => $initial_runs,
-            );
+            my $sample = ($bench->{kind} // '') eq 'startup'
+                ? run_startup_child(
+                    perl_bin  => $perl_bin,
+                    repo_root => $repo_root,
+                    tmp_home  => $tmp_home,
+                    mode      => $mode,
+                    threshold => $threshold,
+                    pin_cpu   => $pin_cpu,
+                )
+                : run_single_child(
+                    perl_bin     => $perl_bin,
+                    repo_root    => $repo_root,
+                    local_lib    => $local_lib,
+                    tmp_home     => $tmp_home,
+                    bench        => $bench,
+                    mode         => $mode,
+                    threshold    => $threshold,
+                    rel_prec     => $rel_prec,
+                    initial_runs => $initial_runs,
+                    pin_cpu      => $pin_cpu,
+                );
             push @{ $by_id{$bench->{id}}{$mode} }, $sample;
         }
     }
@@ -247,15 +260,16 @@ for my $bench (@selected) {
     }
 
     my $speedup;
-    if ($agg{stock} && $agg{jit} && $agg{jit}{median_s} > 0) {
-        my $s_val = $agg{stock}{median_s} / $agg{jit}{median_s};
-        my $rel_a = $agg{stock}{median_s} > 0 ? ($agg{stock}{mad_s} / $agg{stock}{median_s}) : 0;
-        my $rel_b = $agg{jit}{median_s}   > 0 ? ($agg{jit}{mad_s}   / $agg{jit}{median_s})   : 0;
+    if ($agg{stock} && $agg{jit} && $agg{jit}{median_s} > 0 && $agg{stock}{median_s} > 0) {
+        my $s_val  = $agg{stock}{median_s} / $agg{jit}{median_s};
+        my $rel_a  = ($agg{stock}{err_s} // 0) / $agg{stock}{median_s};
+        my $rel_b  = ($agg{jit}{err_s}   // 0) / $agg{jit}{median_s};
+        my $se_log = sqrt($rel_a * $rel_a + $rel_b * $rel_b);
         $speedup = {
-            ratio     => $s_val,
-            rel_err   => sqrt($rel_a * $rel_a + $rel_b * $rel_b),
-            ci_low    => $s_val * (1 - 1.96 * sqrt($rel_a * $rel_a + $rel_b * $rel_b)),
-            ci_high   => $s_val * (1 + 1.96 * sqrt($rel_a * $rel_a + $rel_b * $rel_b)),
+            ratio   => $s_val,
+            rel_err => $se_log,
+            ci_low  => $s_val * exp(-1.96 * $se_log),
+            ci_high => $s_val * exp(+1.96 * $se_log),
         };
     }
 
@@ -328,6 +342,7 @@ sub run_single_child {
                '--kind',         ($bench->{kind} // 'steady'),
                '--rel-prec',     $args{rel_prec},
                '--initial-runs', $args{initial_runs};
+    unshift @cmd, ('taskset', '-c', "$args{pin_cpu}") if defined($args{pin_cpu}) && $args{pin_cpu} >= 0;
 
     my $out_file = File::Spec->catfile($args{tmp_home}, "worker-$$-$mode.json");
     my $err_file = File::Spec->catfile($args{tmp_home}, "worker-$$-$mode.err");
@@ -357,22 +372,73 @@ sub run_single_child {
     return $decoded;
 }
 
+sub run_startup_child {
+    my (%args) = @_;
+    my $perl   = $args{perl_bin};
+    my $mode   = $args{mode};
+    my $blib_l = File::Spec->catdir($args{repo_root}, 'blib', 'lib');
+    my $blib_a = File::Spec->catdir($args{repo_root}, 'blib', 'arch');
+    my @cmd    = ($perl, "-I$blib_l", "-I$blib_a");
+    push @cmd, '-MPerl::JIT' if $mode ne 'stock';
+    push @cmd, '-e', '1';
+    unshift @cmd, ('taskset', '-c', "$args{pin_cpu}") if defined($args{pin_cpu}) && $args{pin_cpu} >= 0;
+
+    my @samples;
+    for (1 .. 10) {
+        my $t0  = [gettimeofday()];
+        my $pid = fork();
+        die "fork failed: $!" unless defined $pid;
+        if ($pid == 0) {
+            open STDOUT, '>', '/dev/null';
+            open STDERR, '>', '/dev/null';
+            exec { $cmd[0] } @cmd or die "exec failed: $!";
+        }
+        waitpid($pid, 0);
+        die "Startup child failed ($mode)\n" if $? != 0;
+        push @samples, tv_interval($t0);
+    }
+    @samples = sort { $a <=> $b } @samples;
+    my $mid = int(@samples / 2);
+    my $med = (@samples % 2) ? $samples[$mid] : ($samples[$mid - 1] + $samples[$mid]) / 2.0;
+    my @dev = sort { $a <=> $b } map { abs($_ - $med) } @samples;
+    my $mad = (@dev % 2) ? $dev[$mid] : ($dev[$mid - 1] + $dev[$mid]) / 2.0;
+    return {
+        mode          => $mode,
+        output_digest => 'startup-ok',
+        median_s      => $med,
+        err_s         => 1.4826 * $mad / sqrt(scalar(@samples)),
+        samples       => scalar(@samples),
+        max_rss_kb    => 0,
+        jit_stats     => undef,
+    };
+}
+
 sub aggregate_blocks {
     my ($runs) = @_;
     my @meds = sort { $a <=> $b } map { $_->{median_s} } @$runs;
-    my $mid  = int(@meds / 2);
-    my $med  = (@meds % 2) ? $meds[$mid] : ($meds[$mid - 1] + $meds[$mid]) / 2.0;
+    my $n    = scalar(@meds);
+    my $mid  = int($n / 2);
+    my $med  = ($n % 2) ? $meds[$mid] : ($meds[$mid - 1] + $meds[$mid]) / 2.0;
 
-    my @devs = sort { $a <=> $b } map { abs($_ - $med) } @meds;
-    my $mad  = (@devs % 2) ? $devs[$mid] : ($devs[$mid - 1] + $devs[$mid]) / 2.0;
+    my @devs    = sort { $a <=> $b } map { abs($_ - $med) } @meds;
+    my $mad     = ($n % 2) ? $devs[$mid] : ($devs[$mid - 1] + $devs[$mid]) / 2.0;
+    my $between = ($n > 1) ? (1.4826 * $mad / sqrt($n)) : 0.0;
+    my $within2 = 0.0;
+    for my $r (@$runs) {
+        my $e = $r->{err_s} // 0.0;
+        $within2 += $e * $e;
+    }
+    my $within  = sqrt($within2) / $n;
+    my $err_s   = sqrt($between * $between + $within * $within);
+
     my $max_rss = 0;
     for my $r (@$runs) {
         $max_rss = $r->{max_rss_kb} if ($r->{max_rss_kb} // 0) > $max_rss;
     }
     return {
         median_s   => $med,
-        mad_s      => $mad,
-        blocks     => scalar(@$runs),
+        err_s      => $err_s,
+        blocks     => $n,
         max_rss_kb => $max_rss,
         jit_stats  => $runs->[-1]{jit_stats},
     };
@@ -380,9 +446,20 @@ sub aggregate_blocks {
 
 sub collect_metadata {
     my ($perl, $root) = @_;
-    my $git_sha = `git -C "$root" rev-parse --short HEAD 2>/dev/null` // 'unknown';
-    chomp $git_sha;
-    my $perl_info = `"$perl" -MConfig -e 'print join("|", \$], \$Config{archname}, (\$Config{usethreads}//"undef"), (eval { Internals::stack_refcounted() } // 0))'`;
+    my $git_sha = 'unknown';
+    if (open my $gfh, '-|', 'git', '-C', $root, 'rev-parse', '--short', 'HEAD') {
+        my $line = <$gfh>;
+        close $gfh;
+        if (defined $line && $? == 0) {
+            chomp $line;
+            $git_sha = $line;
+        }
+    }
+    open my $pfh, '-|', $perl, '-MConfig', '-e',
+        'print join("|", $], $Config{archname}, ($Config{usethreads}//"undef"), (eval { Internals::stack_refcounted() } // 0))'
+        or die "Failed to query $perl metadata: $!";
+    my $perl_info = <$pfh> // '';
+    close $pfh;
     chomp $perl_info;
     my ($ver, $arch, $thr, $rc) = split /\|/, $perl_info;
     return {
@@ -429,51 +506,57 @@ die "Failed to load benchmark $script: " . ($@ || $!) unless ref($spec) eq 'HASH
 my $setup = $spec->{setup} ? $spec->{setup}->() : undef;
 my $run   = $spec->{run}   or die "$script missing run coderef\n";
 
-# 1. Correctness digest before timing (also primes lazy-compiled JIT regions for steady mode)
-my $first_out = $run->($setup);
-my $digest    = sha256_hex(defined($first_out) ? "$first_out" : '<undef>');
-
-my ($median_s, $mad_s, $samples_n);
+my ($median_s, $err_s, $samples_n, $digest);
 if ($kind eq 'oneshot') {
-    my $t0 = [gettimeofday()];
+    my $t0  = [gettimeofday()];
     my $out = $run->($setup);
     $median_s  = tv_interval($t0);
-    $mad_s     = 0.0;
+    $err_s     = 0.0;
     $samples_n = 1;
-    die "Digest drift on oneshot\n" if sha256_hex(defined($out) ? "$out" : '<undef>') ne $digest;
-} elsif (eval { require Dumbbench; 1 }) {
-    my $bench = Dumbbench->new(
-        target_rel_precision => $rel_prec,
-        initial_runs         => $initial_runs,
-        variability_measure  => 'mad',
-    );
-    $bench->add_instances(
-        Dumbbench::Instance::PerlSub->new(
-            name => $spec->{name} // $script,
-            code => sub { $run->($setup) },
-        )
-    );
-    $bench->run();
-    my ($inst) = $bench->instances();
-    my $res    = $inst->result();
-    $median_s  = $res->raw_number();
-    $mad_s     = $res->raw_error()->[0] // 0.0;
-    $samples_n = scalar(@{ $inst->timings() });
+    $digest    = sha256_hex(defined($out) ? "$out" : '<undef>');
 } else {
-    # Zero-dependency fallback for M0.0 before Dumbbench is vendored
-    $run->($setup) for 1 .. 5; # warmup
-    my @t;
-    for (1 .. $initial_runs) {
-        my $t0 = [gettimeofday()];
-        $run->($setup);
-        push @t, tv_interval($t0);
+    # 1. Correctness digest before timing (also primes lazy-compiled JIT regions for steady mode)
+    my $first_out = $run->($setup);
+    $digest       = sha256_hex(defined($first_out) ? "$first_out" : '<undef>');
+
+    if (eval { require Dumbbench; 1 }) {
+        my $bench = Dumbbench->new(
+            target_rel_precision => $rel_prec,
+            initial_runs         => $initial_runs,
+            estimator            => 'median',
+        );
+        $bench->add_instances(
+            Dumbbench::Instance::PerlSub->new(
+                name => $spec->{name} // $script,
+                code => sub { $run->($setup) },
+            )
+        );
+        $bench->run();
+        my ($inst) = $bench->instances();
+        my $res    = $inst->result();
+        $median_s  = $res->can('median') ? $res->median() : $res->raw_number();
+        my $ci     = $res->can('ci') ? $res->ci() : undef;
+        $err_s     = ($ci && defined $ci->{ci_high} && defined $ci->{ci_low})
+                   ? (($ci->{ci_high} - $ci->{ci_low}) / (2.0 * 1.96))
+                   : ($res->raw_error()->[0] // 0.0);
+        $samples_n = $res->can('sample_count') ? $res->sample_count() : scalar(@{ $inst->timings() });
+    } else {
+        # Zero-dependency fallback for M0.0 before Dumbbench is vendored
+        $run->($setup) for 1 .. 5; # warmup
+        my @t;
+        for (1 .. $initial_runs) {
+            my $t0 = [gettimeofday()];
+            $run->($setup);
+            push @t, tv_interval($t0);
+        }
+        @t = sort { $a <=> $b } @t;
+        my $mid = int(@t / 2);
+        $median_s  = (@t % 2) ? $t[$mid] : ($t[$mid - 1] + $t[$mid]) / 2.0;
+        my @d      = sort { $a <=> $b } map { abs($_ - $median_s) } @t;
+        my $mad    = (@d % 2) ? $d[$mid] : ($d[$mid - 1] + $d[$mid]) / 2.0;
+        $err_s     = 1.4826 * $mad / sqrt(scalar(@t));
+        $samples_n = scalar(@t);
     }
-    @t = sort { $a <=> $b } @t;
-    my $mid = int(@t / 2);
-    $median_s = (@t % 2) ? $t[$mid] : ($t[$mid - 1] + $t[$mid]) / 2.0;
-    my @d = sort { $a <=> $b } map { abs($_ - $median_s) } @t;
-    $mad_s     = (@d % 2) ? $d[$mid] : ($d[$mid - 1] + $d[$mid]) / 2.0;
-    $samples_n = scalar(@t);
 }
 
 my $jit_stats = (eval { Perl::JIT->can('stats') }) ? Perl::JIT::stats() : undef;
@@ -482,7 +565,7 @@ print JSON::PP->new->canonical->encode({
     mode          => $mode,
     output_digest => $digest,
     median_s      => $median_s,
-    mad_s         => $mad_s,
+    err_s         => $err_s,
     samples       => $samples_n,
     max_rss_kb    => read_max_rss_kb(),
     jit_stats     => $jit_stats,
@@ -539,15 +622,16 @@ for my $c (@{ $cand->{benchmarks} }) {
     next unless $b_t && $c_t;
 
     my $speedup = $b_t / $c_t;
-    my $rel_err = (($b->{modes}{jit}{mad_s} // 0) / $b_t)
-                + (($c->{modes}{jit}{mad_s} // 0) / $c_t);
+    my $rel_a   = ($b->{modes}{jit}{err_s} // 0) / $b_t;
+    my $rel_b   = ($c->{modes}{jit}{err_s} // 0) / $c_t;
+    my $se_log  = sqrt($rel_a * $rel_a + $rel_b * $rel_b);
     push @{ $tier_ratios{ $c->{tier} } }, $speedup;
 
     my $status = 'OK';
-    if ($speedup < (1.0 - $max_regress) && (1.0 - $speedup) > (1.96 * $rel_err)) {
+    if ($speedup < (1.0 - $max_regress) && log($speedup) < -(1.96 * $se_log)) {
         $status = 'REGRESSION';
         $regressions++;
-    } elsif ($speedup > (1.0 + $max_regress) && ($speedup - 1.0) > (1.96 * $rel_err)) {
+    } elsif ($speedup > (1.0 + $max_regress) && log($speedup) > (1.96 * $se_log)) {
         $status = 'FASTER';
     }
 

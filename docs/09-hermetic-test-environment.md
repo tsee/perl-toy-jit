@@ -91,7 +91,7 @@ Before spawning any child build or test process, `tools/run-hermetic-tests.pl`:
 3. **Stages Sources & Installs Dependencies Offline Per Target:**
    * Copies repository sources via core `File::Find` + `File::Copy` (excluding `.git/`, `blib/`, `_build/`, `local-*`, `Makefile`, `MYMETA.*`) into `<tmp>/<target>/src/`.
    * Runs `Makefile.PL`, `make -jN`, and `make test` directly against `$perl_bin`.
-   * When `vendor/cpan/cache` is populated, runs vendored `vendor/cpan/bin/cpanm --offline --mirror file://<cache> --mirror-only --local-lib-contained <local_lib> --installdeps` with zero network fallback.
+   * When `vendor/cpan/cache` is populated, runs vendored `vendor/cpan/bin/cpanm --offline --mirror file://<cache> --mirror-only --local-lib-contained <local_lib> --installdeps <vendor_cpan_dir>` with zero network fallback.
 4. **Enforces Process-Group Timeouts & `STDERR` Diagnostic Scanning:**
    * Forks every child into its own POSIX process group (`setpgid(0, 0)`). On timeout, sends `SIGTERM`, waits 2 seconds, and sends `SIGKILL` to `-$pid` (preventing orphaned `make`/test trees).
    * Captures `STDOUT` and `STDERR` to per-step log files and scans `STDERR` for fatal VM/sanitizer diagnostics (`Assertion .* failed`, `panic:`, `Attempt to free unreferenced scalar`, `AddressSanitizer`, `UndefinedBehaviorSanitizer`, `stack_not_refcounted`, `Bizarre copy`)—failing the step even if the child exited `0`.
@@ -143,15 +143,17 @@ GetOptions(
 # 1. Verify cryptographic digests of vendored CPAN cache before staging anything
 verify_vendor_checksums(File::Spec->catdir($repo_root, 'vendor', 'cpan'));
 
-my $base_tmp   = tempdir('perljit-hermetic-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+my $base_tmp    = tempdir('perljit-hermetic-XXXXXX', TMPDIR => 1, CLEANUP => 1);
 my @results;
-my $overall_ok = 1;
+my $overall_ok  = 1;
+my $ran_targets = 0;
 
 for my $perl_bin (@targets) {
     if (! -x $perl_bin) {
         push @results, { perl => $perl_bin, status => 'SKIPPED', reason => 'not executable' };
         next;
     }
+    $ran_targets++;
 
     my $label     = sanitize_label($perl_bin);
     my $work      = File::Spec->catdir($base_tmp, $label);
@@ -163,11 +165,12 @@ for my $perl_bin (@targets) {
 
     stage_repo_tree($repo_root, $src);
 
-    my %clean_env = build_clean_env($perl_bin, $home, $threshold);
-    my $cache_dir = File::Spec->catdir($src, 'vendor', 'cpan', 'cache');
-    my $cpanm_bin = File::Spec->catfile($src, 'vendor', 'cpan', 'bin', 'cpanm');
-    my $cpanfile  = File::Spec->catfile($src, 'vendor', 'cpan', 'cpanfile');
-    my $ll_lib    = File::Spec->catdir($local_lib, 'lib', 'perl5');
+    my %clean_env      = build_clean_env($perl_bin, $home, $threshold);
+    my $vendor_cpan_dir = File::Spec->catdir($src, 'vendor', 'cpan');
+    my $cache_dir      = File::Spec->catdir($vendor_cpan_dir, 'cache');
+    my $cpanm_bin      = File::Spec->catfile($vendor_cpan_dir, 'bin', 'cpanm');
+    my $cpanfile       = File::Spec->catfile($vendor_cpan_dir, 'cpanfile');
+    my $ll_lib         = File::Spec->catdir($local_lib, 'lib', 'perl5');
 
     my @commands = (
         [ 'configure', $perl_bin, 'Makefile.PL' ],
@@ -182,15 +185,14 @@ for my $perl_bin (@targets) {
             '--offline', '--notest', '--no-man-pages',
             '--mirror', "file://$cache_dir", '--mirror-only',
             '--local-lib-contained', $local_lib,
-            '--cpanfile', $cpanfile, '--installdeps', $src,
+            '--installdeps', $vendor_cpan_dir,
         ];
     }
 
     if ($run_parity) {
-        my @inc = (-d $ll_lib) ? ("-I$ll_lib") : ();
         push @commands, [
             'parity_corpus',
-            $perl_bin, @inc, '-Mblib',
+            $perl_bin, '-Mblib',
             File::Spec->catfile('tools', 'run-cpan-corpus.pl'),
             '--perl',      $perl_bin,
             '--local-lib', $local_lib,
@@ -206,6 +208,9 @@ for my $perl_bin (@targets) {
 
     for my $cmd (@commands) {
         my ($step, @argv) = @$cmd;
+        if ($step eq 'parity_corpus' && -d $ll_lib) {
+            splice(@argv, 1, 0, "-I$ll_lib");
+        }
         my $step_res = run_in_pgrp($src, \%clean_env, $timeout_sec, $log_dir, $step, @argv);
         push @{ $res->{steps} }, { step => $step, %$step_res };
         if (!$step_res->{ok}) {
@@ -219,6 +224,8 @@ for my $perl_bin (@targets) {
     push @results, $res;
     say sprintf("[%s] %s", $res->{status}, $perl_bin);
 }
+
+$overall_ok = 0 if $ran_targets == 0;
 
 if ($json_out) {
     open my $fh, '>', $json_out or die "Cannot write $json_out: $!";
@@ -349,6 +356,7 @@ sub run_in_pgrp {
         %ENV = %$env_ref;
         exec { $argv[0] } @argv or die "exec @argv failed: $!";
     }
+    eval { setpgid($pid, $pid) }; # close fork/setpgid race before alarm()
 
     my $timed_out = 0;
     local $SIG{ALRM} = sub {
@@ -441,6 +449,11 @@ for my $entry (@$corpus) {
     die "No extracted directory for $tarball\n" unless $unpacked;
     chdir $unpacked or die "chdir $unpacked: $!";
 
+    if (-f 'Makefile.PL') {
+        system($perl_bin, 'Makefile.PL') == 0 or die "Makefile.PL failed in $unpacked\n";
+        system('make') == 0                    or die "make failed in $unpacked\n";
+    }
+
     my @tests = @{ $entry->{tests} // [] };
     @tests = sort glob('t/*.t') unless @tests;
 
@@ -450,8 +463,10 @@ for my $entry (@$corpus) {
     my $parity = (
         $base->{passed} == $jit->{passed}
         && $base->{failed} == $jit->{failed}
-        && $base->{exit_nonzero} == $jit->{exit_nonzero}
+        && $base->{parse_errors} == $jit->{parse_errors}
         && $jit->{failed} == 0
+        && $jit->{parse_errors} == 0
+        && $jit->{exit_nonzero} == 0
     );
     $all_match = 0 unless $parity;
 
@@ -479,6 +494,8 @@ sub run_tap_pass {
     local $ENV{PERL_JIT_THRESHOLD} = "$thresh";
 
     my @switches = ("-I$blib_l", "-I$blib_a");
+    push @switches, '-Iblib/lib', '-Iblib/arch' if -d 'blib';
+    push @switches, '-Ilib' if -d 'lib';
     unshift @switches, "-I$ll" if -d $ll;
     push @switches, '-MPerl::JIT' if $enable_jit;
 
@@ -492,6 +509,7 @@ sub run_tap_pass {
         passed       => scalar($agg->passed),
         failed       => scalar($agg->failed),
         skipped      => scalar($agg->skipped),
+        parse_errors => scalar($agg->parse_errors),
         exit_nonzero => scalar($agg->exit),
     };
 }

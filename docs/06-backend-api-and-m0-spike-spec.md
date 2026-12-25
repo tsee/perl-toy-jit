@@ -17,7 +17,7 @@
 
 ---
 
-## 2. `jit_perl_offsets.h` — `MULTIPLICITY`-Agnostic Bridge & Compile-Time `_Static_assert`s
+## 2. `jit_perl_offsets.h` — `MULTIPLICITY`-Agnostic Bridge & Compile-Time `STATIC_ASSERT_DECL`s
 
 ```c
 /* src/jit_perl_offsets.h — compiled directly against target perl.h */
@@ -37,15 +37,16 @@
 #define JIT_OFF_XPVNV_NV    offsetof(XPVNV, xnv_u.xnv_nv)
 
 /* Exact field-width compile-time assertions (prevents silent over-reads like U32 on bool PL_tainting!) */
-_Static_assert(sizeof(((SV *)0)->sv_flags)  == 4, "sv_flags must be 32-bit");
-_Static_assert(sizeof(((SV *)0)->sv_refcnt) == 4, "sv_refcnt must be 32-bit");
-_Static_assert(sizeof(void *)               == 8, "64-bit pointers required");
-_Static_assert(sizeof(PL_perldb)            == 4, "PL_perldb must be 32-bit U32");
-_Static_assert(sizeof(PL_sig_pending)       == 4, "PL_sig_pending must be 32-bit int");
-_Static_assert(sizeof(PL_tmps_ix)           == 8, "PL_tmps_ix must be 64-bit SSize_t");
-_Static_assert(sizeof(PL_tmps_floor)        == 8, "PL_tmps_floor must be 64-bit SSize_t");
+STATIC_ASSERT_DECL(sizeof(((SV *)0)->sv_flags)  == 4);
+STATIC_ASSERT_DECL(sizeof(((SV *)0)->sv_refcnt) == 4);
+STATIC_ASSERT_DECL(sizeof(void *)               == 8);
+STATIC_ASSERT_DECL(sizeof(PL_perldb)            == 4);
+STATIC_ASSERT_DECL(sizeof(PL_sig_pending)       == 4);
+STATIC_ASSERT_DECL(sizeof(Stack_off_t)          == 4 || sizeof(Stack_off_t) == 8);
+STATIC_ASSERT_DECL(sizeof(PL_tmps_ix)           == 8);
+STATIC_ASSERT_DECL(sizeof(PL_tmps_floor)        == 8);
 #ifndef NO_TAINT_SUPPORT
-_Static_assert(sizeof(PL_tainting)          == 1, "PL_tainting must be 8-bit bool");
+STATIC_ASSERT_DECL(sizeof(PL_tainting)          == 1);
 #endif
 
 /* MULTIPLICITY-agnostic interpreter field addressing for dstogov/ir lowering */
@@ -90,7 +91,7 @@ bb_check_rc:
   sp      = LOAD_PTR  JIT_PL_FIELD_ADDR(thx, stack_sp)
   sbase   = LOAD_PTR  JIT_PL_FIELD_ADDR(thx, stack_base)
   mptr    = LOAD_PTR  JIT_PL_FIELD_ADDR(thx, markstack_ptr)
-  mark    = LOAD_I32  [mptr]
+  mark    = SEXT_I64(LOAD_Stack_off_t [mptr])                 ; 4-byte I32 (SEXT to I64) or 8-byte SSize_t
   BR((sp - (sbase + mark * 8)) != 16, bb_entry_bail, bb_peek_bounds)
 
 bb_peek_bounds:
@@ -99,22 +100,23 @@ bb_peek_bounds:
   curpad  = LOAD_PTR  JIT_PL_FIELD_ADDR(thx, curpad)
   sv_sum  = LOAD_PTR  [curpad + padix($sum) * 8]
 
-  ; 3. Verified SvFLAGS + SvREFCNT == 1 aliasing guard (allows const READONLY & CoW dualvar reads!)
-  GUARD_SV_IV(sv_lo, bb_entry_bail)                           ; (flags & READ_IV_MASK) == SVf_IOK
-  GUARD_SV_IV(sv_hi, bb_entry_bail)
-  GUARD_SV_WRITABLE_IV(sv_sum, bb_entry_bail)                 ; (flags & WRITE_MASK) == (SVt_IV|SVf_IOK|SVp_IOK)
-  BR(LOAD_U32([sv_sum + JIT_OFF_SV_REFCNT]) != 1, bb_entry_bail, bb_unbox)
+  ; 3. Verified SvFLAGS + SvREFCNT aliasing guard (allows const READONLY & CoW PVIV dualvar reads!)
+  GUARD_SV_BOUND_IV(sv_lo, bb_entry_bail)                     ; (flags & READ_BOUND_IV_MASK) == SVf_IOK
+  GUARD_SV_BOUND_IV(sv_hi, bb_entry_bail)
+  GUARD_SV_WRITABLE_IV(sv_sum, bb_entry_bail)                 ; flags == (SVt_IV|SVf_IOK|SVp_IOK)
+  ; Under PERL_RC_STACK: allow rc == 1 + (sv_lo == sv_sum) + (sv_hi == sv_sum) pre-pop
+  BR(LOAD_U32([sv_sum + JIT_OFF_SV_REFCNT]) != expected_rc, bb_entry_bail, bb_unbox)
 
 bb_unbox:
-  ; 4. Uniform SvANY unboxing (valid for SVt_IV, SVt_PVIV, SVt_PVNV!) + guard hi < IV_MAX
+  ; 4. Uniform SvANY unboxing (valid for SVt_IV, SVt_PVIV, SVt_PVNV!) + guard range bounds
   lo      = UNBOX_IV  sv_lo                                   ; [sv_lo->sv_any + JIT_OFF_XPVIV_IV]
   hi      = UNBOX_IV  sv_hi
-  BR(CMP_I64_EQ(hi, IV_MAX), bb_entry_bail, bb_pop_and_go)    ; matches pp_enteriter LAZYSV fallback!
+  BR(lo <= IV_MIN + 1024 || hi <= IV_MIN + 1024 || hi == IV_MAX, bb_entry_bail, bb_pop_and_go)
 
 bb_pop_and_go:
-  sum0    = UNBOX_IV  sv_sum                                  ; uniform SvANY load
-  ; 5. All guards passed -> POPMARK + pop 2 clean guarded non-ROK IVs (#ifdef PERL_RC_STACK safe)
+  ; 5. All guards passed -> POPMARK + pop 2 clean guarded non-ROK/non-OBJECT/non-RMG IVs (#ifdef PERL_RC_STACK safe)
   CALL_HELPER(jit_enteriter_pop_2_clean_ivs, thx)
+  sum0    = UNBOX_IV  sv_sum                                  ; uniform SvANY load (after pop as defense-in-depth)
   BR(CMP_I64_LE(lo, hi), bb_loop, bb_exit_unchanged)
 
 bb_loop:
@@ -134,21 +136,12 @@ bb_inc:
   JMP(bb_loop)
 
 bb_exit_ok:
-  ; 7. Single uniform SvANY store outside loop -> THEN cold FREETMPS with updated PL_curcop
+  ; 7. Single uniform SvANY store outside loop
   STORE_SV_IV(sv_sum, sum_next)                               ; [sv_sum->sv_any + JIT_OFF_XPVIV_IV] = sum_next
   JMP(bb_exit_unchanged)
 
 bb_exit_unchanged:
-  t_ix    = LOAD_I64  JIT_PL_FIELD_ADDR(thx, tmps_ix)
-  t_fl    = LOAD_I64  JIT_PL_FIELD_ADDR(thx, tmps_floor)
-  BR(CMP_I64_GT(t_ix, t_fl), bb_exit_freetmps, bb_ret_ok)
-
-bb_exit_freetmps:                                             ; cold: sets PL_curcop/PL_op then Perl_free_tmps
-  CALL_HELPER(jit_exit_free_tmps, thx, CONST_ADDR(reg))
-  JMP(bb_ret_ok)
-
-bb_ret_ok:
-  RET_OP(CONST_ADDR(reg->exit_op))                            ; op_next after OP_LEAVELOOP
+  RET_OP(CONST_ADDR(reg->exit_op))                            ; op_next after OP_LEAVELOOP (no FREETMPS!)
 
 bb_entry_bail_raw:                                            ; cold: threads/debugger/taint -> no counter write!
   op = CALL_HELPER(CONST_ADDR(reg->orig_ppaddr), thx)
@@ -182,11 +175,11 @@ perl5-jit-xs/
 ├── Makefile.PL                      # Detects Perl version, PERL_RC_STACK, MULTIPLICITY, arch, ASan
 ├── lib/Perl/JIT.pm                  # Minimal XS loader, PERL_JIT_THRESHOLD, disable()
 ├── src/
-│   ├── JIT.xs                       # BOOT ABI check, PL_rpeep + PL_opfreehook, CLONE, call_atexit
-│   ├── jit_perl_offsets.h           # offsetof(), _Static_assert widths, JIT_PL_FIELD_ADDR, ABI self-test
+│   ├── JIT.xs                       # BOOT ABI check, PL_rpeepp + PL_opfreehook, CLONE, call_atexit
+│   ├── jit_perl_offsets.h           # offsetof(), STATIC_ASSERT_DECL widths, JIT_PL_FIELD_ADDR, ABI self-test
 │   ├── jit_runtime.h / .c           # JitRegion table + opfree eviction, 32 MB capped bump arena,
 │   │                                # jit_profile_trampoline, jit_entry_bailout (deopt_count),
-│   │                                # jit_enteriter_pop_2_clean_ivs, jit_exit_free_tmps,
+│   │                                # jit_enteriter_pop_2_clean_ivs,
 │   │                                # jit_deopt_materialize (OPf_STACKED + CXt_LOOP_LAZYIV + ASYNC_CHECK)
 │   └── jit_codegen_ir.c             # dstogov/ir lowering (ARM64 W^X safe unprotect/emit/flush/protect)
 ├── vendor/
@@ -205,8 +198,8 @@ perl5-jit-xs/
 ```
 
 ### 4.2 Strictly Gated M0 Steps
-1. **M0.1 — XS Harness & ABI Self-Test (`t/00-abi-offsets.t`):** Chain `PL_rpeep` + `PL_opfreehook`, add `CLONE` + `Perl_call_atexit` teardown, verify `jit_verify_perl_abi(aTHX)` and `_Static_assert`s across classic threaded, `-DPERL_RC_STACK -DDEBUGGING`, and `!MULTIPLICITY`.
-2. **M0.2 — Runtime Safety Layer (`jit_runtime.c`):** Implement `JitRegion` hash table + `PL_opfreehook` eviction, 32 MB capped bump arena (ARM64 W^X Rule W-1), `jit_profile_trampoline`, `jit_entry_bailout`, `jit_enteriter_pop_2_clean_ivs`, `jit_exit_free_tmps`, `jit_sv_setiv_safe`/`jit_sv_setnv_safe`, and `jit_deopt_materialize`.
+1. **M0.1 — XS Harness & ABI Self-Test (`t/00-abi-offsets.t`):** Chain `PL_rpeepp` + `PL_opfreehook`, add `CLONE` + `Perl_call_atexit` teardown, verify `jit_verify_perl_abi(aTHX)` and `STATIC_ASSERT_DECL`s across classic threaded, `-DPERL_RC_STACK -DDEBUGGING`, and `!MULTIPLICITY`.
+2. **M0.2 — Runtime Safety Layer (`jit_runtime.c`):** Implement `JitRegion` hash table + `PL_opfreehook` eviction, 32 MB capped bump arena (ARM64 W^X Rule W-1), `jit_profile_trampoline`, `jit_entry_bailout`, `jit_enteriter_pop_2_clean_ivs`, `jit_sv_setiv_safe`/`jit_sv_setnv_safe`, and `jit_deopt_materialize`.
 3. **M0.3 — `dstogov/ir` Smoke Kernels (`jit_codegen_ir.c`):** Vendor pinned `dstogov/ir` (generating OS-exact `ir_emit_*.h` via vendored `minilua.c`) and implement **Kernel 0A** (`JMPENV` croak after register update + `FLUSH_DIRTY_STATE`) and **Kernel 0B** (Pattern A loop following §3 directly via `entry_op->op_ppaddr = code_fn`). *(Invoke Plan B `vnmakarov/mir` ONLY if `dstogov/ir` hits an unresolvable build/W^X blocker.)*
 4. **M0.4 — Torture-Test Gate (`t/00`–`t/06`):** 100% pass across classic threaded, `-DPERL_RC_STACK -DDEBUGGING`, `!MULTIPLICITY`, and ASan/Valgrind.
 5. **M0.5 — `Dumbbench` Gate & Macro-Benchmark Seed:** Verify **≥5× speedup** on Kernel 0B at `$n = 100_000` and **< 2 ms** compile latency; record baseline numbers on `bench/macro_baseline.pl` to guide M2/M3.
