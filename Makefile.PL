@@ -54,7 +54,7 @@ WriteMakefile(
     XS               => { 'src/JIT.xs' => 'JIT.c' },
     OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
     INC              => '-Isrc -Ivendor/ir',
-    DEFINE           => "-D$ir_target -DPERL_JIT_HAVE_CODEGEN",
+    DEFINE           => "-D$ir_target",
     LIBS             => ['-lm'],
     clean            => {
         FILES => join(' ',

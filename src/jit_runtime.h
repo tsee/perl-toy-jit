@@ -123,7 +123,7 @@ void jit_sv_setnv_safe(pTHX_ SV *sv, NV val);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 
-/* Compiler hook implemented by jit_codegen_ir.c (or stubbed in M0.2) */
+/* Compiler hooks implemented by jit_codegen_ir.c */
 JitRegion *jit_compile_entry(pTHX_ JitEntry *entry);
 void       jit_codegen_atexit(void);
 

@@ -804,18 +804,3 @@ jit_helper_croak(pTHX_ const char *msg)
 {
     Perl_croak(aTHX_ "%s", msg ? msg : "Perl::JIT croak");
 }
-
-#ifndef PERL_JIT_HAVE_CODEGEN
-JitRegion *
-jit_compile_entry(pTHX_ JitEntry *entry)
-{
-    PERL_UNUSED_CONTEXT;
-    PERL_UNUSED_ARG(entry);
-    return NULL;
-}
-
-void
-jit_codegen_atexit(void)
-{
-}
-#endif
