@@ -1,0 +1,60 @@
+# AGENTS.md — Perl 5 XS JIT Compiler (`Perl::JIT`)
+
+For general development practices, see ../AGENTS.md as well.
+
+---
+
+## 1. Mission & Non-Negotiable Architecture
+
+We are building an **incremental, CPAN-compatible JIT compiler for Perl 5** shipped as a **pure-C XS module** (no fork of `Perl/perl5`).
+
+* **No core fork & direct `op_ppaddr` dispatch:** Use `PL_rpeep` **only** to attach `jit_profile_trampoline` to candidate entry ops; compile lazily at runtime (`PERL_JIT_THRESHOLD`, default `50` in M1, `1` in M0/tests) and hot-swap **`entry_op->op_ppaddr = compiled_code_fn`** directly (`OP* (*)(pTHX)` — zero hot-path hash-table lookup). Keep `op_type`, flags, child links, and the original optree untouched for deoptimization, `B::*`, and `Perl::JIT::disable()`.
+* **Decoupled middle-end + single pure-C backend:** Lower post-peephole optrees into our small CFG-SSA **Perl-IR** (`docs/05-perl-ir-deopt-and-jmpenv-protocol.md`), then lower to **`dstogov/ir`** (sole M0 backend; compile vendored `vendor/ir/dynasm/minilua.c` with Perl's C compiler at build time to generate the OS/ABI-specific `ir_emit_x86.h` / `ir_emit_aarch64.h` — see `docs/08-m0-implementation-playbook.md`; `vnmakarov/mir` is Plan B *only* if blocked in M0.3). **Do NOT roll a custom assembler or register allocator.**
+* **Full CI build matrix (mandatory on every milestone):**
+  1. Stock Perl 5.44 (classic non-RC stack, threaded `MULTIPLICITY`),
+  2. `-DPERL_RC_STACK -DDEBUGGING` Perl build,
+  3. Non-threaded (`!MULTIPLICITY`) Perl build,
+  4. AddressSanitizer / Valgrind.
+* **Benchmark-gated discipline:** Gate every milestone with `Dumbbench`. Seed a real-world macro-benchmark suite (`bench/macro_baseline.pl`: pure-Perl JSON decode, blessed-hash `Moo` accessors, tree walk) at M0.5 so M2–M3 target real Perl bottlenecks, not just numeric loops.
+
+---
+
+## 2. Hard Correctness Invariants (Empirically Verified Against `CORE/*.h` — Never Violate)
+
+1. **Uniform `SvANY` Access & Verified `SvFLAGS` Bitmasks (`docs/05 §3`):**
+   * **NEVER** access `sv->sv_u.svu_iv` directly. ALL `IV`/`NV` reads and inline writes use **`SvANY(sv) + JIT_OFF_XPVIV_IV`** and **`SvANY(sv) + JIT_OFF_XPVNV_NV`** (valid uniformly across `SVt_IV`, `SVt_PVIV`, `SVt_NV`, `SVt_PVNV`, `SVt_PVMG`).
+   * **Read masks (NEVER include `SVf_THINKFIRST` or `SVf_AMAGIC`!):**
+     * Signed IV: `(SvFLAGS(sv) & (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)) == SVf_IOK` (permits `const` `READONLY|PROTECT` and CoW dualvars; rejects `SVp_IOK`-only truncated floats like `1.5`, `UV`, `ROK`/overloaded objects, and get-magic).
+     * Float NV: `(SvFLAGS(sv) & (SVf_NOK | SVf_ROK | SVs_GMG)) == SVf_NOK`.
+   * **Fast in-place write masks:** `(SvFLAGS(sv) & (SVTYPEMASK | SVf_OK | SVf_IVisUV | SVf_OOK | SVf_THINKFIRST | SVs_GMG | SVs_SMG)) == (SVt_IV | SVf_IOK | SVp_IOK)` (or `SVt_NV | SVf_NOK | SVp_NOK`), PLUS **`SvREFCNT(sv) == 1`** on every written `PAD_PRIVATE_LEXICAL` (proves zero inter-pad or external `\$var` aliasing). Otherwise call `jit_sv_setiv_safe` / `jit_sv_setnv_safe`.
+2. **Prologue Guards, Exact Field Widths & `!MULTIPLICITY` (`docs/05 §2`, `docs/06 §2`):**
+   * Check `PL_perldb == 0` (`U32`), `PL_tainting == 0` (**1-byte `U8`**, `#ifndef NO_TAINT_SUPPORT`), `jit_disabled_threads == 0` (`U32`), and (under `#ifdef PERL_RC_STACK`) `AvREAL(PL_curstack) && PL_curstackinfo->si_stack_nonrc_base == 0`. On failure, branch to `bb_entry_bail_raw` (NO `deopt_count` write!) → `orig_ppaddr(aTHX)`.
+   * Address interpreter fields via `JIT_PL_FIELD_ADDR(thx, field)` (`[thx + offset]` under `MULTIPLICITY`, `[&PL_field]` under `!MULTIPLICITY`). Enforce `_Static_assert` on all field widths and run `jit_verify_perl_abi(aTHX)` in `BOOT:` (fail closed on mismatch).
+   * Missing entry in Phase-A lookup must `Perl_croak`—never silently return `PL_op->op_next`.
+3. **Pattern A (`OP_ENTERITER`) Strict Whitelist & Peek-Before-Pop Stack Contract (`docs/04 §2`, `docs/06 §3`):**
+   * Strict opcode/flag whitelist only (reject unknown ops/flags such as `OP_PUSHDEFER`, `OP_ENTERTRYCATCH`, `OPpPAD_STATE`).
+   * Verify `OPf_STACKED` + exact `op_private == OPpLVAL_INTRO` (loop-scoped `my $i`, rejecting `OPpOUR_INTRO`/`OPpITER_REVERSED`/`OPpITER_DEF`), `op_targ != 0`, range child tree with live `OP_PUSHMARK` and 2 bound subtrees (not `OP_PADAV`/`OP_RV2AV`), and zero writes/`\$i` to `$i` in the body.
+   * Peek `(PL_stack_sp - (PL_stack_base + TOPMARK)) == 2`, peek `sv_lo`/`sv_hi`, guard `SVf_IOK`, unbox, and **guard `hi < IV_MAX`** (prevents `lazyiv.cur = cur_i + 1` signed wraparound) BEFORE popping. On failure, call `jit_entry_bailout` (`deopt_count` breaker → restore `orig_ppaddr` at threshold 16) with stack/markstack untouched.
+   * Only after all entry guards pass, call `jit_enteriter_pop_2_clean_ivs(aTHX)` (`POPMARK` + `#ifdef PERL_RC_STACK`-safe pop of 2 clean non-ROK IVs).
+4. **Exact 6-Step Deoptimization & `FREETMPS` (`docs/05 §4`):**
+   * Centralize ALL deoptimization in plain-C `jit_deopt_materialize`.
+   * Order: (1) restore `PL_curcop`; (2) set `PL_op = (OP*)snap->loop_op` and rebuild `CXt_LOOP_LAZYIV | CXp_FOR_PAD` via `cx_pushblock` + **`PL_curpad[loop_iter_padix] = newSViv(cur_i)`** (fresh refcnt=1 so `Perl_cx_poploop` never UAFs `itersave`!) + `cx_pushloop_for` + `lazyiv.cur = cur_i + 1` BEFORE pushing expression operands; (3) materialize dirty pad slots; (4) push mid-expression stack operands (**`DEOPT_DEST_STACK_PAD_SV`** for `OPf_STACKED` LHS!); (5) call `PERL_ASYNC_CHECK()` directly if `snap->check_signals` (handles single-stmt Pattern C `ex-nextstate`); (6) return `snap->resume_op`.
+   * Check `PL_sig_pending` (`I32`) at the **top of `bb_loop` before any body mutation**.
+   * On normal loop exit, flush dirty accumulators **FIRST**, then emit cold `if (PL_tmps_ix > PL_tmps_floor)` (`I64`) calling `jit_exit_free_tmps` (updates `PL_curcop`/`PL_op` then `Perl_free_tmps`).
+5. **Perl Arithmetic & Loop-Local `my` Rules (`docs/04 §2`):**
+   * Separate `OP_ADD` (`ADD_I64_OVF`) from `use integer` `OP_I_ADD` (`ADD_I64_WRAP`); `OP_DIVIDE` is always `NV`; guard `OP_I_DIVIDE`/`OP_I_MODULO` against `b == 0 || (a == IV_MIN && b == -1)` (`SIGFPE`); never lower `OP_MODULO` to C `%`; preserve `NaN` ordering in `CMP_F64`.
+   * Allow loop-body `my $tmp` (`OPpLVAL_INTRO`) only if definitely-assigned-before-read (dead at backedge, never materialized on exit).
+6. **`JMPENV`, ARM64 W^X, & Lifecycle (`docs/05 §6–§7`):**
+   * Zero unmanaged native resources across `MAY_THROW` callouts; mandatory `FLUSH_DIRTY_STATE` beforehand; never emit `JMPENV_PUSH` in hot JIT frames; 16-byte stack alignment + frame pointers.
+   * **ARM64 W^X Rule (W-1):** Zero Perl API or `MAY_THROW` calls between `ir_mem_unprotect` and `ir_mem_protect`; always call `ir_mem_flush` before `ir_mem_protect`.
+   * Chain `PL_opfreehook` (evict freed `OP*`), export `CLONE` (`jit_disabled_threads = 1`), cap bump executable arenas at `PERL_JIT_MAX_CODE_MB` (32 MB), and teardown via `Perl_call_atexit` restoring all `op_ppaddr` before unmapping (**never unmap in `END`**).
+
+---
+
+## 3. Incremental M0 Execution Discipline (Work Strictly One Step at a Time)
+
+1. **M0.1:** XS harness (`PL_rpeep`, `PL_opfreehook`, `CLONE`, `Perl_call_atexit`), `jit_perl_offsets.h` (`_Static_assert`s + `jit_verify_perl_abi` in `BOOT:`), `t/00-abi-offsets.t` passing on all 3 Perl build configs.
+2. **M0.2:** `jit_runtime.c` (`JitRegion` + `opfree` eviction, 32 MB bump arena with W^X Rule W-1, `jit_profile_trampoline`, `jit_entry_bailout`, `jit_enteriter_pop_2_clean_ivs`, `jit_exit_free_tmps`, safe SV write-backs, 6-step `jit_deopt_materialize`).
+3. **M0.3:** Vendor pinned `dstogov/ir` (compiling `minilua.c` via `Makefile.PL` per `docs/08-m0-implementation-playbook.md`); implement Kernel 0A (`JMPENV` croak) & Kernel 0B (direct `op_ppaddr` Pattern A loop).
+4. **M0.4:** Pass `t/00` through `t/06` via `tools/run-hermetic-tests.pl` (`docs/09-hermetic-test-environment.md`) across classic threaded, `-DPERL_RC_STACK -DDEBUGGING`, `!MULTIPLICITY`, and ASan/Valgrind (zero `STDERR` VM/sanitizer diagnostics), and seed the offline CPAN snapshot parity harness (`--parity`).
+5. **M0.5:** Verify **≥5× speedup** on Tier A `a_pattern_a_sum_100k` (`< 2 ms` compile latency, 100% output digest parity) via `bench/run-benchmarks.pl` (`docs/10-benchmark-suite-design.md`) and capture baseline JSON across Tiers A–E before starting M1.
