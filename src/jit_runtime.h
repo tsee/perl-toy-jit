@@ -33,7 +33,10 @@ typedef enum {
     JIT_REBUILD_LAZYIV       = 1,
     JIT_REBUILD_PLAIN        = 2,
     JIT_REBUILD_PLAIN_BLOCK  = 3,
-    JIT_REBUILD_LAZYIV_BLOCK = 4
+    JIT_REBUILD_LAZYIV_BLOCK = 4,
+    JIT_REBUILD_ARY          = 5,
+    JIT_REBUILD_ARY_BLOCK    = 6,
+    JIT_REBUILD_ARY_ITER     = 7
 } JitLoopRebuildKind;
 
 typedef struct {
@@ -46,6 +49,8 @@ typedef struct {
     PADOFFSET        loop_iter_padix;
     U16              loop_cur_val_idx;
     U16              loop_end_val_idx;
+    U16              loop_ary_val_idx;
+    U16              loop_elem_val_idx;
     LOOP            *loop_op;
 } DeoptSnapshot;
 
@@ -115,10 +120,19 @@ U32 *jit_runtime_disabled_threads_addr(void);
 UV   jit_runtime_max_code_bytes(void);
 void jit_runtime_record_arena_alloc(size_t mapped_delta, size_t used_delta);
 
+typedef struct {
+    HEK *shared_hek;
+    U32  hash;
+    U32  pad_unused;
+} JitDynKey;
+
 /* Runtime helpers called from profiled ops & JIT-compiled machine code */
 OP  *jit_profile_trampoline(pTHX);
 OP  *jit_entry_bailout(pTHX_ JitRegion *reg);
 void jit_enteriter_pop_2_clean_ivs(pTHX);
+void jit_enteriter_pop_1_av(pTHX);
+SV  *jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash);
+bool jit_preheader_key_info(pTHX_ SV *keysv, JitDynKey *out);
 void jit_sv_setiv_safe(pTHX_ SV *sv, IV val);
 void jit_sv_setnv_safe(pTHX_ SV *sv, NV val);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);

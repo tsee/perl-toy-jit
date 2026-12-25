@@ -676,6 +676,65 @@ jit_enteriter_pop_2_clean_ivs(pTHX)
 }
 
 void
+jit_enteriter_pop_1_av(pTHX)
+{
+    (void)POPMARK;
+    rpp_popfree_1_NN();
+}
+
+SV *
+jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash)
+{
+    HE *he = hv_fetch_ent(hv, keysv, 0, hash);
+    if (he && HeVAL(he)) {
+        return HeVAL(he);
+    }
+    return &PL_sv_undef;
+}
+
+bool
+jit_preheader_key_info(pTHX_ SV *keysv, JitDynKey *out)
+{
+    STRLEN len = 0;
+    const char *pv;
+    U32 hash;
+    HEK *found_hek = NULL;
+
+    if (!keysv || !out || !SvPOK(keysv) || SvGMAGICAL(keysv)
+        || SvROK(keysv) || SvUTF8(keysv)) {
+        return FALSE;
+    }
+
+    if (SvIsCOW_shared_hash(keysv)) {
+        HEK *hek = SvSHARED_HEK_FROM_PV(SvPVX_const(keysv));
+        out->shared_hek = hek;
+        out->hash       = hek->hek_hash;
+        out->pad_unused = 0;
+        return TRUE;
+    }
+
+    pv = SvPV_nomg(keysv, len);
+    PERL_HASH(hash, pv, len);
+
+    if (PL_strtab && HvARRAY(PL_strtab)) {
+        HE *he = HvARRAY(PL_strtab)[hash & HvMAX(PL_strtab)];
+        for (; he != NULL; he = HeNEXT(he)) {
+            HEK *hek = HeKEY_hek(he);
+            if (hek && hek->hek_hash == hash && hek->hek_len == (I32)len
+                && !HEK_UTF8(hek) && memcmp(HEK_KEY(hek), pv, len) == 0) {
+                found_hek = hek;
+                break;
+            }
+        }
+    }
+
+    out->shared_hek = found_hek;
+    out->hash       = hash;
+    out->pad_unused = 0;
+    return TRUE;
+}
+
+void
 jit_sv_setiv_safe(pTHX_ SV *sv, IV val)
 {
     if (jit_sv_flags_writable_iv(SvFLAGS(sv))) {
@@ -735,6 +794,39 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                           PL_savestack_ix);
         cx_pushloop_plain(cx);
         if (snap->rebuild_loop_cx == JIT_REBUILD_PLAIN_BLOCK) {
+            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
+        }
+    }
+    else if (snap->rebuild_loop_cx == JIT_REBUILD_ARY
+             || snap->rebuild_loop_cx == JIT_REBUILD_ARY_BLOCK
+             || snap->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
+        PERL_CONTEXT *cx;
+        SV *itersave;
+        AV *av = (AV *)live_vals[snap->loop_ary_val_idx].sv;
+        IV cur_ix = live_vals[snap->loop_cur_val_idx].iv;
+
+        PL_op = (OP *)snap->loop_op;
+        cx = cx_pushblock(CXt_LOOP_ARY | CXp_FOR_PAD,
+                          GIMME_V,
+                          PL_stack_sp,
+                          PL_savestack_ix);
+        itersave = PL_curpad[snap->loop_iter_padix];
+        if (snap->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
+            PL_curpad[snap->loop_iter_padix] = newSV(0);
+            cx_pushloop_for(cx, &PL_curpad[snap->loop_iter_padix], itersave);
+            cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
+            cx->blk_loop.state_u.ary.ix  = cur_ix - 1;
+        }
+        else {
+            SV *elem = live_vals[snap->loop_elem_val_idx].sv;
+            PL_curpad[snap->loop_iter_padix] =
+                (elem && SvPADTMP(elem)) ? newSVsv(elem)
+                                         : (elem ? SvREFCNT_inc_NN(elem) : newSV(0));
+            cx_pushloop_for(cx, &PL_curpad[snap->loop_iter_padix], itersave);
+            cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
+            cx->blk_loop.state_u.ary.ix  = cur_ix;
+        }
+        if (snap->rebuild_loop_cx == JIT_REBUILD_ARY_BLOCK) {
             (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
         }
     }

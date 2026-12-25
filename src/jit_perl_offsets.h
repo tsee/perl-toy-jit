@@ -17,10 +17,16 @@
 #define JIT_OFF_XPVNV_NV      offsetof(XPVNV, xnv_u.xnv_nv)
 
 /* Container & object offsets (M2+) */
+#define JIT_OFF_SV_RV         offsetof(SV, sv_u.svu_rv)
 #define JIT_OFF_AV_ARRAY      offsetof(AV, sv_u.svu_array)
 #define JIT_OFF_XPVAV_FILL    offsetof(XPVAV, xav_fill)
 #define JIT_OFF_HV_ARRAY      offsetof(HV, sv_u.svu_hash)
 #define JIT_OFF_XPVHV_MAX     offsetof(XPVHV, xhv_max)
+#define JIT_OFF_HE_NEXT       offsetof(HE, hent_next)
+#define JIT_OFF_HE_HEK        offsetof(HE, hent_hek)
+#define JIT_OFF_HE_VAL        offsetof(HE, he_valu.hent_val)
+#define JIT_OFF_HEK_HASH      offsetof(HEK, hek_hash)
+#define JIT_OFF_XPVMG_STASH   offsetof(XPVMG, xmg_stash)
 
 #ifdef SVt_PVOBJ
 #  define JIT_OFF_XPVOBJ_MAXFIELD offsetof(XPVOBJ, xobject_maxfield)
@@ -58,6 +64,13 @@ STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(tainting)    == 1);
 STATIC_ASSERT_DECL(sizeof(((PERL_SI *)0)->si_stack_nonrc_base) == 4);
 #endif
 STATIC_ASSERT_DECL(offsetof(XPVIV, xiv_u.xivu_iv) == offsetof(XPVNV, xiv_u.xivu_iv));
+STATIC_ASSERT_DECL(sizeof(((XPVAV *)0)->xav_fill) == 8);
+STATIC_ASSERT_DECL(sizeof(((XPVHV *)0)->xhv_max) == 8);
+STATIC_ASSERT_DECL(sizeof(((HEK *)0)->hek_hash) == 4);
+#ifdef SVt_PVOBJ
+STATIC_ASSERT_DECL(sizeof(SSize_t) == 8);
+STATIC_ASSERT_DECL(sizeof(((XPVOBJ *)0)->xobject_maxfield) == sizeof(SSize_t));
+#endif
 
 /* Verified SvFLAGS read & write bitmasks */
 #define JIT_SV_READ_IV_MASK   (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)
@@ -76,6 +89,12 @@ STATIC_ASSERT_DECL(offsetof(XPVIV, xiv_u.xivu_iv) == offsetof(XPVNV, xiv_u.xivu_
 #define JIT_SV_WRITE_FLAGS_MASK (~((U32)SVTYPEMASK))
 #define JIT_SV_WRITE_IV_FLAGS   (SVf_IOK | SVp_IOK)
 #define JIT_SV_WRITE_NV_FLAGS   (SVf_NOK | SVp_NOK)
+
+#define JIT_AV_PLAIN_MASK (SVTYPEMASK | SVs_RMG | SVs_GMG | SVf_ROK)
+#define JIT_AV_PLAIN_EXPECT (SVt_PVAV)
+#define JIT_HV_PLAIN_MASK \
+    (SVTYPEMASK | SVs_RMG | SVs_GMG | SVs_SMG | SVf_ROK | SVphv_SHAREKEYS)
+#define JIT_HV_PLAIN_EXPECT (SVt_PVHV | SVphv_SHAREKEYS)
 
 PERL_STATIC_INLINE bool
 jit_sv_flags_writable_iv(U32 f)
@@ -110,6 +129,7 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
     SV *sv_uv    = NULL;
     AV *av       = NULL;
     HV *hv       = NULL;
+    SV *rv       = NULL;
 #ifdef SVt_PVOBJ
     SV *obj      = NULL;
 #endif
@@ -209,11 +229,39 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
     }
 
     hv = newHV();
+    (void)hv_stores(hv, "k", newSViv(1));
+    sv_bless(rv = newRV_inc((SV *)hv), gv_stashpvs("Perl::JIT::_ABI_Test", GV_ADD));
     if ((const void *)((const char *)hv + JIT_OFF_HV_ARRAY) != (const void *)&HvARRAY(hv)
-        || (const void *)((const char *)SvANY(hv) + JIT_OFF_XPVHV_MAX) != (const void *)&HvMAX(hv)) {
-        err = "SVt_PVHV layout mismatch";
+        || (const void *)((const char *)SvANY(hv) + JIT_OFF_XPVHV_MAX) != (const void *)&HvMAX(hv)
+        || (const void *)((const char *)SvANY(hv) + JIT_OFF_XPVMG_STASH) != (const void *)&SvSTASH(hv)
+        || (const void *)((const char *)rv + JIT_OFF_SV_RV) != (const void *)&SvRV(rv)
+        || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || (SvFLAGS(av) & JIT_AV_PLAIN_MASK) != JIT_AV_PLAIN_EXPECT) {
+        err = "SVt_PVHV / RV / AV flags or layout mismatch";
         ok = FALSE;
         goto cleanup;
+    }
+    {
+        HE **bkt = HvARRAY(hv);
+        HE *he = NULL;
+        Size_t i;
+        if (bkt) {
+            for (i = 0; i <= HvMAX(hv); i++) {
+                if (bkt[i]) {
+                    he = bkt[i];
+                    break;
+                }
+            }
+        }
+        if (!he
+            || (const void *)((const char *)he + JIT_OFF_HE_NEXT) != (const void *)&HeNEXT(he)
+            || (const void *)((const char *)he + JIT_OFF_HE_HEK) != (const void *)&HeKEY_hek(he)
+            || (const void *)((const char *)he + JIT_OFF_HE_VAL) != (const void *)&HeVAL(he)
+            || (const void *)((const char *)HeKEY_hek(he) + JIT_OFF_HEK_HASH) != (const void *)&HeKEY_hek(he)->hek_hash) {
+            err = "HE / HEK layout mismatch";
+            ok = FALSE;
+            goto cleanup;
+        }
     }
 
 #ifdef SVt_PVOBJ
@@ -275,6 +323,7 @@ cleanup:
     if (sv_trunc) SvREFCNT_dec(sv_trunc);
     if (sv_uv)    SvREFCNT_dec(sv_uv);
     if (av)       SvREFCNT_dec((SV *)av);
+    if (rv)       SvREFCNT_dec(rv);
     if (hv)       SvREFCNT_dec((SV *)hv);
 #ifdef SVt_PVOBJ
     if (obj)      SvREFCNT_dec(obj);
