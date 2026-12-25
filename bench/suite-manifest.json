@@ -42,6 +42,34 @@
     "script": "bench/kernels/a_late_overflow.pl"
   },
   {
+    "id": "b_hash_oo_norm2",
+    "tier": "B",
+    "milestone": "M2",
+    "kind": "steady",
+    "script": "bench/kernels/b_hash_oo_norm2.pl"
+  },
+  {
+    "id": "b_array_2d_matmul",
+    "tier": "B",
+    "milestone": "M2",
+    "kind": "steady",
+    "script": "bench/kernels/b_array_matmul.pl"
+  },
+  {
+    "id": "b_dynamic_key_scan",
+    "tier": "B",
+    "milestone": "M2",
+    "kind": "steady",
+    "script": "bench/kernels/b_dyn_key_scan.pl"
+  },
+  {
+    "id": "b_class_pvobj_fields",
+    "tier": "B",
+    "milestone": "M2",
+    "kind": "steady",
+    "script": "bench/kernels/b_class_fields.pl"
+  },
+  {
     "id": "d_json_pp_decode",
     "tier": "D",
     "milestone": "M0",

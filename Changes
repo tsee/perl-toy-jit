@@ -24,3 +24,8 @@ Revision history for Perl::JIT
       loop-locals, Perl-IR -> dstogov/ir lowering, default threshold=50,
       t/07-m1-numeric-loops.t, parallel test/Valgrind runners, Dumbbench v6
       integration, and M1 Tier A benchmarks.
+    - M2: Add Pattern B array iteration (for my $o (@arr)), OP_MULTIDEREF
+      rvalue HV/AV lowering (shared HEK probe + fallback, unsigned AV bounds),
+      OP_AELEMFAST_LEX, OP_DEFINED, Dominator-Tree GVN (jit_ir_gvn),
+      feature 'class' SVt_PVOBJ field support via jit_extract_methstart_fields,
+      t/08-m2-multideref-and-oo.t, t/09-m2-class-fields.t, and Tier B kernels.
