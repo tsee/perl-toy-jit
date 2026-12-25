@@ -50,7 +50,7 @@ typedef struct {
     I32            ary_fill_val;
     I32            iter_elem_var;
     I32            ary_ix_var;
-    bool           has_f64_var;
+    bool           op_wants_f64[JIT_FE_MAX_OPS];
 
     /* Discovered ops inside loop */
     OP            *ops[JIT_FE_MAX_OPS];
@@ -153,6 +153,25 @@ fe_add_dyn_key_var(FeCtx *fe, U16 var_idx)
     i = fe->fn->num_dyn_keys++;
     fe->fn->dyn_key_var[i] = var_idx;
     return (I32)i;
+}
+
+static I32
+fe_op_index(const FeCtx *fe, const OP *op)
+{
+    U16 i;
+    for (i = 0; i < fe->num_ops; i++) {
+        if (fe->ops[i] == op) {
+            return (I32)i;
+        }
+    }
+    return -1;
+}
+
+static bool
+fe_op_wants_f64(const FeCtx *fe, const OP *op)
+{
+    I32 idx = fe_op_index(fe, op);
+    return (idx >= 0) ? fe->op_wants_f64[idx] : FALSE;
 }
 
 static bool
@@ -894,26 +913,79 @@ fe_init_var_types(pTHX_ FeCtx *fe)
             return FALSE;
         }
     }
-    fe->has_f64_var = FALSE;
-    for (i = 0; i < fe->fn->num_vars; i++) {
-        if (fe->fn->vars[i].loop_type == JT_F64) {
-            fe->has_f64_var = TRUE;
-            break;
-        }
+    return TRUE;
+}
+
+static bool
+fe_op_propagates_f64(U16 t)
+{
+    switch (t) {
+    case OP_ADD:
+    case OP_SUBTRACT:
+    case OP_MULTIPLY:
+    case OP_DIVIDE:
+    case OP_NEGATE:
+    case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
+    case OP_SASSIGN:
+    case OP_PADSV_STORE:
+    case OP_COND_EXPR:
+        return TRUE;
+    default:
+        return FALSE;
     }
-    if (!fe->has_f64_var) {
-        for (i = 0; i < fe->num_ops; i++) {
-            JitType ct = JT_VOID;
-            if (fe->ops[i]->op_type == OP_DIVIDE
-                || (fe->ops[i]->op_type == OP_CONST
-                    && fe_const_type(aTHX_ fe->ops[i], &ct, NULL, NULL)
-                    && ct == JT_F64)) {
-                fe->has_f64_var = TRUE;
-                break;
+}
+
+static void
+fe_compute_expr_f64(pTHX_ FeCtx *fe)
+{
+    U16 i;
+    bool changed = TRUE;
+
+    for (i = 0; i < fe->num_ops; i++) {
+        OP *op = fe->ops[i];
+        JitType ct = JT_VOID;
+        fe->op_wants_f64[i] = FALSE;
+        if (op->op_type == OP_DIVIDE
+            || (op->op_type == OP_CONST
+                && fe_const_type(aTHX_ op, &ct, NULL, NULL)
+                && ct == JT_F64)) {
+            fe->op_wants_f64[i] = TRUE;
+        }
+        else if (op->op_type == OP_PADSV || op->op_type == OP_PADSV_STORE) {
+            I32 v_idx = fe_find_var(fe, op->op_targ);
+            if (v_idx >= 0 && fe->fn->vars[v_idx].loop_type == JT_F64) {
+                fe->op_wants_f64[i] = TRUE;
             }
         }
     }
-    return TRUE;
+
+    while (changed) {
+        changed = FALSE;
+        for (i = 0; i < fe->num_ops; i++) {
+            OP *op = fe->ops[i];
+            OP *kid;
+            if (!fe_op_propagates_f64((U16)op->op_type) || !(op->op_flags & OPf_KIDS)) {
+                continue;
+            }
+            for (kid = cUNOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
+                I32 kidx = fe_op_index(fe, kid);
+                if (kidx >= 0 && fe->op_wants_f64[kidx] && !fe->op_wants_f64[i]) {
+                    fe->op_wants_f64[i] = TRUE;
+                    changed = TRUE;
+                }
+            }
+            if (fe->op_wants_f64[i]) {
+                for (kid = cUNOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
+                    I32 kidx = fe_op_index(fe, kid);
+                    if (kidx >= 0 && fe_op_propagates_f64((U16)kid->op_type)
+                        && !fe->op_wants_f64[kidx]) {
+                        fe->op_wants_f64[kidx] = TRUE;
+                        changed = TRUE;
+                    }
+                }
+            }
+        }
+    }
 }
 
 static bool
@@ -1120,25 +1192,7 @@ fe_infer_types(pTHX_ FeCtx *fe)
             }
         }
     }
-    fe->has_f64_var = FALSE;
-    for (i = 0; i < fe->fn->num_vars; i++) {
-        if (fe->fn->vars[i].loop_type == JT_F64) {
-            fe->has_f64_var = TRUE;
-            break;
-        }
-    }
-    if (!fe->has_f64_var) {
-        for (i = 0; i < fe->num_ops; i++) {
-            JitType ct = JT_VOID;
-            if (fe->ops[i]->op_type == OP_DIVIDE
-                || (fe->ops[i]->op_type == OP_CONST
-                    && fe_const_type(aTHX_ fe->ops[i], &ct, NULL, NULL)
-                    && ct == JT_F64)) {
-                fe->has_f64_var = TRUE;
-                break;
-            }
-        }
-    }
+    fe_compute_expr_f64(aTHX_ fe);
     return TRUE;
 }
 
@@ -1604,7 +1658,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     ut = JT_I64;
                 }
                 else if (t == OP_DIVIDE || lhs.type == JT_F64 || rhs.type == JT_F64
-                         || fe->has_f64_var) {
+                         || fe_op_wants_f64(fe, op)) {
                     ut = JT_F64;
                 }
                 else {
@@ -1704,7 +1758,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             if (sp < 1) return FALSE;
             x = stk[sp - 1];
             if (x.type == JT_SV) {
-                JitType ut = (t != OP_I_NEGATE && fe->has_f64_var) ? JT_F64 : JT_I64;
+                JitType ut = (t != OP_I_NEGATE && fe_op_wants_f64(fe, op)) ? JT_F64 : JT_I64;
                 I32 u_snap = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                            cur_vals, stk, sp, -1);
                 if (u_snap < 0) return FALSE;
@@ -1819,7 +1873,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         if (c >= -(1LL << 50) && c <= (1LL << 50)) small_const = TRUE;
                     }
                     if (lhs.type == JT_F64 || rhs.type == JT_F64
-                        || fe->has_f64_var || small_const) {
+                        || fe_op_wants_f64(fe, op) || small_const) {
                         ut = JT_F64;
                     }
                 }

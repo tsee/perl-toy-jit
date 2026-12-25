@@ -18,6 +18,8 @@
 
 /* Container & object offsets (M2+) */
 #define JIT_OFF_SV_RV         offsetof(SV, sv_u.svu_rv)
+#define JIT_OFF_SV_PVX        offsetof(SV, sv_u.svu_pv)
+#define JIT_OFF_XPV_CUR       offsetof(XPV, xpv_cur)
 #define JIT_OFF_AV_ARRAY      offsetof(AV, sv_u.svu_array)
 #define JIT_OFF_XPVAV_FILL    offsetof(XPVAV, xav_fill)
 #define JIT_OFF_HV_ARRAY      offsetof(HV, sv_u.svu_hash)
@@ -71,6 +73,7 @@ STATIC_ASSERT_DECL(sizeof(((HEK *)0)->hek_hash) == 4);
 STATIC_ASSERT_DECL(sizeof(SSize_t) == 8);
 STATIC_ASSERT_DECL(sizeof(((XPVOBJ *)0)->xobject_maxfield) == sizeof(SSize_t));
 #endif
+STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_cur) == 8);
 
 /* Verified SvFLAGS read & write bitmasks */
 #define JIT_SV_READ_IV_MASK   (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)
@@ -93,7 +96,7 @@ STATIC_ASSERT_DECL(sizeof(((XPVOBJ *)0)->xobject_maxfield) == sizeof(SSize_t));
 #define JIT_AV_PLAIN_MASK (SVTYPEMASK | SVs_RMG | SVs_GMG | SVf_ROK)
 #define JIT_AV_PLAIN_EXPECT (SVt_PVAV)
 #define JIT_HV_PLAIN_MASK \
-    (SVTYPEMASK | SVs_RMG | SVs_GMG | SVs_SMG | SVf_ROK | SVphv_SHAREKEYS)
+    (SVTYPEMASK | SVs_RMG | SVs_GMG | SVs_SMG | SVf_ROK | SVf_READONLY | SVphv_SHAREKEYS)
 #define JIT_HV_PLAIN_EXPECT (SVt_PVHV | SVphv_SHAREKEYS)
 
 PERL_STATIC_INLINE bool
@@ -150,8 +153,14 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         goto cleanup;
     }
 
-    /* 2. SVt_PVIV dualvar ("42" + SvIV), plus clean recycled SVt_PVIV / SVt_PVNV */
+    /* 2. SVt_PVIV dualvar ("42" + SvIV), plus PVX/XPV_CUR and recycled SVt_PVIV */
     sv_pviv = newSVpvs("42");
+    if (SvPVX(sv_pviv) != *(char * const *)((const char *)sv_pviv + JIT_OFF_SV_PVX)
+        || SvCUR(sv_pviv) != *(const STRLEN *)((const char *)SvANY(sv_pviv) + JIT_OFF_XPV_CUR)) {
+        err = "SV PVX / XPV_CUR layout mismatch";
+        ok = FALSE;
+        goto cleanup;
+    }
     if (SvIV(sv_pviv) != 42
         || SvTYPE(sv_pviv) != SVt_PVIV
         || JIT_C_SV_IV_PTR(sv_pviv) != (const void *)&SvIVX(sv_pviv)
@@ -262,6 +271,13 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
             ok = FALSE;
             goto cleanup;
         }
+        SvREADONLY_on(hv);
+        if ((SvFLAGS((SV *)hv) & JIT_HV_PLAIN_MASK) == JIT_HV_PLAIN_EXPECT) {
+            err = "restricted HV (SVf_READONLY) was not rejected by JIT_HV_PLAIN_MASK";
+            ok = FALSE;
+            goto cleanup;
+        }
+        SvREADONLY_off(hv);
     }
 
 #ifdef ObjectFIELDS

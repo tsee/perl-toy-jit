@@ -1377,8 +1377,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 
             case JIR_SV_TRUTHY: {
                 ir_ref sv = val_map[ins->op1];
-                ir_ref ok_ends[6], ok_vals[6];
-                ir_ref if_imm_f, if_yes, f, if_iv, if_nv, if_null, if_rok;
+                ir_ref ok_ends[9], ok_vals[9];
+                ir_ref if_imm_f, if_yes, f, if_iv, if_nv, if_pok, if_cur_z, if_c0, if_null, if_rok;
+                ir_ref pv_cur, pvx, b0;
 
                 if_imm_f = ir_IF(ir_OR_B(ir_EQ(sv, JIT_PL_ADDR(thx_ref, sv_undef)),
                                          ir_EQ(sv, JIT_PL_ADDR(thx_ref, sv_no))));
@@ -1394,7 +1395,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_IF_FALSE(if_yes);
 
                 f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
+                /* Check SVf_POK-free IV first, then SVf_POK-free NV (dualvars use PV). */
+                if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK)),
                                     ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
                 ir_IF_TRUE(if_iv);
                 {
@@ -1405,7 +1407,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 }
                 ir_IF_FALSE(if_iv);
 
-                if_nv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_NV_MASK)),
+                if_nv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_NV_MASK | SVf_POK)),
                                     ir_CONST_U32(JIT_SV_READ_NV_EXPECT)));
                 ir_IF_TRUE(if_nv);
                 {
@@ -1416,11 +1418,34 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 }
                 ir_IF_FALSE(if_nv);
 
+                /* Plain SVf_POK (including dualvars with SVf_POK): "" and "0" are false, else true. */
+                if_pok = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_POK | SVs_GMG | SVf_ROK)),
+                                     ir_CONST_U32(SVf_POK)));
+                ir_IF_TRUE(if_pok);
+                pv_cur = ir_LOAD_U64(ir_ADD_OFFSET(
+                    ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
+                    (intptr_t)JIT_OFF_XPV_CUR));
+                if_cur_z = ir_IF(ir_EQ(pv_cur, ir_CONST_U64(0)));
+                ir_IF_TRUE(if_cur_z);
+                ok_ends[4] = ir_END();
+                ok_vals[4] = ir_CONST_BOOL(0);
+                ir_IF_FALSE(if_cur_z);
+                if_c0 = ir_IF(ir_EQ(pv_cur, ir_CONST_U64(1)));
+                ir_IF_TRUE(if_c0);
+                pvx = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_PVX));
+                b0 = ir_LOAD_U8(pvx);
+                ok_ends[5] = ir_END();
+                ok_vals[5] = ir_NE(b0, ir_CONST_U8('0'));
+                ir_IF_FALSE(if_c0);
+                ok_ends[6] = ir_END();
+                ok_vals[6] = ir_CONST_BOOL(1);
+                ir_IF_FALSE(if_pok);
+
                 if_null = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVTYPEMASK | SVs_GMG)),
                                       ir_CONST_U32(SVt_NULL)));
                 ir_IF_TRUE(if_null);
-                ok_ends[4] = ir_END();
-                ok_vals[4] = ir_CONST_BOOL(0);
+                ok_ends[7] = ir_END();
+                ok_vals[7] = ir_CONST_BOOL(0);
                 ir_IF_FALSE(if_null);
 
                 if_rok = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_ROK | SVs_GMG)),
@@ -1434,15 +1459,15 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                             &fn.snaps[ins->snap_id], live_buf, val_map);
                     ir_IF_FALSE(if_obj);
-                    ok_ends[5] = ir_END();
-                    ok_vals[5] = ir_CONST_BOOL(1);
+                    ok_ends[8] = ir_END();
+                    ok_vals[8] = ir_CONST_BOOL(1);
                 }
                 ir_IF_FALSE(if_rok);
                 jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                         &fn.snaps[ins->snap_id], live_buf, val_map);
 
-                ir_MERGE_N(6, ok_ends);
-                val_map[cur] = ir_PHI_N(IR_BOOL, 6, ok_vals);
+                ir_MERGE_N(9, ok_ends);
+                val_map[cur] = ir_PHI_N(IR_BOOL, 9, ok_vals);
                 break;
             }
 

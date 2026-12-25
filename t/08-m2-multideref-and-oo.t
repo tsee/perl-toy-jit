@@ -286,4 +286,67 @@ package CountFetchArray {
     is(Perl::JIT::stats()->{mid_deopts}, $d0, 'Dynamic key scan handled all cases with 0 mid_deopts');
 }
 
+# 6. Restricted hash (Hash::Util::lock_keys) must deopt and croak on missing key
+{
+    require Hash::Util;
+    my %rh = (a => 10, b => 20);
+    Hash::Util::lock_keys(\%rh);
+    my $r_ref = \%rh;
+    my $read_rh = sub ($h, $k) {
+        my $s = 0;
+        for my $i (1 .. 5) {
+            $s += $h->{$k};
+        }
+        return $s;
+    };
+    is($read_rh->($r_ref, 'a'), 50, 'Restricted hash valid key read');
+    my $ok = eval { $read_rh->($r_ref, 'missing'); 1 };
+    my $err = $@;
+    ok(!$ok && $err =~ /Attempt to access disallowed key/,
+       'Restricted hash missing key croaks via deopt');
+}
+
+# 7. Exact 64-bit IV arithmetic must not lose precision when an unrelated float var exists
+{
+    my $iv_with_float = sub ($rows) {
+        my $sum = 0;
+        my $f = 0.0;
+        for my $r (@$rows) {
+            $f += 0.25;
+            $sum += $r->{x} + 1;
+        }
+        return ($sum, $f);
+    };
+    my $big = (1 << 56) + 1;
+    my @rows = ({ x => $big }, { x => $big });
+    my ($sum, $f) = $iv_with_float->(\@rows);
+    is($sum, 2 * ($big + 1), 'Exact 64-bit IV addition unaffected by unrelated float var');
+    is($f, 0.5, 'Float accumulator remains accurate');
+}
+
+# 8. String and dualvar truthiness ("0E0", "00", dualvar(0, "nonempty"), "0", "")
+{
+    require Scalar::Util;
+    my $sv_e0 = "0E0";
+    my $sv_00 = "00";
+    my $n_e0 = 0 + $sv_e0;
+    my $n_00 = 0 + $sv_00;
+    my $dv_true = Scalar::Util::dualvar(0, "nonempty");
+    my $dv_false = Scalar::Util::dualvar(1, "0");
+    my @vals = ($sv_e0, $sv_00, $dv_true, $dv_false, "0", "", "abc");
+    my $count_truthy = sub ($arr) {
+        my $c = 0;
+        for my $v (@$arr) {
+            $c++ if $v;
+        }
+        return $c;
+    };
+    my $d0 = Perl::JIT::stats()->{mid_deopts};
+    my $cnt = $count_truthy->(\@vals);
+    is($cnt, 4, 'String and dualvar truthiness matches Perl semantics');
+    is(Perl::JIT::stats()->{mid_deopts}, $d0,
+       'String and dualvar truthiness handled inline with 0 mid_deopts');
+    is($n_e0 + $n_00, 0, 'Cached numeric slots populated before truthiness check');
+}
+
 done_testing();
