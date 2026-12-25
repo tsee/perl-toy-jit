@@ -12,7 +12,6 @@ use File::Temp qw(tempdir);
 use Getopt::Long qw(GetOptions);
 use JSON::PP ();
 use POSIX qw(strftime);
-use Time::HiRes ();
 
 my $perl_bin     = $^X;
 my $local_lib    = '';
@@ -40,12 +39,12 @@ GetOptions(
 
 die "Perl binary not executable: $perl_bin\n" unless -x $perl_bin;
 
-my $HAS_MONO = eval { defined(&Time::HiRes::CLOCK_MONOTONIC) && Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 } ? 1 : 0;
-sub now_mono {
-    return $HAS_MONO
-        ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC())
-        : Time::HiRes::time();
+if ($local_lib) {
+    my $ll = File::Spec->catdir($local_lib, 'lib', 'perl5');
+    unshift @INC, $ll if -d $ll;
 }
+require Dumbbench;
+require Dumbbench::Instance::Cmd;
 
 my @modes = split /,/, $modes_str;
 my $repo_root = File::Spec->rel2abs(File::Spec->catdir(dirname($0), File::Spec->updir()));
@@ -248,33 +247,36 @@ sub run_startup_child {
     unshift @cmd, ('taskset', '-c', "$args{pin_cpu}")
         if defined($args{pin_cpu}) && $args{pin_cpu} >= 0;
 
-    my @samples;
-    for (1 .. 10) {
-        my $t0  = now_mono();
-        my $pid = fork();
-        die "fork failed: $!" unless defined $pid;
-        if ($pid == 0) {
-            chdir $args{repo_root} or die "chdir failed: $!";
-            open STDOUT, '>', '/dev/null';
-            open STDERR, '>', '/dev/null';
-            %ENV = %env;
-            exec { $cmd[0] } @cmd or die "exec failed: $!";
-        }
-        waitpid($pid, 0);
-        die "Startup child failed ($mode)\n" if $? != 0;
-        push @samples, now_mono() - $t0;
-    }
-    @samples = sort { $a <=> $b } @samples;
-    my $mid = int(@samples / 2);
-    my $med = (@samples % 2) ? $samples[$mid] : ($samples[$mid - 1] + $samples[$mid]) / 2.0;
-    my @dev = sort { $a <=> $b } map { abs($_ - $med) } @samples;
-    my $mad = (@dev % 2) ? $dev[$mid] : ($dev[$mid - 1] + $dev[$mid]) / 2.0;
+    local %ENV = %env;
+    my $bench = Dumbbench->new(
+        samples            => 15,
+        warmup_runs        => 1,
+        warmup_seconds     => 0,
+        subtract_dry_run   => 0,
+        estimator          => 'median',
+        check_cpu_governor => 0,
+        cpu_warnings       => 0,
+    );
+    $bench->add_instances(
+        Dumbbench::Instance::Cmd->new(
+            name    => "startup-$mode",
+            command => \@cmd,
+        )
+    );
+    $bench->run();
+    my ($inst) = $bench->instances();
+    my $res    = $inst->result();
+    my $med    = $res->median();
+    my $ci     = $res->ci();
+    my $err_s  = ($ci && defined $ci->{ci_high} && defined $ci->{ci_low})
+               ? (($ci->{ci_high} - $ci->{ci_low}) / (2.0 * 1.96))
+               : ($res->raw_error()->[0] // 0.0);
     return {
         mode          => $mode,
         output_digest => 'startup-ok',
         median_s      => $med,
-        err_s         => 1.4826 * $mad / sqrt(scalar(@samples)),
-        samples       => scalar(@samples),
+        err_s         => $err_s,
+        samples       => $res->sample_count(),
         max_rss_kb    => 0,
         jit_stats     => undef,
     };
