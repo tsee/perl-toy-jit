@@ -1,0 +1,62 @@
+## Perl Valgrind suppressions (derived from Perl 5.44.0 t/perl.supp + glibc ld.so)
+
+{
+   perl_ld_calloc_leak
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:calloc
+   obj:/lib*/ld-*.so*
+}
+{
+   perl_ld_malloc_leak
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:malloc
+   obj:/lib*/ld-*.so*
+}
+{
+   perl_ld_realloc_leak
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:malloc
+   fun:realloc
+   obj:/lib*/ld-*.so*
+}
+{
+   perl_usr_ld_leak
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   obj:/usr/lib*/ld-*.so*
+}
+{
+   perl_dlopen_worker_leak
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:_dl_open
+}
+{
+   perl_dl_load_file_leak
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:Perl_dl_load_file
+}
+{
+   perl_ld_addr4
+   Memcheck:Addr4
+   obj:/lib*/ld-*.so*
+}
+{
+   perl_usr_ld_addr4
+   Memcheck:Addr4
+   obj:/usr/lib*/ld-*.so*
+}
+{
+   perl_pthread_create_tls_leak
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:pthread_create*
+}
