@@ -673,13 +673,14 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         }
     }
 
-    /* 5. Dispatch pending safe signals */
+    g_mid_deopts++;
+
+    /* 5. Dispatch pending safe signals (may longjmp via die!) */
     if (snap->check_signals) {
         PERL_ASYNC_CHECK();
     }
 
     /* 6. Return resume_op to Perl_runops_standard */
-    g_mid_deopts++;
     return snap->resume_op;
 }
 

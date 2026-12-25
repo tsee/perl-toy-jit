@@ -79,7 +79,7 @@ STATIC_ASSERT_DECL(sizeof(((PERL_SI *)0)->si_stack_nonrc_base) == 4);
 #define JIT_C_SV_NV_PTR(sv) \
     ((const void *)((const char *)SvANY(sv) + JIT_OFF_XPVNV_NV))
 
-static bool
+PERL_STATIC_INLINE bool
 jit_verify_perl_abi(pTHX_ const char **err_out)
 {
     SV *sv_iv    = NULL;
