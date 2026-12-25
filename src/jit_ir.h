@@ -1,0 +1,192 @@
+#ifndef PERL_JIT_IR_H
+#define PERL_JIT_IR_H
+
+#include "EXTERN.h"
+#include "perl.h"
+#include "jit_runtime.h"
+
+#define JIT_MAX_VARS       32
+#define JIT_MAX_BLOCKS     64
+#define JIT_MAX_INSNS      512
+#define JIT_MAX_SNAPS      64
+#define JIT_MAX_PREDS      8
+#define JIT_MAX_STACK_LIVE 16
+#define JIT_VAL_NONE       (-1)
+
+typedef enum {
+    JT_VOID = 0,
+    JT_I64  = 1,
+    JT_F64  = 2,
+    JT_BOOL = 3
+} JitType;
+
+typedef enum {
+    JIT_LOOP_PATTERN_A = 1,
+    JIT_LOOP_PATTERN_C = 2
+} JitLoopKind;
+
+typedef enum {
+    JCMP_LT = 0,
+    JCMP_LE = 1,
+    JCMP_GT = 2,
+    JCMP_GE = 3,
+    JCMP_EQ = 4,
+    JCMP_NE = 5
+} JitCmpOp;
+
+typedef enum {
+    JIR_NOP = 0,
+    JIR_CONST_I64,
+    JIR_CONST_F64,
+    JIR_CONST_BOOL,
+    JIR_ENTRY_VAR,
+    JIR_BOUND_LO,
+    JIR_BOUND_HI,
+    JIR_PHI,
+
+    /* Checked IV arithmetic (snap_id >= 0) */
+    JIR_ADD_I64_OVF,
+    JIR_SUB_I64_OVF,
+    JIR_MUL_I64_OVF,
+    JIR_NEG_I64_OVF,
+
+    /* Wrapping use integer arithmetic */
+    JIR_ADD_I64_WRAP,
+    JIR_SUB_I64_WRAP,
+    JIR_MUL_I64_WRAP,
+    JIR_NEG_I64_WRAP,
+
+    /* Guarded integer div/mod (snap_id >= 0) */
+    JIR_DIV_I64_GUARDED,
+    JIR_MOD_I64_GUARDED,
+
+    /* Floating-point NV arithmetic */
+    JIR_ADD_F64,
+    JIR_SUB_F64,
+    JIR_MUL_F64,
+    JIR_DIV_F64_GUARDED,
+    JIR_NEG_F64,
+
+    /* Conversions, comparisons & boolean logic */
+    JIR_I64_TO_F64,
+    JIR_CMP_I64,
+    JIR_CMP_F64,
+    JIR_NOT_BOOL,
+
+    /* Top-of-loop safe signal check (snap_id >= 0) */
+    JIR_CHECK_SIG,
+
+    /* Terminators */
+    JIR_JMP,
+    JIR_BR,
+    JIR_RET_EXIT
+} JitIrOp;
+
+#define JIT_VAR_READ       0x01
+#define JIT_VAR_WRITTEN    0x02
+#define JIT_VAR_LOOP_ITER  0x04
+#define JIT_VAR_LOOP_LOCAL 0x08
+
+typedef struct {
+    PADOFFSET padix;
+    U8        flags;
+    JitType   entry_type;
+    JitType   loop_type;
+} JitVarInfo;
+
+typedef struct {
+    OP           *resume_op;
+    COP          *resume_cop;
+    U8            rebuild_loop_cx;
+    U8            check_signals;
+    U16           num_pad_slots;
+    U16           pad_var_idx[JIT_MAX_VARS];
+    I32           pad_val_id[JIT_MAX_VARS];
+    U16           num_stack_slots;
+    DeoptDestKind stack_kind[JIT_MAX_STACK_LIVE];
+    PADOFFSET     stack_padix[JIT_MAX_STACK_LIVE];
+    I32           stack_val_id[JIT_MAX_STACK_LIVE];
+    I32           loop_cur_val_id;
+    I32           loop_end_val_id;
+} JitSnapSpec;
+
+typedef struct {
+    U16 pred_bb;
+    I32 val_id;
+} JitPhiArg;
+
+typedef struct {
+    U16      id;
+    U16      bb_id;
+    JitIrOp  op;
+    JitType  type;
+    JitCmpOp cmp_op;
+    I32      op1;
+    I32      op2;
+    I64      imm_i64;
+    double   imm_f64;
+    I32      snap_id;
+    U32      phi_start;
+    U16      phi_count;
+    I32      next_in_block;
+} JitIns;
+
+typedef struct {
+    U16 id;
+    U8  is_loop_header;
+    U16 num_preds;
+    U16 preds[JIT_MAX_PREDS];
+    U8  num_succs;
+    U16 succ[2];
+    I32 first_ins;
+    I32 last_ins;
+} JitBlock;
+
+typedef struct {
+    JitLoopKind  kind;
+    LOOP        *loop_op;
+    OP          *exit_op;
+    PADOFFSET    iter_padix;
+    U16          num_vars;
+    JitVarInfo   vars[JIT_MAX_VARS];
+    U16          num_blocks;
+    JitBlock     blocks[JIT_MAX_BLOCKS];
+    U16          entry_bb;
+    U16          header_bb;
+    U16          exit_bb;
+    I32          exit_vals[JIT_MAX_VARS];
+    JitIns      *insns;
+    U32          num_insns;
+    U32          cap_insns;
+    JitPhiArg   *phi_args;
+    U32          num_phi_args;
+    U32          cap_phi_args;
+    JitSnapSpec *snaps;
+    U16          num_snaps;
+    U16          cap_snaps;
+} JitFunc;
+
+void jit_ir_init(JitFunc *fn);
+void jit_ir_free(JitFunc *fn);
+
+I32  jit_ir_new_block(JitFunc *fn, bool is_loop_header);
+bool jit_ir_add_pred(JitFunc *fn, U16 bb_id, U16 pred_bb);
+
+I32  jit_ir_emit(JitFunc *fn, U16 bb_id, JitIrOp op, JitType type, I32 op1, I32 op2);
+I32  jit_ir_emit_const_i64(JitFunc *fn, U16 bb_id, I64 val);
+I32  jit_ir_emit_const_f64(JitFunc *fn, U16 bb_id, double val);
+I32  jit_ir_emit_const_bool(JitFunc *fn, U16 bb_id, bool val);
+I32  jit_ir_emit_cmp(JitFunc *fn, U16 bb_id, JitIrOp op, JitCmpOp cmp, I32 op1, I32 op2);
+I32  jit_ir_emit_phi(JitFunc *fn, U16 bb_id, JitType type, U16 num_preds);
+bool jit_ir_phi_set_arg(JitFunc *fn, I32 phi_id, U16 arg_idx, U16 pred_bb, I32 val_id);
+
+bool jit_ir_emit_jmp(JitFunc *fn, U16 bb_id, U16 target_bb);
+bool jit_ir_emit_br(JitFunc *fn, U16 bb_id, I32 cond_id, U16 true_bb, U16 false_bb);
+bool jit_ir_emit_ret_exit(JitFunc *fn, U16 bb_id);
+
+I32  jit_ir_add_snap(JitFunc *fn, const JitSnapSpec *spec);
+
+bool jit_ir_verify(const JitFunc *fn);
+void jit_ir_dump(const JitFunc *fn, char *buf, size_t buf_len);
+
+#endif /* PERL_JIT_IR_H */

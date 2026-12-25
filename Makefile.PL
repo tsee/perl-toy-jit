@@ -52,7 +52,7 @@ WriteMakefile(
     AUTHOR           => 'Steffen Mueller',
     LICENSE          => 'perl_5',
     XS               => { 'src/JIT.xs' => 'JIT.c' },
-    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
+    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_ir$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
     INC              => '-Isrc -Ivendor/ir',
     DEFINE           => "-D$ir_target",
     LIBS             => ['-lm'],
@@ -60,6 +60,7 @@ WriteMakefile(
         FILES => join(' ',
             'JIT.c', 'JIT.bs', 'JIT.xsc',
             'jit_runtime$(OBJ_EXT)',
+            'jit_ir$(OBJ_EXT)',
             'jit_codegen_ir$(OBJ_EXT)',
             'minilua', 'gen_ir_fold_hash',
             $ir_emit_h, 'vendor/ir/ir_fold_hash.h',
@@ -88,6 +89,9 @@ JIT\$(OBJ_EXT) : src/jit_perl_offsets.h src/jit_runtime.h src/jit_codegen_ir.h
 
 jit_runtime\$(OBJ_EXT) : src/jit_runtime.c src/jit_runtime.h src/jit_perl_offsets.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_runtime.c
+
+jit_ir\$(OBJ_EXT) : src/jit_ir.c src/jit_ir.h src/jit_runtime.h
+	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_ir.c
 
 jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_codegen_ir.c
