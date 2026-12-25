@@ -12,7 +12,7 @@ use File::Spec;
 use File::Temp qw(tempdir);
 use Getopt::Long qw(GetOptions);
 use JSON::PP ();
-use POSIX qw(setpgid);
+use POSIX qw(setpgid _exit);
 
 my $repo_root   = File::Spec->rel2abs('.');
 my $timeout_sec = 300;
@@ -20,6 +20,7 @@ my $threshold   = 1;
 my $run_parity  = 0;
 my $json_out    = '';
 my $jobs        = 8;
+my $parallel    = 4;
 my @targets;
 
 GetOptions(
@@ -28,9 +29,13 @@ GetOptions(
     'timeout=i'   => \$timeout_sec,
     'threshold=i' => \$threshold,
     'jobs=i'      => \$jobs,
+    'parallel=i'  => \$parallel,
     'parity!'     => \$run_parity,
     'json-out=s'  => \$json_out,
-) or die "Usage: $0 [--root DIR] [--target /path/to/perl ...] [--timeout SEC] [--threshold N] [--jobs N] [--parity] [--json-out FILE]\n";
+) or die "Usage: $0 [--root DIR] [--target /path/to/perl ...] [--timeout SEC] [--threshold N] [--jobs N] [--parallel N] [--parity] [--json-out FILE]\n";
+
+$parallel = 1 if $parallel < 1;
+$jobs     = 1 if $jobs < 1;
 
 @targets = default_targets() unless @targets;
 
@@ -41,83 +46,159 @@ my @results;
 my $overall_ok  = 1;
 my $ran_targets = 0;
 
-for my $perl_bin (@targets) {
+my $active_cap = ($parallel < scalar(@targets)) ? $parallel : scalar(@targets);
+$active_cap = 1 if $active_cap < 1;
+my $make_jobs = int($jobs / $active_cap);
+$make_jobs = 1 if $make_jobs < 1;
+
+my @work_items;
+my %running;
+
+for my $idx (0 .. $#targets) {
+    my $perl_bin = $targets[$idx];
     if (! -x $perl_bin) {
-        push @results, { perl => $perl_bin, status => 'SKIPPED', reason => 'not executable' };
+        $work_items[$idx] = { skipped => 1, result => { perl => $perl_bin, status => 'SKIPPED', reason => 'not executable' } };
         next;
     }
     $ran_targets++;
 
-    my $label     = sanitize_label($perl_bin);
-    my $work      = File::Spec->catdir($base_tmp, $label);
-    my $home      = File::Spec->catdir($work, 'home');
-    my $src       = File::Spec->catdir($work, 'src');
-    my $local_lib = File::Spec->catdir($work, 'local');
-    my $log_dir   = File::Spec->catdir($work, 'logs');
-    make_path($home, $src, $local_lib, $log_dir);
-
-    stage_repo_tree($repo_root, $src);
-
-    my %clean_env       = build_clean_env($perl_bin, $home, $threshold);
-    my $vendor_cpan_dir = File::Spec->catdir($src, 'vendor', 'cpan');
-    my $cache_dir       = File::Spec->catdir($vendor_cpan_dir, 'cache');
-    my $cpanm_bin       = File::Spec->catfile($vendor_cpan_dir, 'bin', 'cpanm');
-    my $cpanfile        = File::Spec->catfile($vendor_cpan_dir, 'cpanfile');
-    my $ll_lib          = File::Spec->catdir($local_lib, 'lib', 'perl5');
-
-    my $strict_ccflags = query_strict_ccflags($perl_bin);
-
-    my @commands = (
-        [ 'configure', $perl_bin, 'Makefile.PL', "CCFLAGS=$strict_ccflags", 'OPTIMIZE=-O2 -g' ],
-        [ 'build',     'make', "-j$jobs" ],
-        [ 'core_test', 'make', 'test' ],
-    );
-
-    if (-d $cache_dir && -f $cpanm_bin && -f $cpanfile) {
-        push @commands, [
-            'cpan_offline_install',
-            $perl_bin, $cpanm_bin,
-            '--offline', '--notest', '--no-man-pages',
-            '--mirror', "file://$cache_dir", '--mirror-only',
-            '--local-lib-contained', $local_lib,
-            '--installdeps', $vendor_cpan_dir,
-        ];
+    while (scalar(keys %running) >= $parallel) {
+        my $done_pid = waitpid(-1, 0);
+        last if $done_pid <= 0;
+        delete $running{$done_pid};
     }
 
-    if ($run_parity && -f File::Spec->catfile($src, 'tools', 'run-cpan-corpus.pl')) {
-        push @commands, [
-            'parity_corpus',
-            $perl_bin, '-Mblib',
-            File::Spec->catfile('tools', 'run-cpan-corpus.pl'),
-            '--perl',      $perl_bin,
-            '--local-lib', $local_lib,
-            '--cache-dir', $cache_dir,
-            '--threshold', $threshold,
-            '--timeout',   $timeout_sec,
-            '--json-out',  File::Spec->catfile($log_dir, 'corpus-parity.json'),
-        ];
-    }
+    my $label       = sanitize_label($perl_bin);
+    my $work        = File::Spec->catdir($base_tmp, sprintf('%02d-%s', $idx, $label));
+    my $result_file = File::Spec->catfile($work, 'result.json');
+    make_path($work);
+    $work_items[$idx] = { skipped => 0, perl => $perl_bin, work => $work, result_file => $result_file };
 
-    my $res = { perl => $perl_bin, steps => [] };
-    my $ok  = 1;
+    my $pid = fork();
+    die "fork failed: $!" unless defined $pid;
+    if ($pid == 0) {
+        my $t0        = time();
+        my $home      = File::Spec->catdir($work, 'home');
+        my $src       = File::Spec->catdir($work, 'src');
+        my $local_lib = File::Spec->catdir($work, 'local');
+        my $log_dir   = File::Spec->catdir($work, 'logs');
+        make_path($home, $src, $local_lib, $log_dir);
 
-    for my $cmd (@commands) {
-        my ($step, @argv) = @$cmd;
-        if ($step eq 'parity_corpus' && -d $ll_lib) {
-            splice(@argv, 1, 0, "-I$ll_lib");
+        stage_repo_tree($repo_root, $src);
+
+        my %clean_env       = build_clean_env($perl_bin, $home, $threshold);
+        my $vendor_cpan_dir = File::Spec->catdir($src, 'vendor', 'cpan');
+        my $cache_dir       = File::Spec->catdir($vendor_cpan_dir, 'cache');
+        my $cpanm_bin       = File::Spec->catfile($vendor_cpan_dir, 'bin', 'cpanm');
+        my $cpanfile        = File::Spec->catfile($vendor_cpan_dir, 'cpanfile');
+        my $ll_lib          = File::Spec->catdir($local_lib, 'lib', 'perl5');
+
+        my $strict_ccflags = query_strict_ccflags($perl_bin);
+
+        my @commands = (
+            [ 'configure', $perl_bin, 'Makefile.PL', "CCFLAGS=$strict_ccflags", 'OPTIMIZE=-O2 -g' ],
+            [ 'build',     'make', "-j$make_jobs" ],
+            [ 'core_test', 'make', 'test' ],
+        );
+
+        if (-d $cache_dir && -f $cpanm_bin && -f $cpanfile) {
+            push @commands, [
+                'cpan_offline_install',
+                $perl_bin, $cpanm_bin,
+                '--offline', '--notest', '--no-man-pages',
+                '--mirror', "file://$cache_dir", '--mirror-only',
+                '--local-lib-contained', $local_lib,
+                '--installdeps', $vendor_cpan_dir,
+            ];
         }
-        my $step_res = run_in_pgrp($src, \%clean_env, $timeout_sec, $log_dir, $step, @argv);
-        push @{ $res->{steps} }, { step => $step, %$step_res };
-        if (!$step_res->{ok}) {
-            $ok = 0;
-            last;
-        }
-    }
 
-    $res->{status} = $ok ? 'PASS' : 'FAIL';
-    $overall_ok = 0 unless $ok;
+        if ($run_parity && -f File::Spec->catfile($src, 'tools', 'run-cpan-corpus.pl')) {
+            push @commands, [
+                'parity_corpus',
+                $perl_bin, '-Mblib',
+                File::Spec->catfile('tools', 'run-cpan-corpus.pl'),
+                '--perl',      $perl_bin,
+                '--local-lib', $local_lib,
+                '--cache-dir', $cache_dir,
+                '--threshold', $threshold,
+                '--timeout',   $timeout_sec,
+                '--json-out',  File::Spec->catfile($log_dir, 'corpus-parity.json'),
+            ];
+        }
+
+        my $res = { perl => $perl_bin, steps => [], log_dir => $log_dir };
+        my $ok  = 1;
+
+        for my $cmd (@commands) {
+            my ($step, @argv) = @$cmd;
+            if ($step eq 'parity_corpus' && -d $ll_lib) {
+                splice(@argv, 1, 0, "-I$ll_lib");
+            }
+            my $step_res = run_in_pgrp($src, \%clean_env, $timeout_sec, $log_dir, $step, @argv);
+            push @{ $res->{steps} }, { step => $step, %$step_res };
+            if (!$step_res->{ok}) {
+                $ok = 0;
+                last;
+            }
+        }
+
+        $res->{status}    = $ok ? 'PASS' : 'FAIL';
+        $res->{elapsed_s} = time() - $t0;
+        open my $rfh, '>', $result_file or die "Cannot write $result_file: $!";
+        print {$rfh} JSON::PP->new->canonical->encode($res);
+        close $rfh;
+        POSIX::_exit(0);
+    }
+    $running{$pid} = $idx;
+}
+
+while (%running) {
+    my $done_pid = waitpid(-1, 0);
+    last if $done_pid <= 0;
+    delete $running{$done_pid};
+}
+
+for my $item (@work_items) {
+    if ($item->{skipped}) {
+        push @results, $item->{result};
+        say sprintf("[SKIPPED] %s (%s)", $item->{result}{perl}, $item->{result}{reason});
+        next;
+    }
+    my $res;
+    if (-f $item->{result_file} && open my $rfh, '<', $item->{result_file}) {
+        local $/;
+        $res = eval { JSON::PP->new->decode(<$rfh>) };
+        close $rfh;
+    }
+    if (!$res) {
+        $res = { perl => $item->{perl}, status => 'FAIL', elapsed_s => 0, steps => [] };
+    }
+    $overall_ok = 0 if ($res->{status} // '') ne 'PASS';
     push @results, $res;
-    say sprintf("[%s] %s", $res->{status}, $perl_bin);
+    if (($res->{status} // '') eq 'PASS') {
+        say sprintf("[PASS] %s (%ds)", $res->{perl}, $res->{elapsed_s} // 0);
+    } else {
+        my $fail_step = ($res->{steps} && @{ $res->{steps} }) ? $res->{steps}[-1] : {};
+        say sprintf("[FAIL] %s (step=%s, rc=%s, sig=%s)",
+            $res->{perl},
+            $fail_step->{step} // 'unknown',
+            $fail_step->{exit_code} // '?',
+            $fail_step->{signal} // '?');
+        if ($res->{log_dir} && $fail_step->{step}) {
+            for my $ext ('stderr.log', 'stdout.log') {
+                my $lf = File::Spec->catfile($res->{log_dir}, "$fail_step->{step}.$ext");
+                if (-f $lf && open my $lfh, '<', $lf) {
+                    my @lines = <$lfh>;
+                    close $lfh;
+                    if (@lines) {
+                        my $start = @lines > 30 ? @lines - 30 : 0;
+                        say "--- $fail_step->{step}.$ext (tail) ---";
+                        print @lines[$start .. $#lines];
+                    }
+                }
+            }
+        }
+    }
 }
 
 $overall_ok = 0 if $ran_targets == 0;
@@ -170,6 +251,7 @@ sub build_clean_env {
         TMPDIR               => $home,
         LC_ALL               => 'C',
         NO_COLOR             => '1',
+        HARNESS_OPTIONS      => 'j4',
         PERL_JIT_THRESHOLD   => "$jit_threshold",
         PERL_JIT_MAX_CODE_MB => '32',
         ASAN_OPTIONS         => 'detect_leaks=0',

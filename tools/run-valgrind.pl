@@ -3,7 +3,9 @@ use strict;
 use warnings;
 use File::Basename qw(dirname);
 use File::Spec;
+use File::Temp qw(tempdir);
 use Getopt::Long qw(GetOptions);
+use POSIX ();
 
 my $repo_root = File::Spec->rel2abs(File::Spec->catdir(dirname(__FILE__), '..'));
 my $default_thr = '../perl5-builds/5.44-thr/bin/perl';
@@ -14,6 +16,7 @@ my $supp_file = File::Spec->catfile($repo_root, 'tools', 'perl-valgrind.supp');
 my $do_build = 0;
 my $leak_check = 1;
 my $verbose = 0;
+my $jobs = 4;
 
 GetOptions(
     'perl=s'         => \$perl_bin,
@@ -21,7 +24,10 @@ GetOptions(
     'build!'         => \$do_build,
     'leaks!'         => \$leak_check,
     'verbose!'       => \$verbose,
-) or die "Usage: $0 [--perl PATH] [--build] [--no-leaks] [--suppressions FILE] [--verbose] [t/*.t ...]\n";
+    'jobs=i'         => \$jobs,
+) or die "Usage: $0 [--perl PATH] [--build] [--no-leaks] [--suppressions FILE] [--jobs N] [--verbose] [t/*.t ...]\n";
+
+$jobs = 1 if $jobs < 1;
 
 die "Perl binary not executable: $perl_bin\n" unless -x $perl_bin;
 die "Suppressions file not found: $supp_file\n" unless -f $supp_file;
@@ -51,7 +57,8 @@ if ($do_build) {
     my $strict_ccflags = "$ccflags -Wall -Wextra -Werror -Wno-unused-parameter";
     system($perl_bin, 'Makefile.PL', "CCFLAGS=$strict_ccflags", 'OPTIMIZE=-O2 -g') == 0
         or die "Makefile.PL failed for $perl_bin\n";
-    system('make', '-j4') == 0
+    my $make_j = ($jobs > 4) ? $jobs : 4;
+    system('make', "-j$make_j") == 0
         or die "make failed for $perl_bin\n";
 }
 
@@ -78,28 +85,57 @@ if ($leak_check) {
 local $ENV{PERL_DESTRUCT_LEVEL} = '2';
 local $ENV{PERL_VALGRIND}       = '1';
 
-my $failed = 0;
-for my $t (@tests) {
+my $log_dir = tempdir('perljit-vg-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+my $failed  = 0;
+my %running;
+
+for my $idx (0 .. $#tests) {
+    my $t = $tests[$idx];
+    while (scalar(keys %running) >= $jobs) {
+        my $done_pid = waitpid(-1, 0);
+        last if $done_pid <= 0;
+        my $rc       = $?;
+        my $done_idx = delete $running{$done_pid};
+        $failed += report_vg_result($tests[$done_idx], $log_dir, $done_idx, $rc, $verbose);
+    }
+
+    my $log_file = File::Spec->catfile($log_dir, "$idx.log");
     my @cmd = ('valgrind', @vg_opts, $perl_bin, "-I$blib_l", "-I$blib_a", $t);
-    print "=== Valgrind ($ver): $t ===\n" if $verbose;
-    my $pid = open(my $pipe, '-|');
+    my $pid = fork();
     die "fork failed: $!" unless defined $pid;
     if ($pid == 0) {
+        open STDOUT, '>', $log_file or die "open $log_file: $!";
         open STDERR, '>&', \*STDOUT or die "dup stderr: $!";
         exec { $cmd[0] } @cmd or die "exec valgrind: $!";
     }
-    local $/;
-    my $out = <$pipe>;
-    close $pipe;
-    my $rc = $?;
-    if ($rc != 0) {
-        $failed++;
-        print "[FAIL] $t (rc=" . ($rc >> 8) . ", sig=" . ($rc & 127) . ")\n";
-        print $out;
-    } else {
-        print "[PASS] $t\n";
-        print $out if $verbose;
-    }
+    $running{$pid} = $idx;
+}
+
+while (%running) {
+    my $done_pid = waitpid(-1, 0);
+    last if $done_pid <= 0;
+    my $rc       = $?;
+    my $done_idx = delete $running{$done_pid};
+    $failed += report_vg_result($tests[$done_idx], $log_dir, $done_idx, $rc, $verbose);
 }
 
 exit($failed ? 1 : 0);
+
+sub report_vg_result {
+    my ($t, $dir, $idx, $rc, $is_verbose) = @_;
+    my $log_file = File::Spec->catfile($dir, "$idx.log");
+    my $out = '';
+    if (-f $log_file && open my $fh, '<', $log_file) {
+        local $/;
+        $out = <$fh>;
+        close $fh;
+    }
+    if ($rc != 0) {
+        print "[FAIL] $t (rc=" . ($rc >> 8) . ", sig=" . ($rc & 127) . ")\n";
+        print $out;
+        return 1;
+    }
+    print "[PASS] $t\n";
+    print $out if $is_verbose;
+    return 0;
+}
