@@ -220,6 +220,17 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         ok = FALSE;
         goto cleanup;
     }
+    if (!PL_curstack || !(SvFLAGS(PL_curstack) & SVpav_REAL)) {
+        err = "PERL_RC_STACK build loaded into non-RC-stack perl (PL_curstack lacks SVpav_REAL)";
+        ok = FALSE;
+        goto cleanup;
+    }
+#else
+    if (!PL_curstack || (SvFLAGS(PL_curstack) & SVpav_REAL)) {
+        err = "non-RC-stack build loaded into PERL_RC_STACK perl (PL_curstack has SVpav_REAL)";
+        ok = FALSE;
+        goto cleanup;
+    }
 #endif
 
 cleanup:
