@@ -6,8 +6,8 @@ use File::Spec;
 use Getopt::Long qw(GetOptions);
 
 my $repo_root = File::Spec->rel2abs(File::Spec->catdir(dirname(__FILE__), '..'));
-my $default_thr = '/home/steffenm/src/perl5-builds/5.44-thr/bin/perl';
-my $default_rc  = '/home/steffenm/src/perl5-builds/5.44-rc-dbg/bin/perl';
+my $default_thr = '../perl5-builds/5.44-thr/bin/perl';
+my $default_rc  = '../perl5-builds/5.44-rc-dbg/bin/perl';
 
 my $perl_bin = (-x $default_thr) ? $default_thr : (-x $default_rc ? $default_rc : $^X);
 my $supp_file = File::Spec->catfile($repo_root, 'tools', 'perl-valgrind.supp');
