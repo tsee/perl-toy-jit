@@ -368,7 +368,7 @@ jit_rpeep_cb(pTHX_ OP *o)
             if (!jit_opset_insert(g_active_rpeep_set, cur)) {
                 break;
             }
-            if (cur->op_type == OP_ENTERITER) {
+            if (cur->op_type == OP_ENTERITER || cur->op_type == OP_ENTERLOOP) {
                 jit_table_register_candidate(aTHX_ cur);
             }
         }

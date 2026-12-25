@@ -29,10 +29,11 @@ typedef struct {
 } DeoptSlot;
 
 typedef enum {
-    JIT_REBUILD_NONE        = 0,
-    JIT_REBUILD_LAZYIV      = 1,
-    JIT_REBUILD_PLAIN       = 2,
-    JIT_REBUILD_PLAIN_BLOCK = 3
+    JIT_REBUILD_NONE         = 0,
+    JIT_REBUILD_LAZYIV       = 1,
+    JIT_REBUILD_PLAIN        = 2,
+    JIT_REBUILD_PLAIN_BLOCK  = 3,
+    JIT_REBUILD_LAZYIV_BLOCK = 4
 } JitLoopRebuildKind;
 
 typedef struct {
