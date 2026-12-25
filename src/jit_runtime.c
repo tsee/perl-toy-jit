@@ -246,21 +246,136 @@ jit_table_restore_all(pTHX)
     JIT_UNLOCK();
 }
 
+#define JIT_OPSET_INLINE_CAP 256
+
+typedef struct JitOpSet {
+    OP    **slots;
+    size_t  cap;
+    size_t  count;
+    OP     *inline_slots[JIT_OPSET_INLINE_CAP];
+} JitOpSet;
+
+typedef struct JitRpeepFrame {
+    JitOpSet  set;
+    JitOpSet *prev;
+} JitRpeepFrame;
+
+static JitOpSet *g_active_rpeep_set = NULL;
+
+static void
+jit_opset_init(JitOpSet *s)
+{
+    memset(s->inline_slots, 0, sizeof(s->inline_slots));
+    s->slots = s->inline_slots;
+    s->cap   = JIT_OPSET_INLINE_CAP;
+    s->count = 0;
+}
+
+static void
+jit_opset_free(JitOpSet *s)
+{
+    if (s->slots && s->slots != s->inline_slots) {
+        free(s->slots);
+    }
+    s->slots = NULL;
+    s->cap   = 0;
+    s->count = 0;
+}
+
+static bool
+jit_opset_insert(JitOpSet *s, OP *op)
+{
+    size_t mask;
+    size_t idx;
+
+    if (!op) {
+        return FALSE;
+    }
+    if ((s->count + 1) * 2 > s->cap) {
+        size_t new_cap = s->cap * 2;
+        OP **new_slots = (OP **)calloc(new_cap, sizeof(OP *));
+        size_t i;
+        if (!new_slots) {
+            return FALSE;
+        }
+        mask = new_cap - 1;
+        for (i = 0; i < s->cap; i++) {
+            OP *old = s->slots[i];
+            if (old) {
+                size_t j = jit_hash_op(old, mask);
+                while (new_slots[j] != NULL) {
+                    j = (j + 1) & mask;
+                }
+                new_slots[j] = old;
+            }
+        }
+        if (s->slots != s->inline_slots) {
+            free(s->slots);
+        }
+        s->slots = new_slots;
+        s->cap   = new_cap;
+    }
+
+    mask = s->cap - 1;
+    idx  = jit_hash_op(op, mask);
+    while (s->slots[idx] != NULL) {
+        if (s->slots[idx] == op) {
+            return FALSE;
+        }
+        idx = (idx + 1) & mask;
+    }
+    s->slots[idx] = op;
+    s->count++;
+    return TRUE;
+}
+
+static void
+jit_rpeep_frame_cleanup(pTHX_ void *ptr)
+{
+    JitRpeepFrame *f = (JitRpeepFrame *)ptr;
+    PERL_UNUSED_CONTEXT;
+    jit_opset_free(&f->set);
+    g_active_rpeep_set = f->prev;
+}
+
 static void
 jit_rpeep_cb(pTHX_ OP *o)
 {
     OP *cur;
+    bool was_opt = (o != NULL && o->op_opt != 0);
+    bool active;
+    bool pushed_frame = FALSE;
+    JitRpeepFrame frame;
+
+    active = (g_abi_ok && g_enabled && !jit_atomic_load_u32(&g_disabled_threads));
+    if (active && !was_opt && !g_active_rpeep_set) {
+        jit_opset_init(&frame.set);
+        frame.prev = g_active_rpeep_set;
+        g_active_rpeep_set = &frame.set;
+        ENTER;
+        SAVEDESTRUCTOR_X(jit_rpeep_frame_cleanup, &frame);
+        pushed_frame = TRUE;
+    }
+
     if (g_orig_rpeepp) {
         g_orig_rpeepp(aTHX_ o);
     }
-    if (!g_abi_ok || !g_enabled || jit_atomic_load_u32(&g_disabled_threads)) {
-        return;
-    }
-    g_rpeep_calls++;
-    for (cur = o; cur != NULL; cur = cur->op_next) {
-        if (cur->op_type == OP_ENTERITER) {
-            jit_table_register_candidate(aTHX_ cur);
+
+    if (!was_opt && g_abi_ok && g_enabled
+        && !jit_atomic_load_u32(&g_disabled_threads) && g_active_rpeep_set) {
+        g_rpeep_calls++;
+        for (cur = o; cur != NULL; cur = cur->op_next) {
+            if (!jit_opset_insert(g_active_rpeep_set, cur)) {
+                break;
+            }
+            if (cur->op_type == OP_ENTERITER) {
+                jit_table_register_candidate(aTHX_ cur);
+            }
         }
+    }
+
+    if (pushed_frame) {
+        LEAVE;
     }
 }
 

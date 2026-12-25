@@ -17,4 +17,5 @@ Revision history for Perl::JIT
       verified across 5.44-thr, 5.44-rc-dbg, 5.44-nothr, 5.44-asan, and Valgrind.
     - M0.5: Add statistical benchmark suite (bench/run-benchmarks.pl,
       bench/bench-worker.pl, bench/compare-results.pl, suite-manifest.json,
-      Tier A kernels, Tier D core-only macro seeds, and Tier E guardrails).
+      Tier A kernels, Tier D core-only macro seeds, and Tier E guardrails);
+      fix jit_rpeep_cb infinite loop on cyclic op_next chains (while(1)).

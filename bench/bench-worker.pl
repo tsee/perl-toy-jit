@@ -84,7 +84,7 @@ if ($kind eq 'oneshot') {
                 }
                 $batch *= 5;
             }
-            $iters = $batch if $iters == 1;
+            $iters = ($batch > 10_000 ? 10_000 : $batch) if $iters == 1;
         }
 
         my @t;

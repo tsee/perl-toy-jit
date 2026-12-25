@@ -115,4 +115,36 @@ PERL
     is($out, "1:1\n", 'L-3: arena_bytes_mapped respected max_code_bytes cap');
 }
 
+# Cyclic op_next chains (while(1), for(;;)), branched Pattern A, and JSON::PP
+{
+    my $w = eval 'my $n = 0; while (1) { $n++; last if $n == 3; } $n';
+    is($w, 3, 'rpeep handles while (1) op_next cycle without hanging');
+
+    my $f = eval 'my $n = 0; for (;;) { $n++; last if $n == 4; } $n';
+    is($f, 4, 'rpeep handles for (;;) op_next cycle without hanging');
+
+    my $before = Perl::JIT::stats()->{regions_compiled};
+    my $b = eval q{
+        my $flag = 2;
+        my $s = 0;
+        if ($flag == 1) {
+            $s = -1;
+        } elsif ($flag == 2) {
+            for my $i (1 .. 10) {
+                $s += $i;
+            }
+        } else {
+            $s = -2;
+        }
+        $s;
+    };
+    is($b, 55, 'branched Pattern A loop inside elsif returns exact sum 55');
+    ok(Perl::JIT::stats()->{regions_compiled} > $before,
+        'branched Pattern A loop inside elsif was compiled');
+
+    require JSON::PP;
+    my $dec = JSON::PP::decode_json('{"k":[1,2,3]}');
+    is_deeply($dec, { k => [1, 2, 3] }, 'JSON::PP::decode_json works cleanly under Perl::JIT');
+}
+
 done_testing();
