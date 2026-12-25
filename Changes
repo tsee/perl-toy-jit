@@ -19,3 +19,8 @@ Revision history for Perl::JIT
       bench/bench-worker.pl, bench/compare-results.pl, suite-manifest.json,
       Tier A kernels, Tier D core-only macro seeds, and Tier E guardrails);
       fix jit_rpeep_cb infinite loop on cyclic op_next chains (while(1)).
+    - M1: Add CFG-SSA Perl-IR (jit_ir.[ch]), strict-whitelist Pattern A/C
+      optree frontend (jit_frontend.[ch]) with IV/NV/use-integer/branches/
+      loop-locals, Perl-IR -> dstogov/ir lowering, default threshold=50,
+      t/07-m1-numeric-loops.t, parallel test/Valgrind runners, Dumbbench v6
+      integration, and M1 Tier A benchmarks.

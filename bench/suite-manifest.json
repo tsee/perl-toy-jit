@@ -14,6 +14,34 @@
     "script": "bench/kernels/a_pattern_a_compile_latency.pl"
   },
   {
+    "id": "a_pattern_c_multi_var",
+    "tier": "A",
+    "milestone": "M1",
+    "kind": "steady",
+    "script": "bench/kernels/a_pattern_c_for.pl"
+  },
+  {
+    "id": "a_fp_horner_mandelbrot",
+    "tier": "A",
+    "milestone": "M1",
+    "kind": "steady",
+    "script": "bench/kernels/a_fp_mandelbrot.pl"
+  },
+  {
+    "id": "a_use_integer_fnv1a",
+    "tier": "A",
+    "milestone": "M1",
+    "kind": "steady",
+    "script": "bench/kernels/a_integer_hash.pl"
+  },
+  {
+    "id": "a_deopt_late_overflow",
+    "tier": "A",
+    "milestone": "M1",
+    "kind": "steady",
+    "script": "bench/kernels/a_late_overflow.pl"
+  },
+  {
     "id": "d_json_pp_decode",
     "tier": "D",
     "milestone": "M0",
