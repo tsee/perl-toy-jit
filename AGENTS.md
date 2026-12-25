@@ -6,15 +6,15 @@ For general development practices, see ../AGENTS.md as well.
 
 ## 1. Mission & Non-Negotiable Architecture
 
-We are building an **incremental, CPAN-compatible JIT compiler for Perl 5** shipped as a **pure-C XS module** (no fork of `Perl/perl5`).
+We are building an **incremental, CPAN-compatible JIT compiler for Perl 5.44+** shipped as a **pure-C XS module** (no fork of `Perl/perl5`).
 
 * **No core fork & direct `op_ppaddr` dispatch:** Use `PL_rpeepp` **only** to attach `jit_profile_trampoline` to candidate entry ops; compile lazily at runtime (`PERL_JIT_THRESHOLD`, default `50` in M1, `1` in M0/tests) and hot-swap **`entry_op->op_ppaddr = compiled_code_fn`** directly (`OP* (*)(pTHX)` — zero hot-path hash-table lookup). Keep `op_type`, flags, child links, and the original optree untouched for deoptimization, `B::*`, and `Perl::JIT::disable()`.
 * **Decoupled middle-end + single pure-C backend:** Lower post-peephole optrees into our small CFG-SSA **Perl-IR** (`docs/05-perl-ir-deopt-and-jmpenv-protocol.md`), then lower to **`dstogov/ir`** (sole M0 backend; compile vendored `vendor/ir/dynasm/minilua.c` with Perl's C compiler at build time to generate the OS/ABI-specific `ir_emit_x86.h` / `ir_emit_aarch64.h` — see `docs/08-m0-implementation-playbook.md`; `vnmakarov/mir` is Plan B *only* if blocked in M0.3). **Do NOT roll a custom assembler or register allocator.**
-* **Full CI build matrix (mandatory on every milestone):**
+* **Full CI build matrix (mandatory on every milestone, using unstripped debug builds in `/home/steffenm/src/perl5-builds/5.44-*`):**
   1. Stock Perl 5.44 (classic non-RC stack, threaded `MULTIPLICITY`),
-  2. `-DPERL_RC_STACK -DDEBUGGING` Perl build,
-  3. Non-threaded (`!MULTIPLICITY`) Perl build,
-  4. AddressSanitizer / Valgrind.
+  2. `-DPERL_RC_STACK -DDEBUGGING` Perl 5.44 build,
+  3. Non-threaded (`!MULTIPLICITY`) Perl 5.44 build,
+  4. AddressSanitizer (`5.44-asan`) and Perl-specific Valgrind (`tools/run-valgrind.pl` with `PERL_DESTRUCT_LEVEL=2` and `tools/perl-valgrind.supp`).
 * **Benchmark-gated discipline:** Gate every milestone with `Dumbbench`. Seed a real-world macro-benchmark suite (`bench/macro_baseline.pl`: pure-Perl JSON decode, blessed-hash `Moo` accessors, tree walk) at M0.5 so M2–M3 target real Perl bottlenecks, not just numeric loops.
 
 ---
