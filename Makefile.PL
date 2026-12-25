@@ -1,6 +1,48 @@
 use strict;
 use warnings;
+use Config ();
 use ExtUtils::MakeMaker;
+
+my $arch = $Config::Config{archname} // '';
+my ($ir_target, $dasm_arch, $dasm_flags);
+if ($arch =~ /x86_64|amd64/i) {
+    $ir_target  = 'IR_TARGET_X64';
+    $dasm_arch  = 'x86';
+    $dasm_flags = '-M -D X64=1';
+    if ($^O eq 'darwin') {
+        $dasm_flags .= ' -D X64APPLE=1';
+    } elsif ($^O eq 'MSWin32') {
+        $dasm_flags .= ' -D X64WIN=1';
+    }
+} elsif ($arch =~ /aarch64|arm64/i) {
+    $ir_target  = 'IR_TARGET_AARCH64';
+    $dasm_arch  = 'aarch64';
+    $dasm_flags = '-M';
+} else {
+    die "Unsupported architecture '$arch' for dstogov/ir (need x86_64 or aarch64)\n";
+}
+
+my @ir_sources = qw(
+    ir
+    ir_strtab
+    ir_cfg
+    ir_sccp
+    ir_gcm
+    ir_ra
+    ir_ra_fast
+    ir_emit
+    ir_check
+    ir_dump
+    ir_save
+    ir_gdb
+    ir_perf
+    ir_cpuinfo
+);
+
+my @ir_objs = map { "$_\$(OBJ_EXT)" } @ir_sources;
+my $ir_emit_h = "vendor/ir/ir_emit_${dasm_arch}.h";
+my $ir_dasc   = "vendor/ir/ir_${dasm_arch}.dasc";
+my $ir_arch_h = "vendor/ir/ir_${dasm_arch}.h";
 
 WriteMakefile(
     NAME             => 'Perl::JIT',
@@ -10,20 +52,65 @@ WriteMakefile(
     AUTHOR           => 'Steffen Mueller',
     LICENSE          => 'perl_5',
     XS               => { 'src/JIT.xs' => 'JIT.c' },
-    OBJECT           => 'JIT$(OBJ_EXT) jit_runtime$(OBJ_EXT)',
-    INC              => '-Isrc',
-    clean            => { FILES => 'JIT.c JIT.bs JIT.xsc jit_runtime$(OBJ_EXT)' },
+    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', @ir_objs),
+    INC              => '-Isrc -Ivendor/ir',
+    DEFINE           => "-D$ir_target",
+    LIBS             => ['-lm'],
+    clean            => {
+        FILES => join(' ',
+            'JIT.c', 'JIT.bs', 'JIT.xsc',
+            'jit_runtime$(OBJ_EXT)',
+            'minilua', 'gen_ir_fold_hash',
+            $ir_emit_h, 'vendor/ir/ir_fold_hash.h',
+            @ir_objs
+        ),
+    },
 );
 
 sub MY::postamble {
-    return <<'MAKE_FRAG';
+    my $host_cc = $Config::Config{cc} || 'cc';
+    my $cccdl   = $Config::Config{cccdlflags} // '-fPIC';
+    my $san     = '';
+    if (($Config::Config{ccflags} // '') =~ /(-fsanitize=[^\s]+)/) {
+        $san = " $1 -fno-omit-frame-pointer";
+    }
+    my $ir_cflags = "-Ivendor/ir -D$ir_target -O2 -g $cccdl -Wall -Wextra -Wno-unused-parameter$san";
+
+    my $rules = <<"MAKE_FRAG";
 JIT.c : src/JIT.xs
-	$(XSUBPPRUN) $(XSPROTOARG) $(XSUBPPARGS) $(XSUBPP_EXTRA_ARGS) src/JIT.xs > JIT.xsc
-	$(MV) JIT.xsc JIT.c
+	\$(XSUBPPRUN) \$(XSPROTOARG) \$(XSUBPPARGS) \$(XSUBPP_EXTRA_ARGS) src/JIT.xs > JIT.xsc
+	\$(MV) JIT.xsc JIT.c
 
-JIT$(OBJ_EXT) : src/jit_perl_offsets.h src/jit_runtime.h
+JIT\$(OBJ_EXT) : src/jit_perl_offsets.h src/jit_runtime.h
 
-jit_runtime$(OBJ_EXT) : src/jit_runtime.c src/jit_runtime.h src/jit_perl_offsets.h
-	$(CCCMD) $(CCCDLFLAGS) "-I$(PERL_INC)" $(PASTHRU_DEFINE) $(DEFINE) src/jit_runtime.c
+jit_runtime\$(OBJ_EXT) : src/jit_runtime.c src/jit_runtime.h src/jit_perl_offsets.h
+	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_runtime.c
+
+minilua : vendor/ir/dynasm/minilua.c
+	$host_cc -O2 vendor/ir/dynasm/minilua.c -lm -o minilua
+
+$ir_emit_h : $ir_dasc minilua
+	./minilua vendor/ir/dynasm/dynasm.lua $dasm_flags -o $ir_emit_h $ir_dasc
+
+gen_ir_fold_hash : vendor/ir/gen_ir_fold_hash.c vendor/ir/ir_strtab.c vendor/ir/ir.h
+	$host_cc -O2 -Ivendor/ir vendor/ir/gen_ir_fold_hash.c -o gen_ir_fold_hash
+
+vendor/ir/ir_fold_hash.h : gen_ir_fold_hash vendor/ir/ir_fold.h vendor/ir/ir.h
+	./gen_ir_fold_hash < vendor/ir/ir_fold.h > vendor/ir/ir_fold_hash.h
+
 MAKE_FRAG
+
+    for my $s (@ir_sources) {
+        my $extra_deps = '';
+        $extra_deps .= ' vendor/ir/ir_fold.h vendor/ir/ir_fold_hash.h' if $s eq 'ir';
+        $extra_deps .= " $ir_arch_h $ir_emit_h" if $s eq 'ir_emit';
+        $extra_deps .= " $ir_arch_h" if $s eq 'ir_ra' || $s eq 'ir_ra_fast';
+        $rules .= <<"MAKE_FRAG";
+$s\$(OBJ_EXT) : vendor/ir/$s.c vendor/ir/ir.h vendor/ir/ir_private.h$extra_deps
+	\$(CC) -c $ir_cflags -o \$@ vendor/ir/$s.c
+
+MAKE_FRAG
+    }
+
+    return $rules;
 }

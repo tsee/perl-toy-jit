@@ -11,5 +11,7 @@ JIT.bs
 *.bundle
 *.dll
 minilua
+gen_ir_fold_hash
 vendor/ir/ir_emit_*.h
+vendor/ir/ir_fold_hash.h
 bench/results/
