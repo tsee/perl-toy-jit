@@ -444,8 +444,8 @@ jit_emit_hv_fetch(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg,
                   bool is_dyn, ir_ref live_buf, const ir_ref *val_map)
 {
     bool is_defer = ins->imm_u8 ? TRUE : FALSE;
-    ir_ref ok_ends[8];
-    ir_ref ok_vals[8];
+    ir_ref ok_ends[12];
+    ir_ref ok_vals[12];
     uint32_t n_ok = 0;
     ir_ref hv_arr, if_no_arr, hv_max, b_idx, he, step;
 
@@ -474,7 +474,7 @@ jit_emit_hv_fetch(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg,
         if (is_defer) {
             jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id, snap, live_buf, val_map);
         }
-        else if (!is_dyn || step == 0) {
+        else if (step == 0) {
             ok_ends[n_ok] = ir_END();
             ok_vals[n_ok] = JIT_PL_ADDR(thx_ref, sv_undef);
             n_ok++;
@@ -565,7 +565,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref lo_ref = IR_UNUSED, hi_ref = IR_UNUSED;
     ir_ref iter_av = IR_UNUSED, ary_base_ref = IR_UNUSED, ary_fill_ref = IR_UNUSED;
     ir_ref dyn_key_buf = IR_UNUSED;
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
     ir_ref obj_fields_ref = IR_UNUSED;
 #endif
     ir_ref var_svs[JIT_MAX_VARS];
@@ -749,7 +749,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 
     /* 3. Pad variable, class field, and invariant container guards */
     curpad = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpad));
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
     if (fn.methstart_op != NULL) {
         ir_ref self_sv, sf, if_srok, obj, of, if_obj, obj_any, maxf, if_maxf;
         self_sv = ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(fn.self_padix * sizeof(SV *))));
@@ -788,7 +788,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         var_svs[v_idx] = sv;
         f_sv = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
 
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
         if (vi->flags & JIT_VAR_OBJECT_FIELD) {
             ir_ref fld_sv = ir_LOAD_A(ir_ADD_OFFSET(obj_fields_ref,
                                                     (intptr_t)(vi->obj_field_ix * sizeof(SV *))));
@@ -1159,7 +1159,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 
             case JIR_LOAD_ITER_ELEM: {
                 ir_ref ix_val = val_map[ins->op1];
-                ir_ref elem = ir_LOAD_A(ir_ADD_A(ary_base_ref, ir_SHL_A(ix_val, ir_CONST_ADDR(3))));
+                ir_ref elem = ir_LOAD_A(ir_ADD_A(ary_base_ref,
+                                                 ir_SHL_A(ir_BITCAST_A(ix_val), ir_CONST_ADDR(3))));
                 ir_ref if_null = ir_IF(ir_EQ(elem, ir_CONST_ADDR(NULL)));
                 ir_IF_TRUE_cold(if_null);
                 jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
@@ -1259,7 +1260,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_IF_TRUE(if_inb);
                 {
                     ir_ref arr = ir_LOAD_A(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_AV_ARRAY));
-                    ir_ref elem = ir_LOAD_A(ir_ADD_A(arr, ir_SHL_A(idx, ir_CONST_ADDR(3))));
+                    ir_ref elem = ir_LOAD_A(ir_ADD_A(arr, ir_SHL_A(ir_BITCAST_A(idx), ir_CONST_ADDR(3))));
                     ir_ref if_null = ir_IF(ir_EQ(elem, ir_CONST_ADDR(NULL)));
                     ir_IF_TRUE_cold(if_null);
                     if (is_defer) {

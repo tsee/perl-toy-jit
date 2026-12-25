@@ -28,7 +28,7 @@
 #define JIT_OFF_HEK_HASH      offsetof(HEK, hek_hash)
 #define JIT_OFF_XPVMG_STASH   offsetof(XPVMG, xmg_stash)
 
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
 #  define JIT_OFF_XPVOBJ_MAXFIELD offsetof(XPVOBJ, xobject_maxfield)
 #  define JIT_OFF_XPVOBJ_FIELDS   offsetof(XPVOBJ, xobject_fields)
 #endif
@@ -67,7 +67,7 @@ STATIC_ASSERT_DECL(offsetof(XPVIV, xiv_u.xivu_iv) == offsetof(XPVNV, xiv_u.xivu_
 STATIC_ASSERT_DECL(sizeof(((XPVAV *)0)->xav_fill) == 8);
 STATIC_ASSERT_DECL(sizeof(((XPVHV *)0)->xhv_max) == 8);
 STATIC_ASSERT_DECL(sizeof(((HEK *)0)->hek_hash) == 4);
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
 STATIC_ASSERT_DECL(sizeof(SSize_t) == 8);
 STATIC_ASSERT_DECL(sizeof(((XPVOBJ *)0)->xobject_maxfield) == sizeof(SSize_t));
 #endif
@@ -130,7 +130,7 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
     AV *av       = NULL;
     HV *hv       = NULL;
     SV *rv       = NULL;
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
     SV *obj      = NULL;
 #endif
     bool ok      = TRUE;
@@ -264,7 +264,7 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         }
     }
 
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
     /* 8. SVt_PVOBJ offsets */
     obj = newSV_type(SVt_PVOBJ);
     if ((const void *)((const char *)SvANY(obj) + JIT_OFF_XPVOBJ_MAXFIELD) != (const void *)&ObjectMAXFIELD(obj)
@@ -325,7 +325,7 @@ cleanup:
     if (av)       SvREFCNT_dec((SV *)av);
     if (rv)       SvREFCNT_dec(rv);
     if (hv)       SvREFCNT_dec((SV *)hv);
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
     if (obj)      SvREFCNT_dec(obj);
 #endif
     if (err_out) *err_out = err;

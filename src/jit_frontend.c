@@ -543,7 +543,7 @@ jit_extract_methstart_fields(const OP *ms_op, JitMethField *out, U16 max_out,
 static bool
 fe_detect_class_fields(pTHX_ FeCtx *fe)
 {
-#ifdef SVt_PVOBJ
+#ifdef ObjectFIELDS
     CV *curcv = NULL;
     OP *op;
     U16 steps = 0;
@@ -1953,6 +1953,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             for (s = 0; s < plan.num_steps; s++) {
                 const MderefStep *st = &plan.steps[s];
                 bool is_hv = (st->kind == MSTEP_RV_HV || st->kind == MSTEP_PAD_HV);
+                U8 step_defer = (s + 1 < plan.num_steps || plan.is_defer) ? 1 : 0;
                 I32 container_val = JIT_VAL_NONE;
                 if (st->kind == MSTEP_RV_HV || st->kind == MSTEP_RV_AV) {
                     I32 rv_in;
@@ -1983,7 +1984,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                                           container_val, JIT_VAL_NONE);
                         if (res < 0) return FALSE;
                         fe->fn->insns[res].imm_ptr = (void *)st->key_sv;
-                        fe->fn->insns[res].imm_u8  = plan.is_defer ? 1 : 0;
+                        fe->fn->insns[res].imm_u8  = step_defer;
                     }
                     else {
                         I32 kv = fe_find_var(fe, st->idx_padix);
@@ -1995,7 +1996,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                                           container_val, cur_vals[kv]);
                         if (res < 0) return FALSE;
                         fe->fn->insns[res].imm_u32 = (U32)dk_slot;
-                        fe->fn->insns[res].imm_u8  = plan.is_defer ? 1 : 0;
+                        fe->fn->insns[res].imm_u8  = step_defer;
                     }
                     fe->fn->insns[res].snap_id = snap_id;
                     cur_sv = res;
@@ -2017,7 +2018,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     res = jit_ir_emit(fe->fn, bb_id, JIR_AV_FETCH, JT_SV, container_val, idx_val);
                     if (res < 0) return FALSE;
                     fe->fn->insns[res].snap_id = snap_id;
-                    fe->fn->insns[res].imm_u8  = plan.is_defer ? 1 : 0;
+                    fe->fn->insns[res].imm_u8  = step_defer;
                     cur_sv = res;
                 }
             }
