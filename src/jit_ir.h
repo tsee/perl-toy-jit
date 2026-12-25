@@ -7,22 +7,27 @@
 
 #define JIT_MAX_VARS       32
 #define JIT_MAX_BLOCKS     64
-#define JIT_MAX_INSNS      512
-#define JIT_MAX_SNAPS      64
+#define JIT_MAX_INSNS      1024
+#define JIT_MAX_SNAPS      128
 #define JIT_MAX_PREDS      8
 #define JIT_MAX_STACK_LIVE 16
+#define JIT_MAX_DYN_KEYS   8
 #define JIT_VAL_NONE       (-1)
 
 typedef enum {
     JT_VOID = 0,
     JT_I64  = 1,
     JT_F64  = 2,
-    JT_BOOL = 3
+    JT_BOOL = 3,
+    JT_SV   = 4,
+    JT_AV   = 5,
+    JT_HV   = 6
 } JitType;
 
 typedef enum {
     JIT_LOOP_PATTERN_A = 1,
-    JIT_LOOP_PATTERN_C = 2
+    JIT_LOOP_PATTERN_C = 2,
+    JIT_LOOP_PATTERN_B = 3
 } JitLoopKind;
 
 typedef enum {
@@ -76,22 +81,40 @@ typedef enum {
     /* Top-of-loop safe signal check (snap_id >= 0) */
     JIR_CHECK_SIG,
 
+    /* M2 Pattern B & container/object operations */
+    JIR_ARY_AV,
+    JIR_ARY_BASE,
+    JIR_ARY_FILL,
+    JIR_LOAD_ITER_ELEM,
+    JIR_RV_TO_HV,
+    JIR_RV_TO_AV,
+    JIR_HV_FETCH_CONST,
+    JIR_HV_FETCH_DYN,
+    JIR_AV_FETCH,
+    JIR_UNBOX_IV,
+    JIR_UNBOX_NV,
+    JIR_SV_TRUTHY,
+    JIR_SV_DEFINED,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
     JIR_RET_EXIT
 } JitIrOp;
 
-#define JIT_VAR_READ       0x01
-#define JIT_VAR_WRITTEN    0x02
-#define JIT_VAR_LOOP_ITER  0x04
-#define JIT_VAR_LOOP_LOCAL 0x08
+#define JIT_VAR_READ         0x01
+#define JIT_VAR_WRITTEN      0x02
+#define JIT_VAR_LOOP_ITER    0x04
+#define JIT_VAR_LOOP_LOCAL   0x08
+#define JIT_VAR_OBJECT_FIELD 0x10
+#define JIT_VAR_INVARIANT_SV 0x20
 
 typedef struct {
     PADOFFSET padix;
     U8        flags;
     JitType   entry_type;
     JitType   loop_type;
+    U32       obj_field_ix;
 } JitVarInfo;
 
 typedef struct {
@@ -108,6 +131,8 @@ typedef struct {
     I32           stack_val_id[JIT_MAX_STACK_LIVE];
     I32           loop_cur_val_id;
     I32           loop_end_val_id;
+    I32           loop_ary_val_id;
+    I32           loop_elem_val_id;
 } JitSnapSpec;
 
 typedef struct {
@@ -125,6 +150,9 @@ typedef struct {
     I32      op2;
     I64      imm_i64;
     double   imm_f64;
+    void    *imm_ptr;
+    U32      imm_u32;
+    U8       imm_u8;
     I32      snap_id;
     U32      phi_start;
     U16      phi_count;
@@ -147,6 +175,12 @@ typedef struct {
     LOOP        *loop_op;
     OP          *exit_op;
     PADOFFSET    iter_padix;
+    PADOFFSET    ary_padix;
+    OP          *methstart_op;
+    PADOFFSET    self_padix;
+    U32          max_obj_fieldix;
+    U16          num_dyn_keys;
+    U16          dyn_key_var[JIT_MAX_DYN_KEYS];
     U16          num_vars;
     JitVarInfo   vars[JIT_MAX_VARS];
     U16          num_blocks;
@@ -186,6 +220,7 @@ bool jit_ir_emit_ret_exit(JitFunc *fn, U16 bb_id);
 
 I32  jit_ir_add_snap(JitFunc *fn, const JitSnapSpec *spec);
 
+void jit_ir_gvn(JitFunc *fn);
 bool jit_ir_verify(const JitFunc *fn);
 void jit_ir_dump(const JitFunc *fn, char *buf, size_t buf_len);
 

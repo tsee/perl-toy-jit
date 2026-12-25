@@ -338,6 +338,8 @@ jit_ir_verify(const JitFunc *fn)
                 return FALSE;
             }
             switch (ins->op) {
+            case JIR_NOP:
+                break;
             case JIR_PHI: {
                 U16 p;
                 if (ins->phi_count != bb->num_preds) {
@@ -419,6 +421,41 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_ARY_AV:
+            case JIR_ARY_BASE:
+            case JIR_ARY_FILL:
+                break;
+            case JIR_LOAD_ITER_ELEM:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_RV_TO_HV:
+            case JIR_RV_TO_AV:
+            case JIR_UNBOX_IV:
+            case JIR_UNBOX_NV:
+            case JIR_SV_TRUTHY:
+            case JIR_SV_DEFINED:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_FETCH_CONST:
+            case JIR_HV_FETCH_DYN:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_AV_FETCH:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_AV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                break;
             case JIR_BR:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_BOOL)) {
                     return FALSE;
@@ -481,10 +518,198 @@ jit_ir_op_name(JitIrOp op)
     case JIR_CMP_F64:         return "cmp.f64";
     case JIR_NOT_BOOL:        return "not.bool";
     case JIR_CHECK_SIG:       return "check_sig";
+    case JIR_ARY_AV:          return "ary_av";
+    case JIR_ARY_BASE:        return "ary_base";
+    case JIR_ARY_FILL:        return "ary_fill";
+    case JIR_LOAD_ITER_ELEM:  return "load_iter_elem";
+    case JIR_RV_TO_HV:        return "rv_to_hv";
+    case JIR_RV_TO_AV:        return "rv_to_av";
+    case JIR_HV_FETCH_CONST:  return "hv_fetch_const";
+    case JIR_HV_FETCH_DYN:    return "hv_fetch_dyn";
+    case JIR_AV_FETCH:        return "av_fetch";
+    case JIR_UNBOX_IV:        return "unbox_iv";
+    case JIR_UNBOX_NV:        return "unbox_nv";
+    case JIR_SV_TRUTHY:       return "sv_truthy";
+    case JIR_SV_DEFINED:      return "sv_defined";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
     default:                  return "?";
+    }
+}
+
+static void
+jit_ir_rpo_dfs(const JitFunc *fn, U16 bb_id, U8 *vis, U16 *rpo_rev, U16 *cnt)
+{
+    const JitBlock *bb = &fn->blocks[bb_id];
+    U8 s;
+    if (vis[bb_id]) {
+        return;
+    }
+    vis[bb_id] = 1;
+    for (s = 0; s < bb->num_succs; s++) {
+        jit_ir_rpo_dfs(fn, bb->succ[s], vis, rpo_rev, cnt);
+    }
+    rpo_rev[(*cnt)++] = bb_id;
+}
+
+static bool
+jit_ir_is_gvn_op(JitIrOp op)
+{
+    switch (op) {
+    case JIR_RV_TO_HV:
+    case JIR_RV_TO_AV:
+    case JIR_HV_FETCH_CONST:
+    case JIR_HV_FETCH_DYN:
+    case JIR_AV_FETCH:
+    case JIR_UNBOX_IV:
+    case JIR_UNBOX_NV:
+    case JIR_SV_DEFINED:
+    case JIR_SV_TRUTHY:
+    case JIR_I64_TO_F64:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static I32
+jit_ir_resolve_repl(const I32 *repl, I32 v)
+{
+    if (v < 0) {
+        return v;
+    }
+    return repl[v];
+}
+
+void
+jit_ir_gvn(JitFunc *fn)
+{
+    U8 vis[JIT_MAX_BLOCKS];
+    U16 rpo_rev[JIT_MAX_BLOCKS];
+    U16 rpo_cnt = 0;
+    uint64_t dom[JIT_MAX_BLOCKS];
+    uint64_t all_reach = 0;
+    I32 repl[JIT_MAX_INSNS];
+    I32 canon[JIT_MAX_INSNS];
+    U32 n_canon = 0;
+    U16 i;
+    U32 u;
+    I32 r_i;
+    bool changed = TRUE;
+
+    if (!fn || fn->num_blocks == 0 || fn->num_blocks > 64) {
+        return;
+    }
+
+    memset(vis, 0, sizeof(vis));
+    jit_ir_rpo_dfs(fn, fn->entry_bb, vis, rpo_rev, &rpo_cnt);
+    for (i = 0; i < fn->num_blocks; i++) {
+        if (vis[i]) {
+            all_reach |= ((uint64_t)1 << i);
+        }
+        dom[i] = 0;
+    }
+    dom[fn->entry_bb] = ((uint64_t)1 << fn->entry_bb);
+    for (i = 0; i < fn->num_blocks; i++) {
+        if (vis[i] && i != fn->entry_bb) {
+            dom[i] = all_reach;
+        }
+    }
+
+    while (changed) {
+        changed = FALSE;
+        for (r_i = (I32)rpo_cnt - 1; r_i >= 0; r_i--) {
+            U16 b = rpo_rev[r_i];
+            const JitBlock *bb = &fn->blocks[b];
+            uint64_t nd = all_reach;
+            U16 p;
+            if (b == fn->entry_bb) {
+                continue;
+            }
+            for (p = 0; p < bb->num_preds; p++) {
+                U16 pid = bb->preds[p];
+                if (vis[pid]) {
+                    nd &= dom[pid];
+                }
+            }
+            nd |= ((uint64_t)1 << b);
+            if (nd != dom[b]) {
+                dom[b] = nd;
+                changed = TRUE;
+            }
+        }
+    }
+
+    for (u = 0; u < fn->num_insns; u++) {
+        repl[u] = (I32)u;
+    }
+
+    for (r_i = (I32)rpo_cnt - 1; r_i >= 0; r_i--) {
+        U16 b = rpo_rev[r_i];
+        I32 cur = fn->blocks[b].first_ins;
+        while (cur >= 0) {
+            JitIns *ins = &fn->insns[cur];
+            ins->op1 = jit_ir_resolve_repl(repl, ins->op1);
+            ins->op2 = jit_ir_resolve_repl(repl, ins->op2);
+            if (jit_ir_is_gvn_op(ins->op)) {
+                U32 c;
+                bool hit = FALSE;
+                for (c = 0; c < n_canon; c++) {
+                    const JitIns *prev = &fn->insns[canon[c]];
+                    if ((dom[b] & ((uint64_t)1 << prev->bb_id)) != 0
+                        && prev->op == ins->op
+                        && prev->type == ins->type
+                        && prev->op1 == ins->op1
+                        && prev->op2 == ins->op2
+                        && prev->imm_ptr == ins->imm_ptr
+                        && prev->imm_u32 == ins->imm_u32
+                        && prev->imm_u8 == ins->imm_u8) {
+                        repl[cur] = canon[c];
+                        ins->op      = JIR_NOP;
+                        ins->type    = JT_VOID;
+                        ins->op1     = JIT_VAL_NONE;
+                        ins->op2     = JIT_VAL_NONE;
+                        ins->snap_id = -1;
+                        hit = TRUE;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    canon[n_canon++] = cur;
+                }
+            }
+            cur = ins->next_in_block;
+        }
+    }
+
+    for (u = 0; u < fn->num_insns; u++) {
+        if (fn->insns[u].op == JIR_PHI) {
+            U16 p;
+            for (p = 0; p < fn->insns[u].phi_count; p++) {
+                JitPhiArg *arg = &fn->phi_args[fn->insns[u].phi_start + p];
+                arg->val_id = jit_ir_resolve_repl(repl, arg->val_id);
+            }
+        }
+    }
+
+    for (i = 0; i < fn->num_vars; i++) {
+        fn->exit_vals[i] = jit_ir_resolve_repl(repl, fn->exit_vals[i]);
+    }
+
+    for (i = 0; i < fn->num_snaps; i++) {
+        JitSnapSpec *sp = &fn->snaps[i];
+        U16 k;
+        for (k = 0; k < sp->num_pad_slots; k++) {
+            sp->pad_val_id[k] = jit_ir_resolve_repl(repl, sp->pad_val_id[k]);
+        }
+        for (k = 0; k < sp->num_stack_slots; k++) {
+            sp->stack_val_id[k] = jit_ir_resolve_repl(repl, sp->stack_val_id[k]);
+        }
+        sp->loop_cur_val_id  = jit_ir_resolve_repl(repl, sp->loop_cur_val_id);
+        sp->loop_end_val_id  = jit_ir_resolve_repl(repl, sp->loop_end_val_id);
+        sp->loop_ary_val_id  = jit_ir_resolve_repl(repl, sp->loop_ary_val_id);
+        sp->loop_elem_val_id = jit_ir_resolve_repl(repl, sp->loop_elem_val_id);
     }
 }
 
