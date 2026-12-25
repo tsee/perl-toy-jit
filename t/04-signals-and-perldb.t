@@ -3,6 +3,7 @@ use warnings;
 use File::Spec;
 use Test::More;
 
+BEGIN { $ENV{PERL_JIT_THRESHOLD} //= 1; }
 use Perl::JIT;
 
 my $IV_MAX = (~0) >> 1;

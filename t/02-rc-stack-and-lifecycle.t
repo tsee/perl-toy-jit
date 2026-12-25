@@ -3,6 +3,7 @@ use warnings;
 use File::Spec;
 use Test::More;
 
+BEGIN { $ENV{PERL_JIT_THRESHOLD} //= 1; }
 use Perl::JIT;
 
 # T0.4a: 2,000x eval STRING churn exercising PL_opfreehook eviction

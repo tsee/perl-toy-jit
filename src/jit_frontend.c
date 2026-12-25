@@ -372,7 +372,8 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
 
     case OP_NEXT:
     case OP_LAST:
-        return !(op->op_flags & (OPf_KIDS | OPf_SPECIAL)) && cPVOPx(op)->op_pv == NULL;
+        return (op->op_flags & OPf_SPECIAL) != 0
+            && !(op->op_flags & (OPf_KIDS | OPf_STACKED));
 
     default:
         return FALSE;
@@ -382,12 +383,12 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
 static bool
 fe_discover_ops(pTHX_ FeCtx *fe)
 {
-    OP *queue[JIT_FE_MAX_OPS];
-    U16 qhead = 0, qtail = 0;
+    OP *stack[JIT_FE_MAX_OPS];
+    U16 top = 0;
 
-    queue[qtail++] = fe->cond_start;
-    while (qhead < qtail) {
-        OP *op = queue[qhead++];
+    stack[top++] = fe->cond_start;
+    while (top > 0) {
+        OP *op = stack[--top];
         if (!op || op == fe->leaveloop || op == fe->exit_op) {
             continue;
         }
@@ -403,8 +404,8 @@ fe_discover_ops(pTHX_ FeCtx *fe)
         fe->ops[fe->num_ops++] = op;
 
         if (op->op_type == OP_NEXT) {
-            if (qtail >= JIT_FE_MAX_OPS) return FALSE;
-            queue[qtail++] = fe->continue_op;
+            if (top >= JIT_FE_MAX_OPS) return FALSE;
+            stack[top++] = fe->continue_op;
             continue;
         }
         if (op->op_type == OP_LAST) {
@@ -413,13 +414,13 @@ fe_discover_ops(pTHX_ FeCtx *fe)
         if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
             OP *oth = cLOGOPx(op)->op_other;
             if (oth && oth != fe->leaveloop && oth != fe->exit_op) {
-                if (qtail >= JIT_FE_MAX_OPS) return FALSE;
-                queue[qtail++] = oth;
+                if (top >= JIT_FE_MAX_OPS) return FALSE;
+                stack[top++] = oth;
             }
         }
         if (op->op_next && op->op_next != fe->leaveloop && op->op_next != fe->exit_op) {
-            if (qtail >= JIT_FE_MAX_OPS) return FALSE;
-            queue[qtail++] = op->op_next;
+            if (top >= JIT_FE_MAX_OPS) return FALSE;
+            stack[top++] = op->op_next;
         }
     }
     return fe->num_ops > 0;
@@ -1503,6 +1504,37 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn)
         }
     }
 
+    /* Any op reached from >= 2 predecessors (e.g. join after if/elsif/else) is a leader */
+    {
+        U16 indeg[JIT_FE_MAX_OPS];
+        U16 j;
+        memset(indeg, 0, sizeof(indeg));
+        for (i = 0; i < fe.num_ops; i++) {
+            OP *op = fe.ops[i];
+            OP *t1 = NULL, *t2 = NULL;
+            if (op->op_type == OP_LAST) continue;
+            if (op->op_type == OP_NEXT) {
+                t1 = fe.continue_op;
+            }
+            else {
+                t1 = op->op_next;
+                if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
+                    t2 = cLOGOPx(op)->op_other;
+                }
+            }
+            for (j = 0; j < fe.num_ops; j++) {
+                if (fe.ops[j] == t1 || fe.ops[j] == t2) {
+                    indeg[j]++;
+                }
+            }
+        }
+        for (j = 0; j < fe.num_ops; j++) {
+            if (indeg[j] >= 2 && fe.ops[j] != fe.leaveloop && fe.ops[j] != fe.exit_op) {
+                if (fe_add_leader(&fe, fe.ops[j], FALSE) < 0) return FALSE;
+            }
+        }
+    }
+
     exit_bb = jit_ir_new_block(fn, FALSE);
     if (exit_bb < 0) return FALSE;
     fe.exit_bb  = (U16)exit_bb;
@@ -1647,11 +1679,24 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn)
                         else {
                             JitType pt = fn->vars[v].loop_type;
                             I32 phi;
-                            if (first < 0 || pt == JT_VOID) return FALSE;
+                            bool any_undef = FALSE;
+                            for (p = 0; p < bb->num_preds; p++) {
+                                if (fe.out_vals[bb->preds[p]][v] < 0) {
+                                    any_undef = TRUE;
+                                    break;
+                                }
+                            }
+                            if (any_undef) {
+                                if (fn->vars[v].flags & JIT_VAR_LOOP_LOCAL) {
+                                    fe.in_vals[bb_id][v] = JIT_VAL_NONE;
+                                    continue;
+                                }
+                                return FALSE;
+                            }
+                            if (pt == JT_VOID) return FALSE;
                             phi = jit_ir_emit_phi(fn, bb_id, pt, bb->num_preds);
                             if (phi < 0) return FALSE;
                             for (p = 0; p < bb->num_preds; p++) {
-                                if (fe.out_vals[bb->preds[p]][v] < 0) return FALSE;
                                 jit_ir_phi_set_arg(fn, phi, p, bb->preds[p],
                                                    fe.out_vals[bb->preds[p]][v]);
                             }

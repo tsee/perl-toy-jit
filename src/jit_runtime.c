@@ -39,7 +39,7 @@ static U32    g_disabled_threads  = 0;
 static bool   g_abi_ok            = FALSE;
 static bool   g_enabled           = FALSE;
 static bool   g_hooks_installed   = FALSE;
-static U32    g_threshold         = 1;
+static U32    g_threshold         = 50;
 static UV     g_max_code_bytes    = (UV)32 * 1024 * 1024;
 
 static peep_t        g_orig_rpeepp     = NULL;

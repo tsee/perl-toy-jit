@@ -2,6 +2,7 @@ use strict;
 use warnings;
 use Test::More;
 
+BEGIN { $ENV{PERL_JIT_THRESHOLD} //= 1; }
 use Perl::JIT;
 
 # T1.2: Constant bounds, CoW PVIV dualvar, truncated float 1.5, blessed scalar bound, CoW/OOK acc
