@@ -35,3 +35,10 @@ Revision history for Perl::JIT
       Makefile.PL; add JIT_MAX_MID_DEOPTS=16 circuit-breaker, zero-alloc
       jit_verify_perl_abi_fast in BOOT:, multi-interpreter guard, and
       opfree opcode filter.
+    - Tooling: add lightweight rejection-reason profiler (rejections(),
+      PERL_JIT_PROFILE_DIR) and CPAN dual-run parity/profiling harness
+      (tools/run-cpan-corpus.pl).
+    - M2.5: add lvalue container writes (OP_MULTIDEREF OPf_MOD,
+      OP_AELEMFAST_LEX OPf_MOD, OP_AELEMFASTLEX_STORE) for AV/HV stores
+      and compound +=/-=/*=/++/--, with GVN store-invalidation and
+      t/10-m25-lvalue-stores.t.

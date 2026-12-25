@@ -120,6 +120,7 @@ jit_ir_emit(JitFunc *fn, U16 bb_id, JitIrOp op, JitType type, I32 op1, I32 op2)
     ins->type          = type;
     ins->op1           = op1;
     ins->op2           = op2;
+    ins->op3           = JIT_VAL_NONE;
     ins->snap_id       = -1;
     ins->next_in_block = -1;
 
@@ -456,6 +457,66 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_SV_STORE_IV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_STORE_NV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_F64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_AV_STORE_IV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_AV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)
+                    || !jit_ir_valid_val(fn, ins->op3, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_AV_STORE_NV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_AV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)
+                    || !jit_ir_valid_val(fn, ins->op3, JT_F64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_STORE_CONST_IV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_STORE_CONST_NV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_F64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_STORE_DYN_IV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op3, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_STORE_DYN_NV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op3, JT_F64)) {
+                    return FALSE;
+                }
+                break;
             case JIR_BR:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_BOOL)) {
                     return FALSE;
@@ -530,7 +591,15 @@ jit_ir_op_name(JitIrOp op)
     case JIR_UNBOX_IV:        return "unbox_iv";
     case JIR_UNBOX_NV:        return "unbox_nv";
     case JIR_SV_TRUTHY:       return "sv_truthy";
-    case JIR_SV_DEFINED:      return "sv_defined";
+    case JIR_SV_DEFINED:         return "sv_defined";
+    case JIR_SV_STORE_IV:        return "sv_store_iv";
+    case JIR_SV_STORE_NV:        return "sv_store_nv";
+    case JIR_AV_STORE_IV:        return "av_store_iv";
+    case JIR_AV_STORE_NV:        return "av_store_nv";
+    case JIR_HV_STORE_CONST_IV:  return "hv_store_const_iv";
+    case JIR_HV_STORE_CONST_NV:  return "hv_store_const_nv";
+    case JIR_HV_STORE_DYN_IV:    return "hv_store_dyn_iv";
+    case JIR_HV_STORE_DYN_NV:    return "hv_store_dyn_nv";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
@@ -597,9 +666,17 @@ jit_ir_gvn(JitFunc *fn)
     U32 u;
     I32 r_i;
     bool changed = TRUE;
+    bool has_store = FALSE;
 
     if (!fn || fn->num_blocks == 0 || fn->num_blocks > 64) {
         return;
+    }
+    for (u = 0; u < fn->num_insns; u++) {
+        JitIrOp op = fn->insns[u].op;
+        if (op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV) {
+            has_store = TRUE;
+            break;
+        }
     }
 
     memset(vis, 0, sizeof(vis));
@@ -650,9 +727,15 @@ jit_ir_gvn(JitFunc *fn)
         I32 cur = fn->blocks[b].first_ins;
         while (cur >= 0) {
             JitIns *ins = &fn->insns[cur];
+            bool allow_gvn = jit_ir_is_gvn_op(ins->op);
+            if (has_store && ins->op != JIR_RV_TO_HV
+                && ins->op != JIR_RV_TO_AV && ins->op != JIR_I64_TO_F64) {
+                allow_gvn = FALSE;
+            }
             ins->op1 = jit_ir_resolve_repl(repl, ins->op1);
             ins->op2 = jit_ir_resolve_repl(repl, ins->op2);
-            if (jit_ir_is_gvn_op(ins->op)) {
+            ins->op3 = jit_ir_resolve_repl(repl, ins->op3);
+            if (allow_gvn) {
                 U32 c;
                 bool hit = FALSE;
                 for (c = 0; c < n_canon; c++) {

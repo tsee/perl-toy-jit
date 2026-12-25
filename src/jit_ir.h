@@ -96,6 +96,16 @@ typedef enum {
     JIR_SV_TRUTHY,
     JIR_SV_DEFINED,
 
+    /* M2.5 container & lvalue scalar stores */
+    JIR_SV_STORE_IV,
+    JIR_SV_STORE_NV,
+    JIR_AV_STORE_IV,
+    JIR_AV_STORE_NV,
+    JIR_HV_STORE_CONST_IV,
+    JIR_HV_STORE_CONST_NV,
+    JIR_HV_STORE_DYN_IV,
+    JIR_HV_STORE_DYN_NV,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -149,6 +159,7 @@ typedef struct {
     JitCmpOp cmp_op;
     I32      op1;
     I32      op2;
+    I32      op3;
     I64      imm_i64;
     double   imm_f64;
     void    *imm_ptr;

@@ -170,6 +170,12 @@ SV  *jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash);
 bool jit_preheader_key_info(pTHX_ SV *keysv, JitDynKey *out);
 void jit_sv_setiv_safe(pTHX_ SV *sv, IV val);
 void jit_sv_setnv_safe(pTHX_ SV *sv, NV val);
+bool jit_sv_store_iv_safe(pTHX_ SV *sv, IV val);
+bool jit_sv_store_nv_safe(pTHX_ SV *sv, NV val);
+bool jit_av_store_iv(pTHX_ AV *av, IV idx, IV val, AV *iter_av);
+bool jit_av_store_nv(pTHX_ AV *av, IV idx, NV val, AV *iter_av);
+bool jit_hv_store_iv(pTHX_ HV *hv, SV *keysv, U32 hash, IV val);
+bool jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 
