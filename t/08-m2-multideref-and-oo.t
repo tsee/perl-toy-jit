@@ -1,0 +1,289 @@
+use v5.36;
+use strict;
+use warnings;
+use Test::More;
+use Time::HiRes qw(ualarm);
+
+BEGIN { $ENV{PERL_JIT_THRESHOLD} //= 1; }
+use Perl::JIT;
+
+package OverloadHash {
+    use overload '%{}' => sub {
+        my ($self) = @_;
+        return $self->[0];
+    }, fallback => 1;
+    sub new ($class, $inner) {
+        return bless [$inner], $class;
+    }
+}
+
+package CountFetchHash {
+    require Tie::Hash;
+    our @ISA = ('Tie::StdHash');
+    our $FETCH_COUNT = 0;
+    sub FETCH ($self, $key) {
+        $FETCH_COUNT++;
+        return $self->SUPER::FETCH($key);
+    }
+}
+
+package CountFetchArray {
+    require Tie::Array;
+    our @ISA = ('Tie::StdArray');
+    our $FETCH_COUNT = 0;
+    sub FETCH ($self, $idx) {
+        $FETCH_COUNT++;
+        return $self->SUPER::FETCH($idx);
+    }
+}
+
+# 1. Pattern B for my $o (@$objs) & (@objs): blessed hash & plain hashref, IV & NV
+{
+    my @objs = map {
+        bless { x => $_ * 2, y => $_ * 3, active => ($_ % 3 != 0) ? 1 : 0 }, 'Pt::IV'
+    } 1 .. 50;
+
+    my $c0 = Perl::JIT::stats()->{regions_compiled};
+    my $d0 = Perl::JIT::stats()->{mid_deopts};
+    my $iv_sum = sub ($list) {
+        my $s = 0;
+        for my $o (@$list) {
+            next unless $o->{active};
+            $s += $o->{x} * $o->{x} + $o->{y} * $o->{y};
+        }
+        return $s;
+    }->(\@objs);
+
+    my $exp = 0;
+    for my $i (0 .. $#objs) {
+        my $o = $objs[$i];
+        next unless $o->{active};
+        $exp += $o->{x} * $o->{x} + $o->{y} * $o->{y};
+    }
+    is($iv_sum, $exp, 'Pattern B blessed-hash IV norm2 matches stock Perl');
+    ok(Perl::JIT::stats()->{regions_compiled} > $c0, 'Pattern B IV norm2 compiled');
+    is(Perl::JIT::stats()->{mid_deopts}, $d0, 'Pattern B IV norm2 had zero mid_deopts');
+
+    my @fobjs = map {
+        { x => $_ * 0.25, y => $_ * 0.5, active => ($_ % 2 == 0) ? 1 : 0 }
+    } 1 .. 40;
+    my $c1 = Perl::JIT::stats()->{regions_compiled};
+    my $d1 = Perl::JIT::stats()->{mid_deopts};
+    my $nv_sum = sub {
+        my @arr = @_;
+        my $s = 0.0;
+        for my $o (@arr) {
+            if ($o->{active}) {
+                $s += $o->{x} * $o->{x} + $o->{y} * $o->{y};
+            }
+        }
+        return $s;
+    }->(@fobjs);
+    my $fexp = 0.0;
+    for my $i (0 .. $#fobjs) {
+        my $o = $fobjs[$i];
+        $fexp += $o->{x} * $o->{x} + $o->{y} * $o->{y} if $o->{active};
+    }
+    is($nv_sum, $fexp, 'Pattern B lexical @arr NV norm2 matches stock Perl');
+    ok(Perl::JIT::stats()->{regions_compiled} > $c1, 'Pattern B NV norm2 compiled');
+    is(Perl::JIT::stats()->{mid_deopts}, $d1, 'Pattern B NV norm2 had zero mid_deopts');
+}
+
+# 2. Empty array, sparse hole, last, mid-loop overflow & SIGALRM deopt in Pattern B
+{
+    my $empty_sum = sub ($list) {
+        my $s = 42;
+        for my $o (@$list) {
+            $s += $o->{x};
+        }
+        return $s;
+    }->([]);
+    is($empty_sum, 42, 'Pattern B empty array skips body cleanly');
+
+    my @sparse;
+    $sparse[0] = { x => 10 };
+    $sparse[3] = { x => 20 };
+    my $d_sp0 = Perl::JIT::stats()->{mid_deopts};
+    my $sp_sum = sub ($list) {
+        my $s = 0;
+        for my $o (@$list) {
+            next unless $o;
+            $s += $o->{x};
+        }
+        return $s;
+    }->(\@sparse);
+    is($sp_sum, 30, 'Pattern B sparse array hole matches stock Perl');
+    ok(Perl::JIT::stats()->{mid_deopts} > $d_sp0, 'Sparse array hole triggered ARY_ITER deopt');
+
+    my @big = (map({ { x => 1 } } 1 .. 5), { x => (1 << 62) }, { x => (1 << 62) }, { x => 7 });
+    my $d_ov0 = Perl::JIT::stats()->{mid_deopts};
+    my $ov_sum = sub ($list) {
+        my $s = 0;
+        for my $o (@$list) {
+            $s += $o->{x};
+        }
+        return $s;
+    }->(\@big);
+    my $exp_ov = 0;
+    $exp_ov += $big[$_]->{x} for 0 .. $#big;
+    is($ov_sum, $exp_ov, 'Pattern B mid-loop IV overflow matches Perl NV');
+    ok(Perl::JIT::stats()->{mid_deopts} > $d_ov0, 'Pattern B overflow triggered mid_deopts');
+
+    my $sig_n = $ENV{PERL_VALGRIND} ? 200_000 : 2_000_000;
+    my @sig_list = map { { x => 1 } } 1 .. $sig_n;
+    my $sig_hits = 0;
+    my $d_sig0 = Perl::JIT::stats()->{mid_deopts};
+    local $SIG{ALRM} = sub { $sig_hits++ };
+    ualarm($ENV{PERL_VALGRIND} ? 20_000 : 1_000);
+    my $sig_sum = sub ($list) {
+        my $s = 0;
+        for my $o (@$list) {
+            $s += $o->{x};
+        }
+        return $s;
+    }->(\@sig_list);
+    ualarm(0);
+    is($sig_sum, $sig_n, 'Pattern B SIGALRM deopt resumed with exact sum (zero double-exec)');
+    ok($sig_hits >= 1, 'Pattern B SIGALRM handler fired');
+    ok(Perl::JIT::stats()->{mid_deopts} > $d_sig0, 'Pattern B SIGALRM triggered mid_deopts');
+}
+
+# 3. OP_MULTIDEREF edge cases: overload, tie, UTF-8-upgraded ASCII keys, OPpLVAL_DEFER
+{
+    my $ov_obj = OverloadHash->new({ x => 11 });
+    my @mixed = ({ x => 3 }, $ov_obj, { x => 5 });
+    my $d_ov0 = Perl::JIT::stats()->{mid_deopts};
+    my $ov_res = sub ($list) {
+        my $s = 0;
+        for my $o (@$list) {
+            $s += $o->{x};
+        }
+        return $s;
+    }->(\@mixed);
+    is($ov_res, 19, 'Overloaded %{} object deopted and matched stock Perl');
+    ok(Perl::JIT::stats()->{mid_deopts} > $d_ov0, 'Overloaded %{} triggered mid_deopts');
+
+    my %th;
+    tie %th, 'CountFetchHash';
+    $th{x} = 7;
+    $CountFetchHash::FETCH_COUNT = 0;
+    my @tlist = ({ x => 2 }, \%th, { x => 3 });
+    my $t_res = sub ($list) {
+        my $s = 0;
+        for my $o (@$list) {
+            $s += $o->{x};
+        }
+        return $s;
+    }->(\@tlist);
+    is($t_res, 12, 'Tied %hash inside Pattern B matches stock Perl');
+    is($CountFetchHash::FETCH_COUNT, 1, 'Tied %hash FETCH called exact number of times');
+
+    my %uh;
+    my $uk = "score";
+    utf8::upgrade($uk);
+    $uh{$uk} = 99;
+    my $d_u0 = Perl::JIT::stats()->{mid_deopts};
+    my $u_res = sub ($list) {
+        my $s = 0;
+        for my $o (@$list) {
+            $s += $o->{score} if defined $o->{score};
+        }
+        return $s;
+    }->([\%uh, { score => 1 }]);
+    is($u_res, 100, 'UTF-8-upgraded ASCII hash key hit via fallback matches stock Perl');
+    is(Perl::JIT::stats()->{mid_deopts}, $d_u0, 'UTF-8-upgraded ASCII key handled without mid_deopts');
+
+    my $defer_helper = sub ($v) { return defined($v) ? $v + 1 : -1; };
+    my @drows = ({ x => 10 }, { x => undef }, { y => 5 });
+    my @dgot;
+    for my $r (@drows) {
+        push @dgot, $defer_helper->($r->{x});
+    }
+    is_deeply(\@dgot, [11, -1, -1], 'OPpLVAL_DEFER helper baseline parity');
+}
+
+# 4. Priority 2: 2D array indexing, OP_AELEMFAST_LEX, out-of-bounds, tied array
+{
+    my $a = [[1, 2, 3], [4, 5, 6]];
+    my $b = [[7, 8], [9, 10], [11, 12]];
+    my @loc = (10, 20, 30);
+
+    my $c0 = Perl::JIT::stats()->{regions_compiled};
+    my $d0 = Perl::JIT::stats()->{mid_deopts};
+    my $mat_res = sub ($n) {
+        my $s = 0;
+        for (my $i = 0; $i < 2; $i++) {
+            for (my $k = 0; $k < $n; $k++) {
+                $s += $a->[$i][$k] * $b->[$k][1] + $loc[$k] + $loc[1];
+            }
+        }
+        return $s;
+    }->(3);
+
+    my $mat_exp = 0;
+    for my $i (0 .. 1) {
+        for my $k (0 .. 2) {
+            $mat_exp += $a->[$i][$k] * $b->[$k][1] + $loc[$k] + $loc[1];
+        }
+    }
+    is($mat_res, $mat_exp, '2D arrayref + padav + AELEMFAST_LEX matches stock Perl');
+    ok(Perl::JIT::stats()->{regions_compiled} > $c0, '2D array indexing inner loop compiled');
+    is(Perl::JIT::stats()->{mid_deopts}, $d0, '2D array indexing had zero mid_deopts');
+
+    my $oob_res = sub ($arr, $n) {
+        my $s = 0;
+        for (my $i = 0; $i < $n; $i++) {
+            $s += $arr->[$i] if defined $arr->[$i];
+        }
+        return $s;
+    }->([5, undef, 6], 6);
+    is($oob_res, 11, 'Array out-of-bounds undef check matches stock Perl');
+
+    my @tarr;
+    tie @tarr, 'CountFetchArray';
+    @tarr = (4, 5, 6);
+    $CountFetchArray::FETCH_COUNT = 0;
+    my $ta_res = sub ($arr) {
+        my $s = 0;
+        for (my $i = 0; $i < 3; $i++) {
+            $s += $arr->[$i];
+        }
+        return $s;
+    }->(\@tarr);
+    is($ta_res, 15, 'Tied @array deopted and matched stock Perl');
+    is($CountFetchArray::FETCH_COUNT, 3, 'Tied @array FETCH called 3 times');
+}
+
+# 5. Dynamic key scan: non-COW key, missing/undef, floats, huge IVs, NaN
+{
+    my $dyn_cow = 'score';
+    my $dyn_noncow = 'sc' . 'ore';
+    my $nan = 9**9**9 - 9**9**9;
+    my @rows = (
+        { score => 15 },
+        { other => 99 },
+        { score => undef },
+        { score => 10.5 },
+        { score => 9.5 },
+        { score => (1 << 60) },
+        { score => $nan },
+        { score => 11 },
+    );
+
+    my $scan_sub = sub ($recs, $key) {
+        my $n = 0;
+        for my $r (@$recs) {
+            $n++ if defined $r->{$key} && $r->{$key} > 10;
+        }
+        return $n;
+    };
+
+    my $d0 = Perl::JIT::stats()->{mid_deopts};
+    my $r_cow = $scan_sub->(\@rows, $dyn_cow);
+    my $r_noncow = $scan_sub->(\@rows, $dyn_noncow);
+    is($r_cow, 4, 'Dynamic COW key scan handles missing/undef/float/huge-IV/NaN');
+    is($r_noncow, 4, 'Dynamic non-COW computed key scan matches COW key');
+    is(Perl::JIT::stats()->{mid_deopts}, $d0, 'Dynamic key scan handled all cases with 0 mid_deopts');
+}
+
+done_testing();
