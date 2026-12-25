@@ -44,6 +44,12 @@ my $ir_emit_h = "vendor/ir/ir_emit_${dasm_arch}.h";
 my $ir_dasc   = "vendor/ir/ir_${dasm_arch}.dasc";
 my $ir_arch_h = "vendor/ir/ir_${dasm_arch}.h";
 
+my $extra_ccflags = '';
+if (($Config::Config{ccname} // '') =~ /gcc|clang/i
+    || ($Config::Config{gccversion} // '') ne '') {
+    $extra_ccflags = ' -Wall -Wextra -Wno-unused-parameter';
+}
+
 WriteMakefile(
     NAME             => 'Perl::JIT',
     VERSION_FROM     => 'lib/Perl/JIT.pm',
@@ -55,6 +61,7 @@ WriteMakefile(
     OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_ir$(OBJ_EXT)', 'jit_frontend$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
     INC              => '-Isrc -Ivendor/ir',
     DEFINE           => "-D$ir_target",
+    CCFLAGS          => ($Config::Config{ccflags} // '') . $extra_ccflags,
     LIBS             => ['-lm'],
     clean            => {
         FILES => join(' ',

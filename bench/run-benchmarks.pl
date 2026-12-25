@@ -176,6 +176,8 @@ sub build_clean_env {
         TMPDIR               => $args{tmp_home},
         LC_ALL               => 'C',
         NO_COLOR             => '1',
+        PERL_HASH_SEED       => '0',
+        PERL_PERTURB_KEYS    => '0',
         PERL_JIT_MAX_CODE_MB => '32',
         PERL_JIT_DISABLE     => ($args{mode} eq 'stock' ? '1' : '0'),
         PERL_JIT_THRESHOLD   => ($args{mode} eq 'jit_eager' ? '1' : "$args{threshold}"),
