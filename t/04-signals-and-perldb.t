@@ -32,13 +32,14 @@ SKIP: {
     skip 'Time::HiRes::ualarm unavailable', 3
         if $^O eq 'MSWin32' || !eval { require Time::HiRes; 1 };
 
-    my $n = 250_000_000;
+    my $n         = $ENV{PERL_VALGRIND} ? 4_000_000 : 250_000_000;
+    my $ualarm_us = $ENV{PERL_VALGRIND} ? 5_000     : 15_000;
     my $expected = $n * ($n + 1) / 2;
     my $fired = 0;
     my $before_deopts = Perl::JIT::stats()->{mid_deopts};
 
     local $SIG{ALRM} = sub { $fired++ };
-    Time::HiRes::ualarm(15_000); # 15 ms -> fires mid-loop (~100-150 ms total)
+    Time::HiRes::ualarm($ualarm_us); # fires mid-loop (~5ms Valgrind, ~15ms native)
     my $s = 0;
     for my $i (1 .. $n) {
         $s += $i;
