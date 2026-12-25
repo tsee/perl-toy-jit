@@ -1,0 +1,51 @@
+[
+  {
+    "id": "a_pattern_a_sum_100k",
+    "tier": "A",
+    "milestone": "M0",
+    "kind": "steady",
+    "script": "bench/kernels/a_pattern_a_sum.pl"
+  },
+  {
+    "id": "a_pattern_a_compile_latency",
+    "tier": "A",
+    "milestone": "M0",
+    "kind": "oneshot",
+    "script": "bench/kernels/a_pattern_a_compile_latency.pl"
+  },
+  {
+    "id": "d_json_pp_decode",
+    "tier": "D",
+    "milestone": "M0",
+    "kind": "steady",
+    "script": "bench/macro/d_json_pp.pl"
+  },
+  {
+    "id": "d_hash_oo_pipeline",
+    "tier": "D",
+    "milestone": "M0",
+    "kind": "steady",
+    "script": "bench/macro/d_hash_oo_pipeline.pl"
+  },
+  {
+    "id": "d_tree_walk",
+    "tier": "D",
+    "milestone": "M0",
+    "kind": "steady",
+    "script": "bench/macro/d_tree_walk.pl"
+  },
+  {
+    "id": "e_cold_startup",
+    "tier": "E",
+    "milestone": "M0",
+    "kind": "startup",
+    "script": "bench/guardrails/e_startup.pl"
+  },
+  {
+    "id": "e_cold_oneshot_loops",
+    "tier": "E",
+    "milestone": "M0",
+    "kind": "oneshot",
+    "script": "bench/guardrails/e_cold_loops.pl"
+  }
+]
