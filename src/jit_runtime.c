@@ -704,7 +704,8 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
     SSize_t n_stack = 0;
 
     /* 1. Rebuild elided loop context BEFORE modifying PL_curcop or pushing operands */
-    if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV) {
+    if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV
+        || snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
         IV cur_i = live_vals[snap->loop_cur_val_idx].iv;
         IV end_i = live_vals[snap->loop_end_val_idx].iv;
         PERL_CONTEXT *cx;
@@ -720,6 +721,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         cx_pushloop_for(cx, &PL_curpad[snap->loop_iter_padix], itersave);
         cx->blk_loop.state_u.lazyiv.cur = cur_i + 1;
         cx->blk_loop.state_u.lazyiv.end = end_i;
+        if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
+            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
+        }
     }
     else if (snap->rebuild_loop_cx == JIT_REBUILD_PLAIN
              || snap->rebuild_loop_cx == JIT_REBUILD_PLAIN_BLOCK) {

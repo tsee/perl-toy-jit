@@ -97,7 +97,7 @@ jit_ir\$(OBJ_EXT) : src/jit_ir.c src/jit_ir.h src/jit_runtime.h
 jit_frontend\$(OBJ_EXT) : src/jit_frontend.c src/jit_frontend.h src/jit_ir.h src/jit_runtime.h src/jit_perl_offsets.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_frontend.c
 
-jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h vendor/ir/ir.h vendor/ir/ir_builder.h
+jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h src/jit_frontend.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_codegen_ir.c
 
 minilua : vendor/ir/dynasm/minilua.c

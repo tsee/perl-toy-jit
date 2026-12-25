@@ -8,6 +8,8 @@
 
 #include "jit_perl_offsets.h"
 #include "jit_runtime.h"
+#include "jit_ir.h"
+#include "jit_frontend.h"
 #include "jit_codegen_ir.h"
 
 #include "ir.h"
@@ -221,139 +223,6 @@ jit_get_kernel_0a(void)
     return g_kernel_0a;
 }
 
-typedef struct {
-    LOOP      *enteriter;
-    OP        *iter_op;
-    OP        *and_op;
-    OP        *leaveloop;
-    OP        *exit_op;
-    COP       *body_cop;
-    OP        *add_op;
-    PADOFFSET  iter_padix;
-    PADOFFSET  sum_padix;
-    bool       is_stacked;
-} PatternAPlan;
-
-static bool
-jit_recognize_pattern_a(OP *entry_op, PatternAPlan *plan)
-{
-    OP *first_child, *list_op, *mark_op, *lo_op, *hi_op;
-    OP *iter_op, *and_op, *leaveloop, *body_op, *pad1, *pad2, *add_op, *unstack_op;
-    PADOFFSET iter_padix, sum_padix;
-    bool is_stacked;
-
-    if (!entry_op || entry_op->op_type != OP_ENTERITER) {
-        return FALSE;
-    }
-    if (entry_op->op_flags != (OPf_WANT_VOID | OPf_KIDS | OPf_STACKED)) {
-        return FALSE;
-    }
-    if (entry_op->op_private != OPpLVAL_INTRO || entry_op->op_targ == 0) {
-        return FALSE;
-    }
-    iter_padix = entry_op->op_targ;
-
-    /* Child tree: ex-pushmark -> ex-list(pushmark -> lo -> hi) */
-    first_child = cLISTOPx(entry_op)->op_first;
-    if (!first_child || first_child->op_type != OP_NULL) {
-        return FALSE;
-    }
-    list_op = OpSIBLING(first_child);
-    if (!list_op || list_op->op_type != OP_NULL || !(list_op->op_flags & OPf_KIDS)) {
-        return FALSE;
-    }
-    if (OpSIBLING(list_op) != NULL) {
-        return FALSE;
-    }
-    mark_op = cLISTOPx(list_op)->op_first;
-    if (!mark_op || mark_op->op_type != OP_PUSHMARK) {
-        return FALSE;
-    }
-    lo_op = OpSIBLING(mark_op);
-    hi_op = lo_op ? OpSIBLING(lo_op) : NULL;
-    if (!lo_op || !hi_op || OpSIBLING(hi_op) != NULL) {
-        return FALSE;
-    }
-    if (lo_op->op_type == OP_PADAV || lo_op->op_type == OP_RV2AV
-        || hi_op->op_type == OP_PADAV || hi_op->op_type == OP_RV2AV) {
-        return FALSE;
-    }
-
-    /* Threaded CFG: enteriter -> iter -> and(other -> body) -> leaveloop -> exit_op */
-    iter_op = entry_op->op_next;
-    if (!iter_op || iter_op->op_type != OP_ITER
-        || iter_op->op_targ != 0 || iter_op->op_private != 0) {
-        return FALSE;
-    }
-    and_op = iter_op->op_next;
-    if (!and_op || and_op->op_type != OP_AND) {
-        return FALSE;
-    }
-    leaveloop = and_op->op_next;
-    if (!leaveloop || leaveloop->op_type != OP_LEAVELOOP
-        || (leaveloop->op_flags & OPf_WANT) != OPf_WANT_VOID) {
-        return FALSE;
-    }
-
-    /* Body: nextstate -> padsv -> padsv -> add -> unstack -> iter */
-    body_op = cLOGOPx(and_op)->op_other;
-    if (!body_op || body_op->op_type != OP_NEXTSTATE) {
-        return FALSE;
-    }
-    pad1 = body_op->op_next;
-    if (!pad1 || pad1->op_type != OP_PADSV
-        || (pad1->op_private & (OPpLVAL_INTRO | OPpPAD_STATE))) {
-        return FALSE;
-    }
-    pad2 = pad1->op_next;
-    if (!pad2 || pad2->op_type != OP_PADSV
-        || (pad2->op_private & (OPpLVAL_INTRO | OPpPAD_STATE))) {
-        return FALSE;
-    }
-    add_op = pad2->op_next;
-    if (!add_op || add_op->op_type != OP_ADD) {
-        return FALSE;
-    }
-    if (add_op->op_flags & OPf_STACKED) {
-        is_stacked = TRUE;
-        sum_padix  = pad1->op_targ;
-        if (pad2->op_targ != iter_padix) {
-            return FALSE;
-        }
-    }
-    else if (add_op->op_private & OPpTARGET_MY) {
-        is_stacked = FALSE;
-        sum_padix  = add_op->op_targ;
-        if (pad1->op_targ != sum_padix || pad2->op_targ != iter_padix) {
-            return FALSE;
-        }
-    }
-    else {
-        return FALSE;
-    }
-
-    if (sum_padix == 0 || sum_padix == iter_padix) {
-        return FALSE;
-    }
-
-    unstack_op = add_op->op_next;
-    if (!unstack_op || unstack_op->op_type != OP_UNSTACK || unstack_op->op_next != iter_op) {
-        return FALSE;
-    }
-
-    plan->enteriter  = (LOOP *)entry_op;
-    plan->iter_op    = iter_op;
-    plan->and_op     = and_op;
-    plan->leaveloop  = leaveloop;
-    plan->exit_op    = leaveloop->op_next;
-    plan->body_cop   = (COP *)body_op;
-    plan->add_op     = add_op;
-    plan->iter_padix = iter_padix;
-    plan->sum_padix  = sum_padix;
-    plan->is_stacked = is_stacked;
-    return TRUE;
-}
-
 static ir_ref
 jit_emit_mark_offset_bytes(ir_ctx *ctx, ir_ref mptr)
 {
@@ -367,114 +236,242 @@ jit_emit_mark_offset_bytes(ir_ctx *ctx, ir_ref mptr)
     return ir_SHL_A(mark_raw, ir_CONST_ADDR(3));
 }
 
+static ir_type
+jit_ir_to_dstogov_type(JitType t)
+{
+    switch (t) {
+    case JT_I64:  return IR_I64;
+    case JT_F64:  return IR_DOUBLE;
+    case JT_BOOL: return IR_BOOL;
+    default:      return IR_VOID;
+    }
+}
+
+static ir_ref
+jit_emit_cmp(ir_ctx *ctx, JitCmpOp cmp, ir_ref a, ir_ref b)
+{
+    switch (cmp) {
+    case JCMP_LT: return ir_LT(a, b);
+    case JCMP_LE: return ir_LE(a, b);
+    case JCMP_GT: return ir_GT(a, b);
+    case JCMP_GE: return ir_GE(a, b);
+    case JCMP_EQ: return ir_EQ(a, b);
+    case JCMP_NE: return ir_NE(a, b);
+    default:      return ir_EQ(a, b);
+    }
+}
+
+static void
+jit_emit_deopt_call_idx(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg, U16 snap_idx,
+                        const JitSnapSpec *sp, ir_ref live_buf, const ir_ref *val_map)
+{
+    U16 idx = 0;
+    U16 i;
+    ir_ref args[3];
+    ir_ref ret;
+
+    for (i = 0; i < sp->num_pad_slots; i++) {
+        ir_ref v = val_map[sp->pad_val_id[i]];
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v);
+        idx++;
+    }
+    for (i = 0; i < sp->num_stack_slots; i++) {
+        if (sp->stack_kind[i] != DEOPT_DEST_STACK_PAD_SV) {
+            ir_ref v = val_map[sp->stack_val_id[i]];
+            ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v);
+        }
+        idx++;
+    }
+    if (sp->rebuild_loop_cx == JIT_REBUILD_LAZYIV
+        || sp->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
+        ir_ref v_cur = val_map[sp->loop_cur_val_id];
+        ir_ref v_end = val_map[sp->loop_end_val_id];
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v_cur);
+        idx++;
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v_end);
+        idx++;
+    }
+
+#ifdef MULTIPLICITY
+    args[0] = thx_ref;
+    args[1] = ir_CONST_ADDR(&reg->snapshots[snap_idx]);
+    args[2] = live_buf;
+    ret = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_deopt_materialize), 3, args);
+#else
+    (void)thx_ref;
+    args[0] = ir_CONST_ADDR(&reg->snapshots[snap_idx]);
+    args[1] = live_buf;
+    ret = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_deopt_materialize), 2, args);
+#endif
+    ir_RETURN(ret);
+}
+
+static bool
+jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
+{
+    U32 total_slots = 0;
+    U16 i;
+    U16 max_live = 0;
+
+    for (i = 0; i < fn->num_snaps; i++) {
+        total_slots += fn->snaps[i].num_pad_slots + fn->snaps[i].num_stack_slots;
+    }
+
+    reg->snapshots = (DeoptSnapshot *)calloc(fn->num_snaps ? fn->num_snaps : 1,
+                                             sizeof(DeoptSnapshot));
+    reg->slots_buf = (DeoptSlot *)calloc(total_slots ? total_slots : 1,
+                                         sizeof(DeoptSlot));
+    if (!reg->snapshots || !reg->slots_buf) {
+        return FALSE;
+    }
+    reg->num_snapshots = fn->num_snaps;
+
+    {
+        U32 slot_off = 0;
+        for (i = 0; i < fn->num_snaps; i++) {
+            const JitSnapSpec *sp = &fn->snaps[i];
+            DeoptSnapshot *ds = &reg->snapshots[i];
+            U16 live_idx = 0;
+            U16 k;
+
+            ds->resume_op       = sp->resume_op;
+            ds->resume_cop      = sp->resume_cop;
+            ds->rebuild_loop_cx = sp->rebuild_loop_cx;
+            ds->check_signals   = sp->check_signals;
+            ds->loop_iter_padix = fn->iter_padix;
+            ds->loop_op         = fn->loop_op;
+            ds->slots           = &reg->slots_buf[slot_off];
+            ds->num_slots       = (U16)(sp->num_pad_slots + sp->num_stack_slots);
+
+            for (k = 0; k < sp->num_pad_slots; k++) {
+                U16 vi = sp->pad_var_idx[k];
+                DeoptSlot *sl = &reg->slots_buf[slot_off++];
+                sl->padix   = fn->vars[vi].padix;
+                sl->val_idx = live_idx++;
+                sl->kind    = (fn->vars[vi].loop_type == JT_F64)
+                              ? DEOPT_DEST_PAD_NV : DEOPT_DEST_PAD_IV;
+            }
+            for (k = 0; k < sp->num_stack_slots; k++) {
+                DeoptSlot *sl = &reg->slots_buf[slot_off++];
+                sl->kind    = sp->stack_kind[k];
+                sl->padix   = sp->stack_padix[k];
+                sl->val_idx = live_idx++;
+            }
+            if (sp->rebuild_loop_cx == JIT_REBUILD_LAZYIV
+                || sp->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
+                ds->loop_cur_val_idx = live_idx++;
+                ds->loop_end_val_idx = live_idx++;
+            }
+            if (live_idx > max_live) {
+                max_live = live_idx;
+            }
+        }
+    }
+
+    *out_max_live = max_live;
+    return TRUE;
+}
+
+typedef struct {
+    ir_ref out_end;
+    ir_ref loop_begin;
+    ir_ref out_branch_end[2];
+} CgBlockInfo;
+
+static void
+jit_cg_free_region(JitRegion *reg)
+{
+    if (!reg) {
+        return;
+    }
+    free(reg->snapshots);
+    free(reg->slots_buf);
+    free(reg);
+}
+
+static void
+jit_cg_dfs_rpo(const JitFunc *fn, U16 bb_id, U8 *vis, U16 *rpo_rev, U16 *cnt)
+{
+    const JitBlock *bb = &fn->blocks[bb_id];
+    U8 s;
+    if (vis[bb_id]) {
+        return;
+    }
+    vis[bb_id] = 1;
+    for (s = 0; s < bb->num_succs; s++) {
+        jit_cg_dfs_rpo(fn, bb->succ[s], vis, rpo_rev, cnt);
+    }
+    rpo_rev[(*cnt)++] = bb_id;
+}
+
 JitRegion *
 jit_compile_entry(pTHX_ JitEntry *entry)
 {
-    PatternAPlan plan;
-    JitRegion *reg;
-    DeoptSnapshot *snaps;
-    DeoptSlot *slots;
+    JitFunc fn;
+    JitRegion *reg = NULL;
+    U16 max_live = 0;
     ir_ctx ctx_s;
     ir_ctx *ctx = &ctx_s;
 
-#ifdef MULTIPLICITY
     ir_ref thx_ref = IR_UNUSED;
-#endif
-    ir_ref live_buf;
-    ir_ref perldb, dis_thr, cond_raw;
-    ir_ref if_raw;
-    ir_ref bail_raw_op;
+    ir_ref live_buf = IR_UNUSED;
+    ir_ref perldb, dis_thr, cond_raw, if_raw, bail_raw_op;
 #ifdef PERL_RC_STACK
     ir_ref curstack, cs_flags, cs_info, nonrc_base, if_rc_flags, if_rc_base;
 #endif
     ir_ref bail_list = IR_UNUSED;
     ir_ref sp, sbase, mptr, mark_bytes, mark_ptr, sp_diff, if_argc;
-    ir_ref sv_lo, sv_hi, curpad, sv_sum;
-    ir_ref f_lo, f_hi, f_sum, if_lo, if_hi, if_sum;
-    ir_ref rc_sum, exp_rc, if_rc_sum;
-    ir_ref lo, hi, if_lo_min, if_hi_min, if_hi_max;
-    ir_ref sum0, if_empty;
-    ir_ref loop_begin, phi_i, phi_sum;
-    ir_ref sig, if_sig;
-    ir_ref sum_next, ovf, if_ovf;
-    ir_ref if_done, i_next, loop_end;
-    ir_ref sv_sum_any, sv_sum_iv_ptr;
-    ir_ref empty_exit_end;
-    ir_ref deopt_ret_ovf, deopt_ret_sig, bail_ret;
-    ir_ref args_bail[2], args_deopt[3];
+    ir_ref sv_lo = IR_UNUSED, sv_hi = IR_UNUSED, curpad;
+    ir_ref lo_ref = IR_UNUSED, hi_ref = IR_UNUSED;
+    ir_ref var_svs[JIT_MAX_VARS];
+    ir_ref var_entry_vals[JIT_MAX_VARS];
+    ir_ref val_map[JIT_MAX_INSNS];
+    CgBlockInfo bb_info[JIT_MAX_BLOCKS];
+    U8 vis[JIT_MAX_BLOCKS];
+    U16 rpo_rev[JIT_MAX_BLOCKS];
+    U16 rpo_cnt = 0;
+    I32 rpo_i;
+    U16 v_idx;
     void *code_fn;
 
-    if (!jit_recognize_pattern_a(entry->entry_op, &plan)) {
+    if (!jit_frontend_build_ir(aTHX_ entry->entry_op, &fn)) {
+        jit_ir_free(&fn);
         return NULL;
     }
 
-    reg   = (JitRegion *)calloc(1, sizeof(JitRegion));
-    snaps = (DeoptSnapshot *)calloc(2, sizeof(DeoptSnapshot));
-    slots = (DeoptSlot *)calloc(4, sizeof(DeoptSlot));
-    if (!reg || !snaps || !slots) {
-        free(reg);
-        free(snaps);
-        free(slots);
+    reg = (JitRegion *)calloc(1, sizeof(JitRegion));
+    if (!reg) {
+        jit_ir_free(&fn);
+        return NULL;
+    }
+    reg->entry_op    = entry->entry_op;
+    reg->orig_ppaddr = entry->orig_ppaddr;
+    reg->exit_op     = fn.exit_op;
+    reg->deopt_count = 0;
+
+    if (fn.blocks[fn.header_bb].num_preds != 2) {
+        jit_cg_free_region(reg);
+        jit_ir_free(&fn);
         return NULL;
     }
 
-    /* slots[0]: sig pad flush */
-    slots[0].kind    = DEOPT_DEST_PAD_IV;
-    slots[0].val_idx = 0;
-    slots[0].padix   = plan.sum_padix;
-
-    /* slots[1..3]: ovf_add pad flush + stack LHS + stack RHS */
-    slots[1].kind    = DEOPT_DEST_PAD_IV;
-    slots[1].val_idx = 0;
-    slots[1].padix   = plan.sum_padix;
-
-    slots[2].kind    = plan.is_stacked ? DEOPT_DEST_STACK_PAD_SV : DEOPT_DEST_STACK_IV;
-    slots[2].val_idx = 0;
-    slots[2].padix   = plan.sum_padix;
-
-    slots[3].kind    = DEOPT_DEST_STACK_IV;
-    slots[3].val_idx = 1;
-    slots[3].padix   = 0;
-
-    /* snaps[0]: top-of-loop signal deopt */
-    snaps[0].resume_op        = (OP *)plan.body_cop;
-    snaps[0].resume_cop       = plan.body_cop;
-    snaps[0].num_slots        = 1;
-    snaps[0].slots            = &slots[0];
-    snaps[0].rebuild_loop_cx  = JIT_REBUILD_LAZYIV;
-    snaps[0].check_signals    = 1;
-    snaps[0].loop_iter_padix  = plan.iter_padix;
-    snaps[0].loop_cur_val_idx = 1;
-    snaps[0].loop_end_val_idx = 2;
-    snaps[0].loop_op          = plan.enteriter;
-
-    /* snaps[1]: OP_ADD overflow deopt */
-    snaps[1].resume_op        = plan.add_op;
-    snaps[1].resume_cop       = plan.body_cop;
-    snaps[1].num_slots        = 3;
-    snaps[1].slots            = &slots[1];
-    snaps[1].rebuild_loop_cx  = JIT_REBUILD_LAZYIV;
-    snaps[1].check_signals    = 0;
-    snaps[1].loop_iter_padix  = plan.iter_padix;
-    snaps[1].loop_cur_val_idx = 1;
-    snaps[1].loop_end_val_idx = 2;
-    snaps[1].loop_op          = plan.enteriter;
-
-    reg->entry_op      = entry->entry_op;
-    reg->orig_ppaddr   = entry->orig_ppaddr;
-    reg->exit_op       = plan.exit_op;
-    reg->deopt_count   = 0;
-    reg->snapshots     = snaps;
-    reg->num_snapshots = 2;
-    reg->slots_buf     = slots;
+    if (!jit_populate_snapshots(&fn, reg, &max_live)) {
+        jit_cg_free_region(reg);
+        jit_ir_free(&fn);
+        return NULL;
+    }
 
     if (!g_cpu_inited) {
         g_cpu_mflags = ir_cpuinfo();
         g_cpu_inited = TRUE;
     }
 
-    /* Build dstogov/ir graph */
-    ir_init(ctx, JIT_IR_FLAGS, 64, 256);
+    memset(var_svs, 0, sizeof(var_svs));
+    memset(var_entry_vals, 0, sizeof(var_entry_vals));
+    memset(val_map, 0, sizeof(val_map));
+    memset(bb_info, 0, sizeof(bb_info));
+
+    ir_init(ctx, JIT_IR_FLAGS, 128, 512);
     ctx->mflags   = g_cpu_mflags;
     ctx->ret_type = IR_ADDR;
 
@@ -482,7 +479,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #ifdef MULTIPLICITY
     thx_ref = ir_PARAM(IR_ADDR, "thx", 1);
 #endif
-    live_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(sizeof(JitValue) * 3)));
+    if (max_live > 0) {
+        live_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(max_live * sizeof(JitValue))));
+    }
 
     /* 1. Fast prologue checks (no deopt_count write on failure) */
     perldb  = ir_LOAD_U32(JIT_PL_ADDR(thx_ref, perldb));
@@ -520,175 +519,458 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_IF_FALSE(if_rc_base);
 #endif
 
-    /* 2. Peek 2 bound SVs above TOPMARK (NO POP YET) */
-    sp         = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_sp));
-    sbase      = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_base));
-    mptr       = ir_LOAD_A(JIT_PL_ADDR(thx_ref, markstack_ptr));
-    mark_bytes = jit_emit_mark_offset_bytes(ctx, mptr);
-    mark_ptr   = ir_ADD_A(sbase, mark_bytes);
-    sp_diff    = ir_SUB_A(sp, mark_ptr);
-    if_argc    = ir_IF(ir_NE(sp_diff, ir_CONST_ADDR(2 * sizeof(SV *))));
-    ir_IF_TRUE_cold(if_argc);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_argc);
+    /* 2. Pattern A bound peek + guards */
+    if (fn.kind == JIT_LOOP_PATTERN_A) {
+        ir_ref f_lo, f_hi, if_lo, if_hi, if_lo_min, if_hi_min, if_hi_max;
+        sp         = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_sp));
+        sbase      = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_base));
+        mptr       = ir_LOAD_A(JIT_PL_ADDR(thx_ref, markstack_ptr));
+        mark_bytes = jit_emit_mark_offset_bytes(ctx, mptr);
+        mark_ptr   = ir_ADD_A(sbase, mark_bytes);
+        sp_diff    = ir_SUB_A(sp, mark_ptr);
+        if_argc    = ir_IF(ir_NE(sp_diff, ir_CONST_ADDR(2 * sizeof(SV *))));
+        ir_IF_TRUE_cold(if_argc);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_argc);
 
-    sv_lo  = ir_LOAD_A(ir_ADD_OFFSET(sp, -(intptr_t)sizeof(SV *)));
-    sv_hi  = ir_LOAD_A(sp);
-    curpad = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpad));
-    sv_sum = ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(plan.sum_padix * sizeof(SV *))));
+        sv_lo = ir_LOAD_A(ir_ADD_OFFSET(sp, -(intptr_t)sizeof(SV *)));
+        sv_hi = ir_LOAD_A(sp);
 
-    /* 3. Bound SvFLAGS + writable sum SvFLAGS + SvREFCNT aliasing guard */
-    f_lo = ir_LOAD_U32(ir_ADD_OFFSET(sv_lo, (intptr_t)JIT_OFF_SV_FLAGS));
-    if_lo = ir_IF(ir_NE(ir_AND_U32(f_lo, ir_CONST_U32(JIT_SV_READ_BOUND_IV_MASK)),
-                        ir_CONST_U32(JIT_SV_READ_BOUND_IV_EXPECT)));
-    ir_IF_TRUE_cold(if_lo);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_lo);
+        f_lo  = ir_LOAD_U32(ir_ADD_OFFSET(sv_lo, (intptr_t)JIT_OFF_SV_FLAGS));
+        if_lo = ir_IF(ir_NE(ir_AND_U32(f_lo, ir_CONST_U32(JIT_SV_READ_BOUND_IV_MASK)),
+                            ir_CONST_U32(JIT_SV_READ_BOUND_IV_EXPECT)));
+        ir_IF_TRUE_cold(if_lo);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_lo);
 
-    f_hi = ir_LOAD_U32(ir_ADD_OFFSET(sv_hi, (intptr_t)JIT_OFF_SV_FLAGS));
-    if_hi = ir_IF(ir_NE(ir_AND_U32(f_hi, ir_CONST_U32(JIT_SV_READ_BOUND_IV_MASK)),
-                        ir_CONST_U32(JIT_SV_READ_BOUND_IV_EXPECT)));
-    ir_IF_TRUE_cold(if_hi);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_hi);
+        f_hi  = ir_LOAD_U32(ir_ADD_OFFSET(sv_hi, (intptr_t)JIT_OFF_SV_FLAGS));
+        if_hi = ir_IF(ir_NE(ir_AND_U32(f_hi, ir_CONST_U32(JIT_SV_READ_BOUND_IV_MASK)),
+                            ir_CONST_U32(JIT_SV_READ_BOUND_IV_EXPECT)));
+        ir_IF_TRUE_cold(if_hi);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_hi);
 
-    f_sum = ir_LOAD_U32(ir_ADD_OFFSET(sv_sum, (intptr_t)JIT_OFF_SV_FLAGS));
-    if_sum = ir_IF(ir_NE(f_sum, ir_CONST_U32(JIT_SV_WRITE_IV_EXPECT)));
-    ir_IF_TRUE_cold(if_sum);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_sum);
+        lo_ref = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv_lo, (intptr_t)JIT_OFF_SV_ANY)),
+                                           (intptr_t)JIT_OFF_XPVIV_IV));
+        hi_ref = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv_hi, (intptr_t)JIT_OFF_SV_ANY)),
+                                           (intptr_t)JIT_OFF_XPVIV_IV));
 
-    rc_sum = ir_LOAD_U32(ir_ADD_OFFSET(sv_sum, (intptr_t)JIT_OFF_SV_REFCNT));
-#ifdef PERL_RC_STACK
-    {
-        ir_ref eq_lo = ir_ZEXT_U32(ir_EQ(sv_lo, sv_sum));
-        ir_ref eq_hi = ir_ZEXT_U32(ir_EQ(sv_hi, sv_sum));
-        exp_rc = ir_ADD_U32(ir_CONST_U32(1), ir_ADD_U32(eq_lo, eq_hi));
+        if_lo_min = ir_IF(ir_LE(lo_ref, ir_CONST_I64(IV_MIN + 1024)));
+        ir_IF_TRUE_cold(if_lo_min);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_lo_min);
+
+        if_hi_min = ir_IF(ir_LE(hi_ref, ir_CONST_I64(IV_MIN + 1024)));
+        ir_IF_TRUE_cold(if_hi_min);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_hi_min);
+
+        if_hi_max = ir_IF(ir_EQ(hi_ref, ir_CONST_I64(IV_MAX)));
+        ir_IF_TRUE_cold(if_hi_max);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_hi_max);
     }
+
+    /* 3. Pad variable type & aliasing guards */
+    curpad = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpad));
+    for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+        const JitVarInfo *vi = &fn.vars[v_idx];
+        ir_ref sv, f_sv, if_f;
+        if (vi->flags & (JIT_VAR_LOOP_LOCAL | JIT_VAR_LOOP_ITER)) {
+            continue;
+        }
+        sv = ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(vi->padix * sizeof(SV *))));
+        var_svs[v_idx] = sv;
+        f_sv = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+
+        if (vi->flags & JIT_VAR_WRITTEN) {
+            U32 expect_f = (vi->entry_type == JT_F64)
+                           ? JIT_SV_WRITE_NV_EXPECT : JIT_SV_WRITE_IV_EXPECT;
+            ir_ref rc, exp_rc, if_rc;
+            if_f = ir_IF(ir_NE(f_sv, ir_CONST_U32(expect_f)));
+            ir_IF_TRUE_cold(if_f);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_f);
+
+            rc = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
+#ifdef PERL_RC_STACK
+            if (fn.kind == JIT_LOOP_PATTERN_A) {
+                ir_ref eq_lo = ir_ZEXT_U32(ir_EQ(sv_lo, sv));
+                ir_ref eq_hi = ir_ZEXT_U32(ir_EQ(sv_hi, sv));
+                exp_rc = ir_ADD_U32(ir_CONST_U32(1), ir_ADD_U32(eq_lo, eq_hi));
+            }
+            else {
+                exp_rc = ir_CONST_U32(1);
+            }
 #else
-    exp_rc = ir_CONST_U32(1);
+            exp_rc = ir_CONST_U32(1);
 #endif
-    if_rc_sum = ir_IF(ir_NE(rc_sum, exp_rc));
-    ir_IF_TRUE_cold(if_rc_sum);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_rc_sum);
+            if_rc = ir_IF(ir_NE(rc, exp_rc));
+            ir_IF_TRUE_cold(if_rc);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_rc);
+        }
+        else {
+            U32 mask = (vi->entry_type == JT_F64)
+                       ? JIT_SV_READ_NV_MASK : JIT_SV_READ_IV_MASK;
+            U32 expt = (vi->entry_type == JT_F64)
+                       ? JIT_SV_READ_NV_EXPECT : JIT_SV_READ_IV_EXPECT;
+            if_f = ir_IF(ir_NE(ir_AND_U32(f_sv, ir_CONST_U32(mask)), ir_CONST_U32(expt)));
+            ir_IF_TRUE_cold(if_f);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_f);
+        }
+    }
 
-    /* 4. Uniform SvANY unboxing + range bounds guard */
-    lo = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv_lo, (intptr_t)JIT_OFF_SV_ANY)),
-                                   (intptr_t)JIT_OFF_XPVIV_IV));
-    hi = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv_hi, (intptr_t)JIT_OFF_SV_ANY)),
-                                   (intptr_t)JIT_OFF_XPVIV_IV));
-
-    if_lo_min = ir_IF(ir_LE(lo, ir_CONST_I64(IV_MIN + 1024)));
-    ir_IF_TRUE_cold(if_lo_min);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_lo_min);
-
-    if_hi_min = ir_IF(ir_LE(hi, ir_CONST_I64(IV_MIN + 1024)));
-    ir_IF_TRUE_cold(if_hi_min);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_hi_min);
-
-    if_hi_max = ir_IF(ir_EQ(hi, ir_CONST_I64(IV_MAX)));
-    ir_IF_TRUE_cold(if_hi_max);
-    ir_END_list(bail_list);
-    ir_IF_FALSE(if_hi_max);
-
-    /* 5. All entry guards passed -> POPMARK + pop 2 clean bounds, then unbox sum0 */
+    /* 4. Pop Pattern A bounds after all entry guards pass, then unbox entry vars */
+    if (fn.kind == JIT_LOOP_PATTERN_A) {
 #ifdef MULTIPLICITY
-    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_2_clean_ivs), thx_ref);
+        ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_2_clean_ivs), thx_ref);
 #else
-    ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_2_clean_ivs));
+        ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_2_clean_ivs));
 #endif
-    sv_sum_any    = ir_LOAD_A(ir_ADD_OFFSET(sv_sum, (intptr_t)JIT_OFF_SV_ANY));
-    sv_sum_iv_ptr = ir_ADD_OFFSET(sv_sum_any, (intptr_t)JIT_OFF_XPVIV_IV);
-    sum0          = ir_LOAD_I64(sv_sum_iv_ptr);
+    }
 
-    if_empty = ir_IF(ir_GT(lo, hi));
-    ir_IF_TRUE_cold(if_empty);
-    empty_exit_end = ir_END();
+    for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+        const JitVarInfo *vi = &fn.vars[v_idx];
+        ir_ref any_p, val;
+        if (vi->flags & (JIT_VAR_LOOP_LOCAL | JIT_VAR_LOOP_ITER)) {
+            continue;
+        }
+        any_p = ir_LOAD_A(ir_ADD_OFFSET(var_svs[v_idx], (intptr_t)JIT_OFF_SV_ANY));
+        if (vi->entry_type == JT_F64) {
+            val = ir_LOAD_D(ir_ADD_OFFSET(any_p, (intptr_t)JIT_OFF_XPVNV_NV));
+        }
+        else {
+            val = ir_LOAD_I64(ir_ADD_OFFSET(any_p, (intptr_t)JIT_OFF_XPVIV_IV));
+            if (vi->loop_type == JT_F64) {
+                val = ir_INT2D(val);
+            }
+        }
+        var_entry_vals[v_idx] = val;
+    }
 
-    ir_IF_FALSE(if_empty);
-    loop_begin = ir_LOOP_BEGIN(ir_END());
-    phi_i   = ir_PHI_2(IR_I64, lo,   IR_UNUSED);
-    phi_sum = ir_PHI_2(IR_I64, sum0, IR_UNUSED);
+    /* 5. Emit CFG blocks in RPO order */
+    memset(vis, 0, sizeof(vis));
+    jit_cg_dfs_rpo(&fn, fn.entry_bb, vis, rpo_rev, &rpo_cnt);
+    for (rpo_i = (I32)rpo_cnt - 1; rpo_i >= 0; rpo_i--) {
+        U16 b_idx = rpo_rev[rpo_i];
+        const JitBlock *bb = &fn.blocks[b_idx];
+        I32 cur;
 
-    /* 6. Top-of-loop safe signal check BEFORE body mutation */
-    sig    = ir_LOAD_I32(JIT_PL_ADDR(thx_ref, sig_pending));
-    if_sig = ir_IF(ir_NE(sig, ir_CONST_I32(0)));
-    ir_IF_TRUE_cold(if_sig);
-    ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(0 * sizeof(JitValue))), phi_sum);
-    ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(1 * sizeof(JitValue))), phi_i);
-    ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(2 * sizeof(JitValue))), hi);
+        if (b_idx > 0) {
+            if (bb->is_loop_header) {
+                bb_info[b_idx].loop_begin = ir_LOOP_BEGIN(bb_info[fn.entry_bb].out_branch_end[1]
+                    ? bb_info[fn.entry_bb].out_branch_end[1]
+                    : bb_info[fn.entry_bb].out_end);
+                /* Wait: preheader may connect via JMP (out_end) or BR (false branch -> header) */
+            }
+            else if (bb->num_preds == 1) {
+                U16 p = bb->preds[0];
+                if (fn.blocks[p].num_succs == 2) {
+                    ir_ref b_end = (fn.blocks[p].succ[0] == b_idx)
+                                   ? bb_info[p].out_branch_end[0]
+                                   : bb_info[p].out_branch_end[1];
+                    ir_BEGIN(b_end);
+                }
+                else {
+                    ir_BEGIN(bb_info[p].out_end);
+                }
+            }
+            else if (bb->num_preds >= 2) {
+                ir_ref pred_ends[JIT_MAX_PREDS];
+                U16 p;
+                for (p = 0; p < bb->num_preds; p++) {
+                    U16 pid = bb->preds[p];
+                    if (fn.blocks[pid].num_succs == 2) {
+                        pred_ends[p] = (fn.blocks[pid].succ[0] == b_idx)
+                                       ? bb_info[pid].out_branch_end[0]
+                                       : bb_info[pid].out_branch_end[1];
+                    }
+                    else {
+                        pred_ends[p] = bb_info[pid].out_end;
+                    }
+                }
+                if (bb->num_preds == 2) {
+                    ir_MERGE_2(pred_ends[0], pred_ends[1]);
+                }
+                else {
+                    ir_MERGE_N(bb->num_preds, pred_ends);
+                }
+            }
+        }
+
+        cur = bb->first_ins;
+        while (cur >= 0) {
+            const JitIns *ins = &fn.insns[cur];
+            switch (ins->op) {
+            case JIR_CONST_I64:
+                val_map[cur] = ir_CONST_I64(ins->imm_i64);
+                break;
+            case JIR_CONST_F64:
+                val_map[cur] = ir_CONST_DOUBLE(ins->imm_f64);
+                break;
+            case JIR_CONST_BOOL:
+                val_map[cur] = ir_CONST_BOOL(ins->imm_i64 ? 1 : 0);
+                break;
+            case JIR_ENTRY_VAR:
+                val_map[cur] = var_entry_vals[ins->imm_i64];
+                break;
+            case JIR_BOUND_LO:
+                val_map[cur] = lo_ref;
+                break;
+            case JIR_BOUND_HI:
+                val_map[cur] = hi_ref;
+                break;
+
+            case JIR_PHI:
+                if (bb->is_loop_header) {
+                    val_map[cur] = ir_PHI_2(jit_ir_to_dstogov_type(ins->type),
+                                            val_map[fn.phi_args[ins->phi_start].val_id],
+                                            IR_UNUSED);
+                }
+                else {
+                    ir_ref pvals[JIT_MAX_PREDS];
+                    U16 p;
+                    for (p = 0; p < bb->num_preds; p++) {
+                        U16 pred_bb = bb->preds[p];
+                        U16 k;
+                        pvals[p] = IR_UNUSED;
+                        for (k = 0; k < ins->phi_count; k++) {
+                            if (fn.phi_args[ins->phi_start + k].pred_bb == pred_bb) {
+                                pvals[p] = val_map[fn.phi_args[ins->phi_start + k].val_id];
+                                break;
+                            }
+                        }
+                    }
+                    if (bb->num_preds == 2) {
+                        val_map[cur] = ir_PHI_2(jit_ir_to_dstogov_type(ins->type),
+                                                pvals[0], pvals[1]);
+                    }
+                    else {
+                        val_map[cur] = ir_PHI_N(jit_ir_to_dstogov_type(ins->type),
+                                                bb->num_preds, pvals);
+                    }
+                }
+                break;
+
+            case JIR_ADD_I64_OVF:
+            case JIR_SUB_I64_OVF:
+            case JIR_MUL_I64_OVF: {
+                ir_ref a = val_map[ins->op1];
+                ir_ref b = val_map[ins->op2];
+                ir_ref res, ovf, if_ovf;
+                if (ins->op == JIR_ADD_I64_OVF)      res = ir_ADD_OV_I64(a, b);
+                else if (ins->op == JIR_SUB_I64_OVF) res = ir_SUB_OV_I64(a, b);
+                else                                 res = ir_MUL_OV_I64(a, b);
+                ovf = ir_OVERFLOW(res);
+                if_ovf = ir_IF(ovf);
+                ir_IF_TRUE_cold(if_ovf);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_ovf);
+                val_map[cur] = res;
+                break;
+            }
+
+            case JIR_NEG_I64_OVF: {
+                ir_ref res = ir_SUB_OV_I64(ir_CONST_I64(0), val_map[ins->op1]);
+                ir_ref ovf = ir_OVERFLOW(res);
+                ir_ref if_ovf = ir_IF(ovf);
+                ir_IF_TRUE_cold(if_ovf);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_ovf);
+                val_map[cur] = res;
+                break;
+            }
+
+            case JIR_ADD_I64_WRAP:
+                val_map[cur] = ir_ADD_I64(val_map[ins->op1], val_map[ins->op2]);
+                break;
+            case JIR_SUB_I64_WRAP:
+                val_map[cur] = ir_SUB_I64(val_map[ins->op1], val_map[ins->op2]);
+                break;
+            case JIR_MUL_I64_WRAP:
+                val_map[cur] = ir_MUL_I64(val_map[ins->op1], val_map[ins->op2]);
+                break;
+            case JIR_NEG_I64_WRAP:
+                val_map[cur] = ir_NEG_I64(val_map[ins->op1]);
+                break;
+
+            case JIR_DIV_I64_GUARDED:
+            case JIR_MOD_I64_GUARDED: {
+                ir_ref a = val_map[ins->op1];
+                ir_ref b = val_map[ins->op2];
+                ir_ref if_z = ir_IF(ir_EQ(b, ir_CONST_I64(0)));
+                ir_ref if_min, both_min;
+                ir_IF_TRUE_cold(if_z);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_z);
+                both_min = ir_AND_B(ir_EQ(a, ir_CONST_I64(IV_MIN)),
+                                    ir_EQ(b, ir_CONST_I64(-1)));
+                if_min = ir_IF(both_min);
+                ir_IF_TRUE_cold(if_min);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_min);
+                val_map[cur] = (ins->op == JIR_DIV_I64_GUARDED)
+                               ? ir_DIV_I64(a, b) : ir_MOD_I64(a, b);
+                break;
+            }
+
+            case JIR_ADD_F64:
+                val_map[cur] = ir_ADD_D(val_map[ins->op1], val_map[ins->op2]);
+                break;
+            case JIR_SUB_F64:
+                val_map[cur] = ir_SUB_D(val_map[ins->op1], val_map[ins->op2]);
+                break;
+            case JIR_MUL_F64:
+                val_map[cur] = ir_MUL_D(val_map[ins->op1], val_map[ins->op2]);
+                break;
+            case JIR_NEG_F64:
+                val_map[cur] = ir_NEG_D(val_map[ins->op1]);
+                break;
+            case JIR_DIV_F64_GUARDED: {
+                ir_ref a = val_map[ins->op1];
+                ir_ref b = val_map[ins->op2];
+                ir_ref if_z = ir_IF(ir_EQ(b, ir_CONST_DOUBLE(0.0)));
+                ir_IF_TRUE_cold(if_z);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_z);
+                val_map[cur] = ir_DIV_D(a, b);
+                break;
+            }
+
+            case JIR_I64_TO_F64:
+                val_map[cur] = ir_INT2D(val_map[ins->op1]);
+                break;
+            case JIR_CMP_I64:
+            case JIR_CMP_F64:
+                val_map[cur] = jit_emit_cmp(ctx, ins->cmp_op,
+                                            val_map[ins->op1], val_map[ins->op2]);
+                break;
+            case JIR_NOT_BOOL:
+                val_map[cur] = ir_EQ(val_map[ins->op1], ir_CONST_BOOL(0));
+                break;
+
+            case JIR_CHECK_SIG: {
+                ir_ref sig = ir_LOAD_I32(JIT_PL_ADDR(thx_ref, sig_pending));
+                ir_ref if_sig = ir_IF(ir_NE(sig, ir_CONST_I32(0)));
+                ir_IF_TRUE_cold(if_sig);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_sig);
+                break;
+            }
+
+            case JIR_JMP:
+                bb_info[b_idx].out_end = (bb->succ[0] == fn.header_bb)
+                                         ? ir_LOOP_END() : ir_END();
+                break;
+
+            case JIR_BR: {
+                ir_ref if_n = ir_IF(val_map[ins->op1]);
+                ir_IF_TRUE(if_n);
+                bb_info[b_idx].out_branch_end[0] = ir_END();
+                ir_IF_FALSE(if_n);
+                bb_info[b_idx].out_branch_end[1] = ir_END();
+                break;
+            }
+
+            case JIR_RET_EXIT: {
+                if (b_idx == fn.exit_bb) {
+                    for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+                        const JitVarInfo *vi = &fn.vars[v_idx];
+                        I32 ev_id = fn.exit_vals[v_idx];
+                        if (ev_id < 0 || (vi->flags & (JIT_VAR_LOOP_LOCAL | JIT_VAR_LOOP_ITER))
+                            || !(vi->flags & JIT_VAR_WRITTEN)) {
+                            continue;
+                        }
+                        if (vi->entry_type == vi->loop_type) {
+                            ir_ref any_p = ir_LOAD_A(ir_ADD_OFFSET(var_svs[v_idx], (intptr_t)JIT_OFF_SV_ANY));
+                            ir_ref dst_p = ir_ADD_OFFSET(any_p, (intptr_t)(
+                                vi->loop_type == JT_F64 ? JIT_OFF_XPVNV_NV : JIT_OFF_XPVIV_IV));
+                            ir_STORE(dst_p, val_map[ev_id]);
+                        }
+                        else {
+                            /* Entry was IV, loop promoted to NV */
 #ifdef MULTIPLICITY
-    args_deopt[0] = thx_ref;
-    args_deopt[1] = ir_CONST_ADDR(&reg->snapshots[0]);
-    args_deopt[2] = live_buf;
-    deopt_ret_sig = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_deopt_materialize), 3, args_deopt);
+                            ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_sv_setnv_safe),
+                                      thx_ref, var_svs[v_idx], val_map[ev_id]);
 #else
-    args_deopt[0] = ir_CONST_ADDR(&reg->snapshots[0]);
-    args_deopt[1] = live_buf;
-    deopt_ret_sig = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_deopt_materialize), 2, args_deopt);
+                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_setnv_safe),
+                                      var_svs[v_idx], val_map[ev_id]);
 #endif
-    ir_RETURN(deopt_ret_sig);
+                        }
+                    }
+                }
+                ir_RETURN(ir_CONST_ADDR(reg->exit_op));
+                break;
+            }
 
-    ir_IF_FALSE(if_sig);
-    sum_next = ir_ADD_OV_I64(phi_sum, phi_i);
-    ovf      = ir_OVERFLOW(sum_next);
-    if_ovf   = ir_IF(ovf);
-    ir_IF_TRUE_cold(if_ovf);
-    ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(0 * sizeof(JitValue))), phi_sum);
-    ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(1 * sizeof(JitValue))), phi_i);
-    ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(2 * sizeof(JitValue))), hi);
-#ifdef MULTIPLICITY
-    args_deopt[0] = thx_ref;
-    args_deopt[1] = ir_CONST_ADDR(&reg->snapshots[1]);
-    args_deopt[2] = live_buf;
-    deopt_ret_ovf = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_deopt_materialize), 3, args_deopt);
-#else
-    args_deopt[0] = ir_CONST_ADDR(&reg->snapshots[1]);
-    args_deopt[1] = live_buf;
-    deopt_ret_ovf = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_deopt_materialize), 2, args_deopt);
-#endif
-    ir_RETURN(deopt_ret_ovf);
+            default:
+                break;
+            }
+            cur = ins->next_in_block;
+        }
+    }
 
-    ir_IF_FALSE(if_ovf);
-    if_done = ir_IF(ir_EQ(phi_i, hi));
+    /* 6. Wire header_bb backedge to loop_begin + header PHIs */
+    {
+        const JitBlock *hdr = &fn.blocks[fn.header_bb];
+        ir_ref back_end = IR_UNUSED;
+        U16 p;
+        for (p = 0; p < hdr->num_preds; p++) {
+            if (hdr->preds[p] != fn.entry_bb) {
+                back_end = bb_info[hdr->preds[p]].out_end;
+                break;
+            }
+        }
+        if (back_end == IR_UNUSED) {
+            ir_free(ctx);
+            jit_cg_free_region(reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        ir_MERGE_SET_OP(bb_info[fn.header_bb].loop_begin, 2, back_end);
 
-    ir_IF_FALSE(if_done);
-    i_next   = ir_ADD_I64(phi_i, ir_CONST_I64(1));
-    loop_end = ir_LOOP_END();
-    ir_MERGE_SET_OP(loop_begin, 2, loop_end);
-    ir_PHI_SET_OP(phi_i,   2, i_next);
-    ir_PHI_SET_OP(phi_sum, 2, sum_next);
-    (void)loop_begin;
-    (void)loop_end;
+        {
+            I32 cur = hdr->first_ins;
+            while (cur >= 0) {
+                const JitIns *ins = &fn.insns[cur];
+                if (ins->op == JIR_PHI && ins->phi_count >= 2) {
+                    ir_PHI_SET_OP(val_map[cur], 2,
+                                  val_map[fn.phi_args[ins->phi_start + 1].val_id]);
+                }
+                cur = ins->next_in_block;
+            }
+        }
+    }
 
-    /* 7. Normal loop exit: store sum_next once outside loop (no FREETMPS!) */
-    ir_IF_TRUE(if_done);
-    ir_STORE(sv_sum_iv_ptr, sum_next);
-    ir_MERGE_2(ir_END(), empty_exit_end);
-    ir_RETURN(ir_CONST_ADDR(reg->exit_op));
-
-    /* Cold entry bailout merge */
+    /* 7. Cold entry bailout merge */
     ir_MERGE_list(bail_list);
+    {
+        ir_ref args_bail[2], bail_ret;
 #ifdef MULTIPLICITY
-    args_bail[0] = thx_ref;
-    args_bail[1] = ir_CONST_ADDR(reg);
-    bail_ret = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), 2, args_bail);
+        args_bail[0] = thx_ref;
+        args_bail[1] = ir_CONST_ADDR(reg);
+        bail_ret = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), 2, args_bail);
 #else
-    args_bail[0] = ir_CONST_ADDR(reg);
-    bail_ret = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), 1, args_bail);
+        args_bail[0] = ir_CONST_ADDR(reg);
+        bail_ret = ir_CALL_N(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), 1, args_bail);
 #endif
-    ir_RETURN(bail_ret);
+        ir_RETURN(bail_ret);
+    }
 
     code_fn = jit_ir_compile_and_emit(ctx);
     ir_free(ctx);
+    jit_ir_free(&fn);
 
     if (!code_fn) {
-        free(snaps);
-        free(slots);
-        free(reg);
+        jit_cg_free_region(reg);
         return NULL;
     }
 

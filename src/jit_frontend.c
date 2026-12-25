@@ -30,7 +30,9 @@ typedef struct {
 } OpEdge;
 
 typedef struct {
+#ifdef MULTIPLICITY
     PerlInterpreter *my_perl;
+#endif
     JitFunc       *fn;
     OP            *entry_op;
     OP            *cond_start;
@@ -463,84 +465,180 @@ fe_infer_types(pTHX_ FeCtx *fe)
 {
     U16 iter, i;
     bool changed = TRUE;
-    bool has_div = FALSE;
 
-    for (i = 0; i < fe->num_ops; i++) {
-        OPCODE t = fe->ops[i]->op_type;
-        if (t == OP_DIVIDE) {
-            has_div = TRUE;
-        }
-        if (t == OP_CONST) {
-            JitType ct;
-            if (fe_const_type(aTHX_ fe->ops[i], &ct, NULL, NULL) && ct == JT_F64) {
-                has_div = TRUE;
-            }
-        }
-    }
-
+    /* Per-expression stack-type propagation over linear op chains */
     for (iter = 0; iter < 8 && changed; iter++) {
+        JitType tstk[JIT_MAX_STACK_LIVE];
+        PADOFFSET lval_pad[JIT_MAX_STACK_LIVE];
+        int tsp = 0;
         changed = FALSE;
+
         for (i = 0; i < fe->num_ops; i++) {
             OP *op = fe->ops[i];
             OPCODE t = op->op_type;
-            if (t == OP_DIVIDE) {
-                if (op->op_private & OPpTARGET_MY) {
-                    I32 v = fe_find_var(fe, op->op_targ);
-                    if (v >= 0 && fe->fn->vars[v].loop_type != JT_F64) {
+            switch (t) {
+            case OP_NEXTSTATE:
+            case OP_UNSTACK:
+            case OP_ENTER:
+            case OP_LEAVE:
+            case OP_AND:
+            case OP_OR:
+            case OP_COND_EXPR:
+            case OP_ITER:
+            case OP_NEXT:
+            case OP_LAST:
+                tsp = 0;
+                break;
+
+            case OP_CONST: {
+                JitType ct = JT_I64;
+                if (tsp < JIT_MAX_STACK_LIVE && fe_const_type(aTHX_ op, &ct, NULL, NULL)) {
+                    tstk[tsp] = ct;
+                    lval_pad[tsp] = 0;
+                    tsp++;
+                }
+                break;
+            }
+
+            case OP_PADSV: {
+                I32 v = fe_find_var(fe, op->op_targ);
+                if (v >= 0 && tsp < JIT_MAX_STACK_LIVE) {
+                    JitType vt = fe->fn->vars[v].loop_type;
+                    tstk[tsp] = (vt == JT_VOID) ? JT_I64 : vt;
+                    lval_pad[tsp] = (op->op_flags & OPf_MOD) ? op->op_targ : 0;
+                    tsp++;
+                }
+                break;
+            }
+
+            case OP_PADSV_STORE: {
+                I32 v = fe_find_var(fe, op->op_targ);
+                if (v >= 0 && tsp >= 1) {
+                    JitType rhs_t = tstk[tsp - 1];
+                    if (fe->fn->vars[v].loop_type == JT_VOID) {
+                        fe->fn->vars[v].loop_type = rhs_t;
+                        changed = TRUE;
+                    }
+                    else if (rhs_t == JT_F64 && fe->fn->vars[v].loop_type != JT_F64) {
                         fe->fn->vars[v].loop_type = JT_F64;
                         changed = TRUE;
                     }
-                }
-            }
-            else if (t == OP_PADSV_STORE) {
-                I32 v = fe_find_var(fe, op->op_targ);
-                if (v >= 0 && (fe->fn->vars[v].flags & JIT_VAR_LOOP_LOCAL)) {
-                    JitType target_t = has_div ? JT_F64 : JT_I64;
-                    if (fe->fn->vars[v].loop_type == JT_VOID) {
-                        fe->fn->vars[v].loop_type = target_t;
-                        changed = TRUE;
+                    if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR) {
+                        tsp--;
                     }
                 }
+                break;
             }
-        }
-    }
 
-    /* Check if any non-local variable needs F64 promotion because of OP_DIVIDE/F64 consts */
-    if (has_div) {
-        for (i = 0; i < fe->num_ops; i++) {
-            OPCODE t = fe->ops[i]->op_type;
-            if (t == OP_I_ADD || t == OP_I_SUBTRACT || t == OP_I_MULTIPLY
-                || t == OP_I_DIVIDE || t == OP_I_MODULO || t == OP_I_NEGATE) {
-                return FALSE;
-            }
-        }
-        /* Propagate JT_F64 along ops so accumulators like $s += 1.0 / $i promote cleanly */
-        for (iter = 0; iter < 4; iter++) {
-            for (i = 0; i < fe->num_ops; i++) {
-                OP *op = fe->ops[i];
-                OPCODE t = op->op_type;
-                if (t == OP_ADD || t == OP_SUBTRACT || t == OP_MULTIPLY || t == OP_DIVIDE) {
-                    if (op->op_flags & OPf_STACKED) {
-                        /* Check preceding ops in fe->ops for any padsv(OPf_MOD) */
-                        U16 k;
-                        for (k = i; k > 0; k--) {
-                            OP *p = fe->ops[k - 1];
-                            if (p->op_type == OP_PADSV && (p->op_flags & OPf_MOD)) {
-                                I32 v = fe_find_var(fe, p->op_targ);
-                                if (v >= 0) fe->fn->vars[v].loop_type = JT_F64;
-                                break;
-                            }
+            case OP_SASSIGN:
+                if (tsp >= 2 && lval_pad[tsp - 1] != 0) {
+                    I32 v = fe_find_var(fe, lval_pad[tsp - 1]);
+                    JitType rhs_t = tstk[tsp - 2];
+                    if (v >= 0 && (fe->fn->vars[v].loop_type == JT_VOID
+                                   || (rhs_t == JT_F64 && fe->fn->vars[v].loop_type != JT_F64))) {
+                        fe->fn->vars[v].loop_type = rhs_t;
+                        changed = TRUE;
+                    }
+                    tsp -= 2;
+                    if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                        tstk[tsp] = rhs_t;
+                        lval_pad[tsp] = 0;
+                        tsp++;
+                    }
+                }
+                break;
+
+            case OP_ADD:
+            case OP_SUBTRACT:
+            case OP_MULTIPLY:
+            case OP_DIVIDE: {
+                if (tsp >= 2) {
+                    JitType res_t = (t == OP_DIVIDE || tstk[tsp - 2] == JT_F64 || tstk[tsp - 1] == JT_F64)
+                                    ? JT_F64 : JT_I64;
+                    if ((op->op_flags & OPf_STACKED) && lval_pad[tsp - 2] != 0) {
+                        I32 v = fe_find_var(fe, lval_pad[tsp - 2]);
+                        if (v >= 0 && res_t == JT_F64 && fe->fn->vars[v].loop_type != JT_F64) {
+                            fe->fn->vars[v].loop_type = JT_F64;
+                            changed = TRUE;
                         }
                     }
                     else if (op->op_private & OPpTARGET_MY) {
                         I32 v = fe_find_var(fe, op->op_targ);
-                        if (v >= 0) fe->fn->vars[v].loop_type = JT_F64;
+                        if (v >= 0 && res_t == JT_F64 && fe->fn->vars[v].loop_type != JT_F64) {
+                            fe->fn->vars[v].loop_type = JT_F64;
+                            changed = TRUE;
+                        }
+                    }
+                    tsp -= 2;
+                    if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                        tstk[tsp] = res_t;
+                        lval_pad[tsp] = 0;
+                        tsp++;
                     }
                 }
-                else if (t == OP_PADSV_STORE) {
-                    I32 v = fe_find_var(fe, op->op_targ);
-                    if (v >= 0) fe->fn->vars[v].loop_type = JT_F64;
+                break;
+            }
+
+            case OP_I_ADD:
+            case OP_I_SUBTRACT:
+            case OP_I_MULTIPLY:
+            case OP_I_DIVIDE:
+            case OP_I_MODULO:
+                if (tsp >= 2) {
+                    if (tstk[tsp - 2] == JT_F64 || tstk[tsp - 1] == JT_F64) {
+                        return FALSE;
+                    }
+                    tsp -= 2;
+                    if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                        tstk[tsp] = JT_I64;
+                        lval_pad[tsp] = 0;
+                        tsp++;
+                    }
                 }
+                break;
+
+            case OP_NEGATE:
+            case OP_I_NEGATE:
+                if (tsp >= 1) {
+                    if (t == OP_I_NEGATE && tstk[tsp - 1] == JT_F64) {
+                        return FALSE;
+                    }
+                    lval_pad[tsp - 1] = 0;
+                }
+                break;
+
+            case OP_PREINC:
+            case OP_PREDEC:
+            case OP_POSTINC:
+            case OP_POSTDEC:
+            case OP_I_PREINC:
+            case OP_I_PREDEC:
+            case OP_I_POSTINC:
+            case OP_I_POSTDEC:
+                if (tsp >= 1) {
+                    tsp--;
+                }
+                break;
+
+            case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
+            case OP_I_LT: case OP_I_LE: case OP_I_GT: case OP_I_GE: case OP_I_EQ: case OP_I_NE:
+                if (tsp >= 2) {
+                    tsp -= 2;
+                    tstk[tsp] = JT_BOOL;
+                    lval_pad[tsp] = 0;
+                    tsp++;
+                }
+                break;
+
+            case OP_NOT:
+                if (tsp >= 1) {
+                    tstk[tsp - 1] = JT_BOOL;
+                    lval_pad[tsp - 1] = 0;
+                }
+                break;
+
+            default:
+                break;
             }
         }
     }
@@ -644,7 +742,7 @@ fe_build_snap(FeCtx *fe, OP *resume_op, COP *resume_cop, U8 block_depth,
             snap.loop_end_val_id = fe->hi_val;
             continue;
         }
-        if ((vi->flags & JIT_VAR_WRITTEN) && !(vi->flags & JIT_VAR_LOOP_LOCAL)) {
+        if (vi->flags & JIT_VAR_WRITTEN) {
             if (cur_vals[v] >= 0) {
                 snap.pad_var_idx[snap.num_pad_slots] = v;
                 snap.pad_val_id[snap.num_pad_slots]  = cur_vals[v];
@@ -1346,7 +1444,9 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn)
     }
     jit_ir_init(fn);
     memset(&fe, 0, sizeof(fe));
+#ifdef MULTIPLICITY
     fe.my_perl = aTHX;
+#endif
     fe.fn      = fn;
     for (i = 0; i < JIT_MAX_BLOCKS; i++) {
         for (v = 0; v < JIT_MAX_VARS; v++) {
