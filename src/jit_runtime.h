@@ -1,0 +1,130 @@
+#ifndef PERL_JIT_RUNTIME_H
+#define PERL_JIT_RUNTIME_H
+
+#include "EXTERN.h"
+#include "perl.h"
+
+#define JIT_MAX_ENTRY_DEOPTS 16
+
+typedef union {
+    IV  iv;
+    NV  nv;
+    SV *sv;
+} JitValue;
+
+typedef enum {
+    DEOPT_DEST_PAD_IV = 0,
+    DEOPT_DEST_PAD_NV,
+    DEOPT_DEST_PAD_SV,
+    DEOPT_DEST_STACK_IV,
+    DEOPT_DEST_STACK_NV,
+    DEOPT_DEST_STACK_PAD_SV,
+    DEOPT_DEST_STACK_SV
+} DeoptDestKind;
+
+typedef struct {
+    DeoptDestKind kind;
+    U16           val_idx;
+    PADOFFSET     padix;
+} DeoptSlot;
+
+typedef enum {
+    JIT_REBUILD_NONE        = 0,
+    JIT_REBUILD_LAZYIV      = 1,
+    JIT_REBUILD_PLAIN       = 2,
+    JIT_REBUILD_PLAIN_BLOCK = 3
+} JitLoopRebuildKind;
+
+typedef struct {
+    OP              *resume_op;
+    COP             *resume_cop;
+    U16              num_slots;
+    const DeoptSlot *slots;
+    U8               rebuild_loop_cx;
+    U8               check_signals;
+    PADOFFSET        loop_iter_padix;
+    U16              loop_cur_val_idx;
+    U16              loop_end_val_idx;
+    LOOP            *loop_op;
+} DeoptSnapshot;
+
+typedef OP *(*JitPpFn)(pTHX);
+
+typedef struct {
+    OP            *entry_op;
+    JitPpFn        orig_ppaddr;
+    JitPpFn        code_fn;
+    OP            *exit_op;
+    U32            deopt_count;
+    DeoptSnapshot *snapshots;
+    U16            num_snapshots;
+    DeoptSlot     *slots_buf;
+} JitRegion;
+
+typedef enum {
+    JIT_STATE_PROFILING = 0,
+    JIT_STATE_COMPILED  = 1,
+    JIT_STATE_REJECTED  = 2,
+    JIT_STATE_DEOPTED   = 3
+} JitEntryState;
+
+typedef struct JitEntry {
+    OP              *entry_op;
+    JitPpFn          orig_ppaddr;
+    U32              hits;
+    U8               state;
+    JitRegion       *region;
+    struct JitEntry *next;
+} JitEntry;
+
+typedef struct {
+    bool abi_ok;
+    bool enabled;
+    U32  disabled_threads;
+    U32  threshold;
+    UV   max_code_bytes;
+    UV   rpeep_calls;
+    UV   opfree_calls;
+    UV   candidates_registered;
+    UV   regions_compiled;
+    UV   regions_rejected;
+    UV   regions_disabled;
+    UV   entry_bailouts;
+    UV   mid_deopts;
+    UV   arena_bytes_mapped;
+    UV   code_bytes_used;
+} JitStats;
+
+/* Lifecycle & XS control */
+void jit_runtime_boot(pTHX);
+void jit_runtime_clone(void);
+void jit_runtime_disable(pTHX);
+bool jit_runtime_enable(pTHX);
+bool jit_runtime_abi_ok(void);
+bool jit_runtime_is_enabled(void);
+void jit_runtime_get_stats(JitStats *out);
+
+/* Hooks called from JIT.xs */
+void jit_runtime_on_rpeep(pTHX_ OP *o);
+void jit_runtime_on_opfree(pTHX_ OP *o);
+
+/* Shared atomic / telemetry accessors for codegen */
+U32  jit_runtime_disabled_threads(void);
+U32 *jit_runtime_disabled_threads_addr(void);
+UV   jit_runtime_max_code_bytes(void);
+void jit_runtime_record_arena_alloc(size_t mapped_delta, size_t used_delta);
+
+/* Runtime helpers called from profiled ops & JIT-compiled machine code */
+OP  *jit_profile_trampoline(pTHX);
+OP  *jit_entry_bailout(pTHX_ JitRegion *reg);
+void jit_enteriter_pop_2_clean_ivs(pTHX);
+void jit_sv_setiv_safe(pTHX_ SV *sv, IV val);
+void jit_sv_setnv_safe(pTHX_ SV *sv, NV val);
+OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
+void jit_helper_croak(pTHX_ const char *msg);
+
+/* Compiler hook implemented by jit_codegen_ir.c (or stubbed in M0.2) */
+JitRegion *jit_compile_entry(pTHX_ JitEntry *entry);
+void       jit_codegen_atexit(void);
+
+#endif /* PERL_JIT_RUNTIME_H */

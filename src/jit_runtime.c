@@ -1,0 +1,705 @@
+#define PERL_NO_GET_CONTEXT
+#include "EXTERN.h"
+#include "perl.h"
+#include "XSUB.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "jit_perl_offsets.h"
+#include "jit_runtime.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+static U32
+jit_atomic_load_u32(const U32 *p)
+{
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static void
+jit_atomic_store_u32(U32 *p, U32 v)
+{
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+#else
+static U32
+jit_atomic_load_u32(const volatile U32 *p)
+{
+    return *p;
+}
+static void
+jit_atomic_store_u32(volatile U32 *p, U32 v)
+{
+    *p = v;
+}
+#endif
+
+#define JIT_INITIAL_BUCKETS 1024
+
+static U32    g_disabled_threads  = 0;
+static bool   g_abi_ok            = FALSE;
+static bool   g_enabled           = FALSE;
+static bool   g_hooks_installed   = FALSE;
+static U32    g_threshold         = 1;
+static UV     g_max_code_bytes    = (UV)32 * 1024 * 1024;
+
+static peep_t        g_orig_rpeepp     = NULL;
+static Perl_ophook_t g_orig_opfreehook = NULL;
+
+static UV g_rpeep_calls           = 0;
+static UV g_opfree_calls          = 0;
+static UV g_candidates_registered = 0;
+static UV g_regions_compiled      = 0;
+static UV g_regions_rejected      = 0;
+static UV g_regions_disabled      = 0;
+static UV g_entry_bailouts        = 0;
+static UV g_mid_deopts            = 0;
+static UV g_arena_bytes_mapped    = 0;
+static UV g_code_bytes_used       = 0;
+
+static JitEntry **g_buckets       = NULL;
+static size_t     g_num_buckets   = 0;
+static size_t     g_num_entries   = 0;
+
+#ifdef USE_ITHREADS
+static perl_mutex       g_table_mutex;
+static bool             g_mutex_inited = FALSE;
+#  define JIT_LOCK()    do { if (g_mutex_inited) MUTEX_LOCK(&g_table_mutex); } while (0)
+#  define JIT_UNLOCK()  do { if (g_mutex_inited) MUTEX_UNLOCK(&g_table_mutex); } while (0)
+#else
+#  define JIT_LOCK()    NOOP
+#  define JIT_UNLOCK()  NOOP
+#endif
+
+#ifdef MULTIPLICITY
+static PerlInterpreter *g_owner_thx = NULL;
+#endif
+
+static size_t
+jit_hash_op(const OP *op, size_t mask)
+{
+    uintptr_t x = (uintptr_t)op;
+    x ^= x >> 33;
+    x *= (uintptr_t)0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x & mask;
+}
+
+static void
+jit_table_init_locked(void)
+{
+    if (!g_buckets) {
+        g_num_buckets = JIT_INITIAL_BUCKETS;
+        g_buckets = (JitEntry **)calloc(g_num_buckets, sizeof(JitEntry *));
+    }
+}
+
+static void
+jit_table_rehash_locked(void)
+{
+    size_t new_cap = g_num_buckets * 2;
+    JitEntry **new_buckets = (JitEntry **)calloc(new_cap, sizeof(JitEntry *));
+    size_t i;
+    if (!new_buckets) {
+        return;
+    }
+    for (i = 0; i < g_num_buckets; i++) {
+        JitEntry *e = g_buckets[i];
+        while (e) {
+            JitEntry *next = e->next;
+            size_t b = jit_hash_op(e->entry_op, new_cap - 1);
+            e->next = new_buckets[b];
+            new_buckets[b] = e;
+            e = next;
+        }
+    }
+    free(g_buckets);
+    g_buckets = new_buckets;
+    g_num_buckets = new_cap;
+}
+
+static JitEntry *
+jit_table_find_locked(const OP *op)
+{
+    size_t b;
+    JitEntry *e;
+    if (!g_buckets || g_num_buckets == 0) {
+        return NULL;
+    }
+    b = jit_hash_op(op, g_num_buckets - 1);
+    for (e = g_buckets[b]; e != NULL; e = e->next) {
+        if (e->entry_op == op) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void
+jit_region_free(JitRegion *reg)
+{
+    if (!reg) {
+        return;
+    }
+    free(reg->snapshots);
+    free(reg->slots_buf);
+    free(reg);
+}
+
+static void
+jit_table_register_candidate(pTHX_ OP *op)
+{
+    JitEntry *e;
+    size_t b;
+
+    if (!op || op->op_ppaddr == jit_profile_trampoline) {
+        return;
+    }
+
+    JIT_LOCK();
+    jit_table_init_locked();
+    if (!g_buckets) {
+        JIT_UNLOCK();
+        return;
+    }
+    if (jit_table_find_locked(op)) {
+        JIT_UNLOCK();
+        return;
+    }
+    if (g_num_entries >= g_num_buckets) {
+        jit_table_rehash_locked();
+    }
+    e = (JitEntry *)calloc(1, sizeof(JitEntry));
+    if (!e) {
+        JIT_UNLOCK();
+        return;
+    }
+    e->entry_op    = op;
+    e->orig_ppaddr = op->op_ppaddr;
+    e->hits        = 0;
+    e->state       = JIT_STATE_PROFILING;
+    e->region      = NULL;
+
+    b = jit_hash_op(op, g_num_buckets - 1);
+    e->next = g_buckets[b];
+    g_buckets[b] = e;
+    g_num_entries++;
+    g_candidates_registered++;
+
+    op->op_ppaddr = jit_profile_trampoline;
+    JIT_UNLOCK();
+}
+
+static void
+jit_table_evict_op(pTHX_ OP *op)
+{
+    size_t b;
+    JitEntry **pp;
+    JitEntry *victim = NULL;
+
+    PERL_UNUSED_CONTEXT;
+    if (!op) {
+        return;
+    }
+
+    JIT_LOCK();
+    g_opfree_calls++;
+    if (g_buckets && g_num_buckets > 0) {
+        b = jit_hash_op(op, g_num_buckets - 1);
+        pp = &g_buckets[b];
+        while (*pp) {
+            if ((*pp)->entry_op == op) {
+                victim = *pp;
+                *pp = victim->next;
+                g_num_entries--;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    JIT_UNLOCK();
+
+    if (victim) {
+        if (!jit_atomic_load_u32(&g_disabled_threads)) {
+            jit_region_free(victim->region);
+            free(victim);
+        }
+    }
+}
+
+static void
+jit_table_restore_all(pTHX)
+{
+    size_t i;
+    PERL_UNUSED_CONTEXT;
+
+    JIT_LOCK();
+    if (g_buckets) {
+        for (i = 0; i < g_num_buckets; i++) {
+            JitEntry *e;
+            for (e = g_buckets[i]; e != NULL; e = e->next) {
+                if (e->entry_op && e->orig_ppaddr) {
+                    e->entry_op->op_ppaddr = e->orig_ppaddr;
+                }
+            }
+        }
+    }
+    JIT_UNLOCK();
+}
+
+static void
+jit_rpeep_cb(pTHX_ OP *o)
+{
+    OP *cur;
+    if (g_orig_rpeepp) {
+        g_orig_rpeepp(aTHX_ o);
+    }
+    if (!g_abi_ok || !g_enabled || jit_atomic_load_u32(&g_disabled_threads)) {
+        return;
+    }
+    g_rpeep_calls++;
+    for (cur = o; cur != NULL; cur = cur->op_next) {
+        if (cur->op_type == OP_ENTERITER) {
+            jit_table_register_candidate(aTHX_ cur);
+        }
+    }
+}
+
+static void
+jit_opfree_cb(pTHX_ OP *o)
+{
+    if (g_abi_ok) {
+        jit_table_evict_op(aTHX_ o);
+    }
+    if (g_orig_opfreehook) {
+        g_orig_opfreehook(aTHX_ o);
+    }
+}
+
+static void
+jit_atexit_cb(pTHX_ void *ptr)
+{
+    size_t i;
+    PERL_UNUSED_ARG(ptr);
+
+#ifdef MULTIPLICITY
+    if (aTHX != g_owner_thx) {
+        return;
+    }
+#endif
+
+    g_enabled = FALSE;
+    if (g_hooks_installed) {
+        if (PL_rpeepp == jit_rpeep_cb) {
+            PL_rpeepp = g_orig_rpeepp;
+        }
+        if (PL_opfreehook == jit_opfree_cb) {
+            PL_opfreehook = g_orig_opfreehook;
+        }
+        g_hooks_installed = FALSE;
+    }
+
+    jit_table_restore_all(aTHX);
+
+    if (!jit_atomic_load_u32(&g_disabled_threads)) {
+        jit_codegen_atexit();
+        JIT_LOCK();
+        if (g_buckets) {
+            for (i = 0; i < g_num_buckets; i++) {
+                JitEntry *e = g_buckets[i];
+                while (e) {
+                    JitEntry *next = e->next;
+                    jit_region_free(e->region);
+                    free(e);
+                    e = next;
+                }
+            }
+            free(g_buckets);
+            g_buckets = NULL;
+            g_num_buckets = 0;
+            g_num_entries = 0;
+        }
+        JIT_UNLOCK();
+    }
+}
+
+void
+jit_runtime_boot(pTHX)
+{
+    const char *abi_err = NULL;
+    const char *disable_env = getenv("PERL_JIT_DISABLE");
+    const char *thresh_env  = getenv("PERL_JIT_THRESHOLD");
+    const char *max_mb_env  = getenv("PERL_JIT_MAX_CODE_MB");
+
+#ifdef USE_ITHREADS
+    if (!g_mutex_inited) {
+        MUTEX_INIT(&g_table_mutex);
+        g_mutex_inited = TRUE;
+    }
+#endif
+
+#ifdef MULTIPLICITY
+    g_owner_thx = aTHX;
+#endif
+
+    if (thresh_env && *thresh_env) {
+        long v = strtol(thresh_env, NULL, 10);
+        if (v >= 1 && v <= 1000000L) {
+            g_threshold = (U32)v;
+        }
+    }
+    if (max_mb_env && *max_mb_env) {
+        long mb = strtol(max_mb_env, NULL, 10);
+        if (mb >= 1 && mb <= 1024L) {
+            g_max_code_bytes = (UV)mb * 1024 * 1024;
+        }
+    }
+
+    g_abi_ok = jit_verify_perl_abi(aTHX_ &abi_err);
+    if (!g_abi_ok) {
+        Perl_warn(aTHX_ "Perl::JIT disabled: ABI self-test failed (%s)",
+                  abi_err ? abi_err : "unknown");
+        g_enabled = FALSE;
+        return;
+    }
+
+    if (disable_env && strcmp(disable_env, "1") == 0) {
+        g_enabled = FALSE;
+        return;
+    }
+
+    g_orig_rpeepp = PL_rpeepp;
+    PL_rpeepp     = jit_rpeep_cb;
+
+    g_orig_opfreehook = PL_opfreehook;
+    PL_opfreehook     = jit_opfree_cb;
+
+    g_hooks_installed = TRUE;
+    g_enabled = TRUE;
+    Perl_call_atexit(aTHX_ jit_atexit_cb, NULL);
+}
+
+void
+jit_runtime_clone(void)
+{
+    jit_atomic_store_u32(&g_disabled_threads, 1);
+}
+
+void
+jit_runtime_disable(pTHX)
+{
+    g_enabled = FALSE;
+    jit_table_restore_all(aTHX);
+}
+
+bool
+jit_runtime_enable(pTHX)
+{
+    if (!g_abi_ok || jit_atomic_load_u32(&g_disabled_threads)) {
+        return FALSE;
+    }
+    if (!g_hooks_installed) {
+        g_orig_rpeepp     = PL_rpeepp;
+        PL_rpeepp         = jit_rpeep_cb;
+        g_orig_opfreehook = PL_opfreehook;
+        PL_opfreehook     = jit_opfree_cb;
+        g_hooks_installed = TRUE;
+        Perl_call_atexit(aTHX_ jit_atexit_cb, NULL);
+    }
+    g_enabled = TRUE;
+    return TRUE;
+}
+
+bool
+jit_runtime_abi_ok(void)
+{
+    return g_abi_ok;
+}
+
+bool
+jit_runtime_is_enabled(void)
+{
+    return (g_abi_ok && g_enabled && !jit_atomic_load_u32(&g_disabled_threads));
+}
+
+void
+jit_runtime_get_stats(JitStats *out)
+{
+    JIT_LOCK();
+    out->abi_ok                = g_abi_ok;
+    out->enabled               = jit_runtime_is_enabled();
+    out->disabled_threads      = jit_atomic_load_u32(&g_disabled_threads);
+    out->threshold             = g_threshold;
+    out->max_code_bytes        = g_max_code_bytes;
+    out->rpeep_calls           = g_rpeep_calls;
+    out->opfree_calls          = g_opfree_calls;
+    out->candidates_registered = g_candidates_registered;
+    out->regions_compiled      = g_regions_compiled;
+    out->regions_rejected      = g_regions_rejected;
+    out->regions_disabled      = g_regions_disabled;
+    out->entry_bailouts        = g_entry_bailouts;
+    out->mid_deopts            = g_mid_deopts;
+    out->arena_bytes_mapped    = g_arena_bytes_mapped;
+    out->code_bytes_used       = g_code_bytes_used;
+    JIT_UNLOCK();
+}
+
+void
+jit_runtime_on_rpeep(pTHX_ OP *o)
+{
+    jit_rpeep_cb(aTHX_ o);
+}
+
+void
+jit_runtime_on_opfree(pTHX_ OP *o)
+{
+    jit_opfree_cb(aTHX_ o);
+}
+
+U32
+jit_runtime_disabled_threads(void)
+{
+    return jit_atomic_load_u32(&g_disabled_threads);
+}
+
+U32 *
+jit_runtime_disabled_threads_addr(void)
+{
+    return &g_disabled_threads;
+}
+
+UV
+jit_runtime_max_code_bytes(void)
+{
+    return g_max_code_bytes;
+}
+
+void
+jit_runtime_record_arena_alloc(size_t mapped_delta, size_t used_delta)
+{
+    g_arena_bytes_mapped += (UV)mapped_delta;
+    g_code_bytes_used    += (UV)used_delta;
+}
+
+OP *
+jit_profile_trampoline(pTHX)
+{
+    OP *op = PL_op;
+    JitEntry *entry;
+    JitPpFn orig;
+    JitPpFn compiled = NULL;
+    bool should_compile = FALSE;
+
+    JIT_LOCK();
+    entry = jit_table_find_locked(op);
+    if (!entry) {
+        JIT_UNLOCK();
+        Perl_croak(aTHX_ "Perl::JIT internal error: missing entry for OP* %p", (const void *)op);
+    }
+    orig = entry->orig_ppaddr;
+    if (jit_runtime_is_enabled() && entry->state == JIT_STATE_PROFILING) {
+        entry->hits++;
+        if (entry->hits >= g_threshold) {
+            should_compile = TRUE;
+        }
+    }
+    else if (entry->state == JIT_STATE_COMPILED && entry->region && entry->region->code_fn
+             && jit_runtime_is_enabled()) {
+        compiled = entry->region->code_fn;
+    }
+    JIT_UNLOCK();
+
+    if (compiled) {
+        return compiled(aTHX);
+    }
+
+    if (should_compile) {
+        JitRegion *reg = jit_compile_entry(aTHX_ entry);
+        JIT_LOCK();
+        if (reg && reg->code_fn && !jit_atomic_load_u32(&g_disabled_threads)) {
+            entry->region = reg;
+            entry->state  = JIT_STATE_COMPILED;
+            op->op_ppaddr = reg->code_fn;
+            g_regions_compiled++;
+            compiled = reg->code_fn;
+        }
+        else {
+            if (reg) {
+                jit_region_free(reg);
+            }
+            entry->state  = JIT_STATE_REJECTED;
+            op->op_ppaddr = orig;
+            g_regions_rejected++;
+        }
+        JIT_UNLOCK();
+        if (compiled) {
+            return compiled(aTHX);
+        }
+    }
+
+    return orig(aTHX);
+}
+
+OP *
+jit_entry_bailout(pTHX_ JitRegion *reg)
+{
+    JitPpFn orig = reg->orig_ppaddr;
+    g_entry_bailouts++;
+    if (!jit_atomic_load_u32(&g_disabled_threads)) {
+        if (++reg->deopt_count >= JIT_MAX_ENTRY_DEOPTS) {
+            reg->entry_op->op_ppaddr = orig;
+            g_regions_disabled++;
+        }
+    }
+    return orig(aTHX);
+}
+
+void
+jit_enteriter_pop_2_clean_ivs(pTHX)
+{
+    (void)POPMARK;
+    rpp_popfree_2_NN();
+}
+
+void
+jit_sv_setiv_safe(pTHX_ SV *sv, IV val)
+{
+    if ((SvFLAGS(sv) & JIT_SV_WRITE_MASK) == JIT_SV_WRITE_IV_EXPECT) {
+        SvIV_set(sv, val);
+    }
+    else {
+        sv_setiv(sv, val);
+    }
+}
+
+void
+jit_sv_setnv_safe(pTHX_ SV *sv, NV val)
+{
+    if ((SvFLAGS(sv) & JIT_SV_WRITE_MASK) == JIT_SV_WRITE_NV_EXPECT) {
+        SvNV_set(sv, val);
+    }
+    else {
+        sv_setnv(sv, val);
+    }
+}
+
+OP *
+jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals)
+{
+    U16 i;
+    SSize_t n_stack = 0;
+
+    /* 1. Rebuild elided loop context BEFORE modifying PL_curcop or pushing operands */
+    if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV) {
+        IV cur_i = live_vals[snap->loop_cur_val_idx].iv;
+        IV end_i = live_vals[snap->loop_end_val_idx].iv;
+        PERL_CONTEXT *cx;
+        SV *itersave;
+
+        PL_op = (OP *)snap->loop_op;
+        cx = cx_pushblock(CXt_LOOP_LAZYIV | CXp_FOR_PAD,
+                          GIMME_V,
+                          PL_stack_sp,
+                          PL_savestack_ix);
+        itersave = PL_curpad[snap->loop_iter_padix];
+        PL_curpad[snap->loop_iter_padix] = newSViv(cur_i);
+        cx_pushloop_for(cx, &PL_curpad[snap->loop_iter_padix], itersave);
+        cx->blk_loop.state_u.lazyiv.cur = cur_i + 1;
+        cx->blk_loop.state_u.lazyiv.end = end_i;
+    }
+    else if (snap->rebuild_loop_cx == JIT_REBUILD_PLAIN
+             || snap->rebuild_loop_cx == JIT_REBUILD_PLAIN_BLOCK) {
+        PERL_CONTEXT *cx;
+        PL_op = (OP *)snap->loop_op;
+        cx = cx_pushblock(CXt_LOOP_PLAIN,
+                          GIMME_V,
+                          PL_stack_sp,
+                          PL_savestack_ix);
+        cx_pushloop_plain(cx);
+        if (snap->rebuild_loop_cx == JIT_REBUILD_PLAIN_BLOCK) {
+            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
+        }
+    }
+
+    /* 2. Restore active loop-body COP */
+    if (snap->resume_cop) {
+        PL_curcop = snap->resume_cop;
+    }
+
+    /* 3. Materialize dirty pad lexicals & object fields */
+    for (i = 0; i < snap->num_slots; i++) {
+        const DeoptSlot *s = &snap->slots[i];
+        switch (s->kind) {
+        case DEOPT_DEST_PAD_IV:
+            jit_sv_setiv_safe(aTHX_ PL_curpad[s->padix], live_vals[s->val_idx].iv);
+            break;
+        case DEOPT_DEST_PAD_NV:
+            jit_sv_setnv_safe(aTHX_ PL_curpad[s->padix], live_vals[s->val_idx].nv);
+            break;
+        case DEOPT_DEST_PAD_SV:
+            sv_setsv(PL_curpad[s->padix], live_vals[s->val_idx].sv);
+            break;
+        case DEOPT_DEST_STACK_IV:
+        case DEOPT_DEST_STACK_NV:
+        case DEOPT_DEST_STACK_PAD_SV:
+        case DEOPT_DEST_STACK_SV:
+            n_stack++;
+            break;
+        }
+    }
+
+    /* 4. Reconstruct mid-expression stack operands */
+    if (n_stack > 0) {
+        rpp_extend(n_stack);
+        for (i = 0; i < snap->num_slots; i++) {
+            const DeoptSlot *s = &snap->slots[i];
+            switch (s->kind) {
+            case DEOPT_DEST_STACK_IV:
+                rpp_push_1_norc(newSViv(live_vals[s->val_idx].iv));
+                break;
+            case DEOPT_DEST_STACK_NV:
+                rpp_push_1_norc(newSVnv(live_vals[s->val_idx].nv));
+                break;
+            case DEOPT_DEST_STACK_PAD_SV:
+                rpp_push_1(PL_curpad[s->padix]);
+                break;
+            case DEOPT_DEST_STACK_SV:
+                rpp_push_1(live_vals[s->val_idx].sv);
+                break;
+            case DEOPT_DEST_PAD_IV:
+            case DEOPT_DEST_PAD_NV:
+            case DEOPT_DEST_PAD_SV:
+                break;
+            }
+        }
+    }
+
+    /* 5. Dispatch pending safe signals */
+    if (snap->check_signals) {
+        PERL_ASYNC_CHECK();
+    }
+
+    /* 6. Return resume_op to Perl_runops_standard */
+    g_mid_deopts++;
+    return snap->resume_op;
+}
+
+void
+jit_helper_croak(pTHX_ const char *msg)
+{
+    Perl_croak(aTHX_ "%s", msg ? msg : "Perl::JIT croak");
+}
+
+#ifndef PERL_JIT_HAVE_CODEGEN
+JitRegion *
+jit_compile_entry(pTHX_ JitEntry *entry)
+{
+    PERL_UNUSED_CONTEXT;
+    PERL_UNUSED_ARG(entry);
+    return NULL;
+}
+
+void
+jit_codegen_atexit(void)
+{
+}
+#endif

@@ -48,6 +48,26 @@ ok($stats0->{stack_off_size} == 4 || $stats0->{stack_off_size} == 8,
         'PL_opfreehook incremented opfree_calls after eval teardown');
 }
 
+# 2b. Verify candidate registration, trampoline fallback, and opfree eviction
+{
+    my $before = Perl::JIT::stats();
+    my $sum = eval 'my $s = 0; for my $i (0 .. 10) { $s += $i } $s';
+    is($sum, 55, 'eval loop produces exact sum 55');
+    my $after = Perl::JIT::stats();
+    ok($after->{candidates_registered} > $before->{candidates_registered},
+        'OP_ENTERITER candidate registered during PL_rpeepp');
+
+    my $churn_ok = 1;
+    for my $n (1 .. 500) {
+        my $v = eval "my \$s = 0; for my \$i (0 .. 5) { \$s += \$i } \$s";
+        if (!defined($v) || $v != 15) {
+            $churn_ok = 0;
+            last;
+        }
+    }
+    ok($churn_ok, '500x eval loop churn executed cleanly with opfree eviction');
+}
+
 # 3. Verify disable() / enable()
 Perl::JIT::disable();
 ok(!Perl::JIT::is_enabled(), 'disable() turns JIT off');

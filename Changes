@@ -4,3 +4,7 @@ Revision history for Perl::JIT
     - M0.1: Add XS harness (PL_rpeepp, PL_opfreehook, CLONE, owner_thx-guarded
       Perl_call_atexit), compile-time STATIC_ASSERT_DECL width checks,
       BOOT: jit_verify_perl_abi self-test, and t/00-abi-offsets.t.
+    - M0.2: Add jit_runtime.[ch] (OP* candidate/region hash table with
+      PL_opfreehook eviction and ithreads mutex, jit_profile_trampoline,
+      jit_entry_bailout circuit-breaker, jit_enteriter_pop_2_clean_ivs,
+      safe SV write-backs, and 6-step jit_deopt_materialize).
