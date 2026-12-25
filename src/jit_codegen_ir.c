@@ -361,6 +361,8 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             ds->resume_cop      = sp->resume_cop;
             ds->rebuild_loop_cx = sp->rebuild_loop_cx;
             ds->check_signals   = sp->check_signals;
+            ds->region          = reg;
+            ds->deopt_reason    = sp->deopt_reason;
             ds->loop_iter_padix = fn->iter_padix;
             ds->loop_op         = fn->loop_op;
             ds->slots           = &reg->slots_buf[slot_off];

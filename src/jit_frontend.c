@@ -1287,6 +1287,7 @@ fe_build_snap(FeCtx *fe, OP *resume_op, COP *resume_cop, U8 block_depth,
     snap.resume_cop       = resume_cop;
     snap.rebuild_loop_cx  = fe_snap_rebuild_kind(fe, block_depth);
     snap.check_signals    = check_sig ? 1 : 0;
+    snap.deopt_reason     = check_sig ? JIT_DEOPT_SIGNAL : JIT_DEOPT_TYPE_GUARD;
     snap.loop_cur_val_id  = JIT_VAL_NONE;
     snap.loop_end_val_id  = JIT_VAL_NONE;
     snap.loop_ary_val_id  = JIT_VAL_NONE;
@@ -1714,6 +1715,10 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, is_stacked ? (sp - 2) : -1);
                 if (snap_id < 0) return FALSE;
+                if (ir_op == JIR_ADD_I64_OVF || ir_op == JIR_SUB_I64_OVF
+                    || ir_op == JIR_MUL_I64_OVF) {
+                    fe->fn->snaps[snap_id].deopt_reason = JIT_DEOPT_ARITH_OVF;
+                }
             }
 
             res_id = jit_ir_emit(fe->fn, bb_id, ir_op, res_t, lhs.val_id, rhs.val_id);
@@ -1778,6 +1783,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, -1);
                 if (snap_id < 0) return FALSE;
+                fe->fn->snaps[snap_id].deopt_reason = JIT_DEOPT_ARITH_OVF;
             }
             else if (x.type == JT_F64) {
                 ir_op = JIR_NEG_F64;
@@ -1825,6 +1831,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, sp - 1);
                 if (snap_id < 0) return FALSE;
+                fe->fn->snaps[snap_id].deopt_reason = JIT_DEOPT_ARITH_OVF;
             }
             else if (x.type == JT_F64) {
                 one   = jit_ir_emit_const_f64(fe->fn, bb_id, 1.0);

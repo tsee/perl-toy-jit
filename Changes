@@ -29,3 +29,9 @@ Revision history for Perl::JIT
       OP_AELEMFAST_LEX, OP_DEFINED, Dominator-Tree GVN (jit_ir_gvn),
       feature 'class' SVt_PVOBJ field support via jit_extract_methstart_fields,
       t/08-m2-multideref-and-oo.t, t/09-m2-class-fields.t, and Tier B kernels.
+    - Hardening: fix SVf_READONLY restricted-hash mask, per-expression
+      op_wants_f64 precision, and JIR_SV_TRUTHY SVf_POK/dualvar precedence;
+      pin PERL_HASH_SEED in benchmarks and enable -Wall -Wextra in
+      Makefile.PL; add JIT_MAX_MID_DEOPTS=16 circuit-breaker, zero-alloc
+      jit_verify_perl_abi_fast in BOOT:, multi-interpreter guard, and
+      opfree opcode filter.

@@ -120,8 +120,9 @@ typedef struct {
 typedef struct {
     OP           *resume_op;
     COP          *resume_cop;
-    U8            rebuild_loop_cx;
-    U8            check_signals;
+    U8             rebuild_loop_cx;
+    U8             check_signals;
+    JitDeoptReason deopt_reason;
     U16           num_pad_slots;
     U16           pad_var_idx[JIT_MAX_VARS];
     I32           pad_val_id[JIT_MAX_VARS];

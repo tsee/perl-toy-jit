@@ -382,7 +382,9 @@ jit_rpeep_cb(pTHX_ OP *o)
 static void
 jit_opfree_cb(pTHX_ OP *o)
 {
-    if (g_abi_ok) {
+    if (g_abi_ok
+        && (o->op_type == OP_ENTERITER || o->op_type == OP_ENTERLOOP
+            || o->op_type == OP_NULL)) {
         jit_table_evict_op(aTHX_ o);
     }
     if (g_orig_opfreehook) {
@@ -435,6 +437,9 @@ jit_atexit_cb(pTHX_ void *ptr)
         }
         JIT_UNLOCK();
     }
+#ifdef MULTIPLICITY
+    g_owner_thx = NULL;
+#endif
 }
 
 void
@@ -453,6 +458,11 @@ jit_runtime_boot(pTHX)
 #endif
 
 #ifdef MULTIPLICITY
+    if (g_owner_thx && g_owner_thx != aTHX) {
+        g_enabled = FALSE;
+        jit_atomic_store_u32(&g_disabled_threads, 1);
+        return;
+    }
     g_owner_thx = aTHX;
 #endif
 
@@ -469,7 +479,7 @@ jit_runtime_boot(pTHX)
         }
     }
 
-    g_abi_ok = jit_verify_perl_abi(aTHX_ &abi_err);
+    g_abi_ok = jit_verify_perl_abi_fast(aTHX_ &abi_err);
     if (!g_abi_ok) {
         Perl_warn(aTHX_ "Perl::JIT disabled: ABI self-test failed (%s)",
                   abi_err ? abi_err : "unknown");
@@ -885,6 +895,15 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
     }
 
     g_mid_deopts++;
+    if (snap->region && snap->deopt_reason == JIT_DEOPT_TYPE_GUARD
+        && !jit_atomic_load_u32(&g_disabled_threads)) {
+        if (++snap->region->mid_deopt_count >= JIT_MAX_MID_DEOPTS) {
+            if (snap->region->entry_op->op_ppaddr != snap->region->orig_ppaddr) {
+                snap->region->entry_op->op_ppaddr = snap->region->orig_ppaddr;
+                g_regions_disabled++;
+            }
+        }
+    }
 
     /* 5. Dispatch pending safe signals (may longjmp via die!) */
     if (snap->check_signals) {

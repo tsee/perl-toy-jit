@@ -349,4 +349,31 @@ package CountFetchArray {
     is($n_e0 + $n_00, 0, 'Cached numeric slots populated before truthiness check');
 }
 
+# 9. Mid-deopt circuit breaker disables region after JIT_MAX_MID_DEOPTS (16) type-guard deopts
+{
+    my $sum_x = sub ($arr) {
+        my $sum = 0;
+        for my $r (@$arr) {
+            $sum += $r->{x};
+        }
+        return $sum;
+    };
+
+    my $c0 = Perl::JIT::stats()->{regions_compiled};
+    is($sum_x->([{ x => 1 }, { x => 2 }]), 3, 'Circuit-breaker test loop compiled on IVs');
+    is(Perl::JIT::stats()->{regions_compiled} - $c0, 1, 'Exactly one region compiled');
+
+    my $m0 = Perl::JIT::stats()->{mid_deopts};
+    my $d0 = Perl::JIT::stats()->{regions_disabled};
+    my $all_ok = 1;
+    for my $call (1 .. 40) {
+        $all_ok = 0 unless $sum_x->([{ x => 1.5 }]) == 1.5;
+    }
+    ok($all_ok, 'All 40 float-in-IV-loop calls returned exact 1.5');
+    is(Perl::JIT::stats()->{mid_deopts} - $m0, 16,
+       'Mid-deopt circuit breaker tripped after exactly 16 type-guard deopts');
+    is(Perl::JIT::stats()->{regions_disabled} - $d0, 1,
+       'Mid-deopt circuit breaker disabled the region');
+}
+
 done_testing();

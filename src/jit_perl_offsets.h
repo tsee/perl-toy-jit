@@ -239,7 +239,10 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
 
     hv = newHV();
     (void)hv_stores(hv, "k", newSViv(1));
-    sv_bless(rv = newRV_inc((SV *)hv), gv_stashpvs("Perl::JIT::_ABI_Test", GV_ADD));
+    {
+        HV *stash = gv_stashpvs("Perl::JIT", 0);
+        sv_bless(rv = newRV_inc((SV *)hv), stash ? stash : PL_defstash);
+    }
     if ((const void *)((const char *)hv + JIT_OFF_HV_ARRAY) != (const void *)&HvARRAY(hv)
         || (const void *)((const char *)SvANY(hv) + JIT_OFF_XPVHV_MAX) != (const void *)&HvMAX(hv)
         || (const void *)((const char *)SvANY(hv) + JIT_OFF_XPVMG_STASH) != (const void *)&SvSTASH(hv)
@@ -344,6 +347,51 @@ cleanup:
 #ifdef ObjectFIELDS
     if (obj)      SvREFCNT_dec(obj);
 #endif
+    if (err_out) *err_out = err;
+    return ok;
+}
+
+/* Zero-allocation startup ABI check used by BOOT: */
+PERL_STATIC_INLINE bool
+jit_verify_perl_abi_fast(pTHX_ const char **err_out)
+{
+    const char *err = NULL;
+    bool ok = TRUE;
+
+    if (JIT_C_PL_FIELD_PTR(curpad) != (const void *)&PL_curpad
+        || JIT_C_PL_FIELD_PTR(sig_pending) != (const void *)&PL_sig_pending
+        || JIT_C_PL_FIELD_PTR(perldb) != (const void *)&PL_perldb
+        || JIT_C_PL_FIELD_PTR(stack_sp) != (const void *)&PL_stack_sp
+        || JIT_C_PL_FIELD_PTR(stack_base) != (const void *)&PL_stack_base
+        || JIT_C_PL_FIELD_PTR(markstack_ptr) != (const void *)&PL_markstack_ptr
+        || JIT_C_PL_FIELD_PTR(tmps_ix) != (const void *)&PL_tmps_ix
+        || JIT_C_PL_FIELD_PTR(tmps_floor) != (const void *)&PL_tmps_floor
+        || JIT_C_PL_FIELD_PTR(curstack) != (const void *)&PL_curstack
+        || JIT_C_PL_FIELD_PTR(curstackinfo) != (const void *)&PL_curstackinfo
+#ifndef NO_TAINT_SUPPORT
+        || JIT_C_PL_FIELD_PTR(tainting) != (const void *)&PL_tainting
+#endif
+    ) {
+        err = "PerlInterpreter field offset mismatch";
+        ok = FALSE;
+    }
+#ifdef PERL_RC_STACK
+    else if ((const void *)((const char *)PL_curstackinfo + JIT_OFF_SI_NONRC_BASE)
+             != (const void *)&PL_curstackinfo->si_stack_nonrc_base) {
+        err = "PERL_SI si_stack_nonrc_base offset mismatch";
+        ok = FALSE;
+    }
+    else if (!PL_curstack || !(SvFLAGS(PL_curstack) & SVpav_REAL)) {
+        err = "PERL_RC_STACK build loaded into non-RC-stack perl (PL_curstack lacks SVpav_REAL)";
+        ok = FALSE;
+    }
+#else
+    else if (!PL_curstack || (SvFLAGS(PL_curstack) & SVpav_REAL)) {
+        err = "non-RC-stack build loaded into PERL_RC_STACK perl (PL_curstack has SVpav_REAL)";
+        ok = FALSE;
+    }
+#endif
+
     if (err_out) *err_out = err;
     return ok;
 }

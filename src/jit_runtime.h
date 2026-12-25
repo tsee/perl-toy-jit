@@ -5,6 +5,15 @@
 #include "perl.h"
 
 #define JIT_MAX_ENTRY_DEOPTS 16
+#define JIT_MAX_MID_DEOPTS   16
+
+typedef struct JitRegion JitRegion;
+
+typedef enum {
+    JIT_DEOPT_ARITH_OVF  = 0,
+    JIT_DEOPT_SIGNAL     = 1,
+    JIT_DEOPT_TYPE_GUARD = 2
+} JitDeoptReason;
 
 typedef union {
     IV  iv;
@@ -52,20 +61,23 @@ typedef struct {
     U16              loop_ary_val_idx;
     U16              loop_elem_val_idx;
     LOOP            *loop_op;
+    JitRegion       *region;
+    JitDeoptReason   deopt_reason;
 } DeoptSnapshot;
 
 typedef OP *(*JitPpFn)(pTHX);
 
-typedef struct {
+struct JitRegion {
     OP            *entry_op;
     JitPpFn        orig_ppaddr;
     JitPpFn        code_fn;
     OP            *exit_op;
     U32            deopt_count;
+    U32            mid_deopt_count;
     DeoptSnapshot *snapshots;
     U16            num_snapshots;
     DeoptSlot     *slots_buf;
-} JitRegion;
+};
 
 typedef enum {
     JIT_STATE_PROFILING = 0,
