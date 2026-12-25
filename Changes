@@ -8,3 +8,6 @@ Revision history for Perl::JIT
       PL_opfreehook eviction and ithreads mutex, jit_profile_trampoline,
       jit_entry_bailout circuit-breaker, jit_enteriter_pop_2_clean_ivs,
       safe SV write-backs, and 6-step jit_deopt_materialize).
+    - M0.3: Vendor pinned dstogov/ir, wire minilua + gen_ir_fold_hash build in
+      Makefile.PL, implement jit_codegen_ir.[ch] (Kernel 0A JMPENV croak and
+      Kernel 0B Pattern A loop), and add t/01-jmpenv.t + t/02-pattern-a-smoke.t.

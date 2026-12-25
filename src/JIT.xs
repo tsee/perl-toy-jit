@@ -5,6 +5,7 @@
 
 #include "jit_perl_offsets.h"
 #include "jit_runtime.h"
+#include "jit_codegen_ir.h"
 
 MODULE = Perl::JIT		PACKAGE = Perl::JIT
 
@@ -96,3 +97,32 @@ stats()
     }
     OUTPUT:
         RETVAL
+
+void
+_test_kernel_0a_croak(SV *sv, IV new_val, const char *msg)
+    CODE:
+    {
+        JitKernel0AFn fn;
+#ifdef PERL_RC_STACK
+        const U32 expected_rc = 2; /* pad + argument stack */
+#else
+        const U32 expected_rc = 1;
+#endif
+        if (!jit_runtime_abi_ok()) {
+            Perl_croak(aTHX_ "Perl::JIT ABI not ok");
+        }
+        if ((SvFLAGS(sv) & JIT_SV_WRITE_MASK) != JIT_SV_WRITE_IV_EXPECT
+            || SvREFCNT(sv) != expected_rc) {
+            Perl_croak(aTHX_ "Kernel 0A requires writable unaliased SVt_IV");
+        }
+        fn = jit_get_kernel_0a();
+        if (!fn) {
+            Perl_croak(aTHX_ "Failed to compile Kernel 0A");
+        }
+        fn(
+#ifdef MULTIPLICITY
+            aTHX_
+#endif
+            sv, new_val, msg
+        );
+    }

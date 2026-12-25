@@ -47,19 +47,20 @@ my $ir_arch_h = "vendor/ir/ir_${dasm_arch}.h";
 WriteMakefile(
     NAME             => 'Perl::JIT',
     VERSION_FROM     => 'lib/Perl/JIT.pm',
-    MIN_PERL_VERSION => '5.038000',
+    MIN_PERL_VERSION => '5.044000',
     ABSTRACT         => 'Incremental pure-C XS JIT compiler for Perl 5',
     AUTHOR           => 'Steffen Mueller',
     LICENSE          => 'perl_5',
     XS               => { 'src/JIT.xs' => 'JIT.c' },
-    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', @ir_objs),
+    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
     INC              => '-Isrc -Ivendor/ir',
-    DEFINE           => "-D$ir_target",
+    DEFINE           => "-D$ir_target -DPERL_JIT_HAVE_CODEGEN",
     LIBS             => ['-lm'],
     clean            => {
         FILES => join(' ',
             'JIT.c', 'JIT.bs', 'JIT.xsc',
             'jit_runtime$(OBJ_EXT)',
+            'jit_codegen_ir$(OBJ_EXT)',
             'minilua', 'gen_ir_fold_hash',
             $ir_emit_h, 'vendor/ir/ir_fold_hash.h',
             @ir_objs
@@ -74,17 +75,22 @@ sub MY::postamble {
     if (($Config::Config{ccflags} // '') =~ /(-fsanitize=[^\s]+)/) {
         $san = " $1 -fno-omit-frame-pointer";
     }
-    my $ir_cflags = "-Ivendor/ir -D$ir_target -O2 -g $cccdl -Wall -Wextra -Wno-unused-parameter$san";
+    my $ir_dbg = ($ENV{PERL_JIT_IR_DEBUG} || ($Config::Config{ccflags} // '') =~ /-DDEBUGGING/)
+               ? ' -DIR_DEBUG=1' : '';
+    my $ir_cflags = "-Ivendor/ir -D$ir_target -O2 -g $cccdl -Wall -Wextra -Wno-unused-parameter$san$ir_dbg";
 
     my $rules = <<"MAKE_FRAG";
 JIT.c : src/JIT.xs
 	\$(XSUBPPRUN) \$(XSPROTOARG) \$(XSUBPPARGS) \$(XSUBPP_EXTRA_ARGS) src/JIT.xs > JIT.xsc
 	\$(MV) JIT.xsc JIT.c
 
-JIT\$(OBJ_EXT) : src/jit_perl_offsets.h src/jit_runtime.h
+JIT\$(OBJ_EXT) : src/jit_perl_offsets.h src/jit_runtime.h src/jit_codegen_ir.h
 
 jit_runtime\$(OBJ_EXT) : src/jit_runtime.c src/jit_runtime.h src/jit_perl_offsets.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_runtime.c
+
+jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h vendor/ir/ir.h vendor/ir/ir_builder.h
+	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_codegen_ir.c
 
 minilua : vendor/ir/dynasm/minilua.c
 	$host_cc -O2 vendor/ir/dynasm/minilua.c -lm -o minilua

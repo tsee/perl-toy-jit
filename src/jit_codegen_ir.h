@@ -1,0 +1,17 @@
+#ifndef PERL_JIT_CODEGEN_IR_H
+#define PERL_JIT_CODEGEN_IR_H
+
+#include "EXTERN.h"
+#include "perl.h"
+#include "jit_runtime.h"
+
+typedef void (*JitKernel0AFn)(
+#ifdef MULTIPLICITY
+    pTHX_
+#endif
+    SV *sv, IV new_val, const char *msg
+);
+
+JitKernel0AFn jit_get_kernel_0a(void);
+
+#endif /* PERL_JIT_CODEGEN_IR_H */
