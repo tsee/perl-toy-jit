@@ -1,0 +1,6 @@
+Revision history for Perl::JIT
+
+0.001 (unreleased)
+    - M0.1: Add XS harness (PL_rpeepp, PL_opfreehook, CLONE, owner_thx-guarded
+      Perl_call_atexit), compile-time STATIC_ASSERT_DECL width checks,
+      BOOT: jit_verify_perl_abi self-test, and t/00-abi-offsets.t.

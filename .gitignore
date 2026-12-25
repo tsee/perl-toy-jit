@@ -1,0 +1,15 @@
+Makefile
+Makefile.old
+MYMETA.json
+MYMETA.yml
+blib/
+pm_to_blib
+JIT.c
+JIT.bs
+*.o
+*.so
+*.bundle
+*.dll
+minilua
+vendor/ir/ir_emit_*.h
+bench/results/
