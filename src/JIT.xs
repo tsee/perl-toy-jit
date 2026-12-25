@@ -98,6 +98,31 @@ stats()
     OUTPUT:
         RETVAL
 
+SV *
+rejections()
+    CODE:
+    {
+        JitRejectBucket buf[JIT_MAX_REJECT_BUCKETS];
+        U32 n = jit_runtime_get_rejects(buf, JIT_MAX_REJECT_BUCKETS);
+        AV *av = newAV();
+        U32 i;
+        for (i = 0; i < n; i++) {
+            HV *hv = newHV();
+            const char *opname = (buf[i].bad_op != OP_NULL && buf[i].bad_op < OP_max)
+                                 ? PL_op_name[buf[i].bad_op] : "";
+            (void)hv_stores(hv, "stage",  newSVpv(buf[i].stage ? buf[i].stage : "", 0));
+            (void)hv_stores(hv, "reason", newSVpv(buf[i].reason ? buf[i].reason : "", 0));
+            (void)hv_stores(hv, "op",     newSVpv(opname, 0));
+            (void)hv_stores(hv, "count",  newSVuv(buf[i].count));
+            (void)hv_stores(hv, "file",   newSVpv(buf[i].sample_file, 0));
+            (void)hv_stores(hv, "line",   newSViv(buf[i].sample_line));
+            av_push(av, newRV_noinc((SV *)hv));
+        }
+        RETVAL = newRV_noinc((SV *)av);
+    }
+    OUTPUT:
+        RETVAL
+
 void
 _test_kernel_0a_croak(SV *sv, IV new_val, const char *msg)
     CODE:

@@ -122,6 +122,29 @@ bool jit_runtime_abi_ok(void);
 bool jit_runtime_is_enabled(void);
 void jit_runtime_get_stats(JitStats *out);
 
+typedef struct {
+    const char *stage;
+    const char *reason;
+    OPCODE      bad_op;
+    U32         op_flags;
+    U32         op_private;
+    const char *file;
+    I32         line;
+} JitRejectInfo;
+
+#define JIT_MAX_REJECT_BUCKETS 128
+typedef struct {
+    const char *stage;
+    const char *reason;
+    OPCODE      bad_op;
+    UV          count;
+    char        sample_file[160];
+    I32         sample_line;
+} JitRejectBucket;
+
+void jit_runtime_record_reject(pTHX_ const JitRejectInfo *rej);
+U32  jit_runtime_get_rejects(JitRejectBucket *out, U32 max_out);
+
 /* Hooks called from JIT.xs */
 void jit_runtime_on_rpeep(pTHX_ OP *o);
 void jit_runtime_on_opfree(pTHX_ OP *o);

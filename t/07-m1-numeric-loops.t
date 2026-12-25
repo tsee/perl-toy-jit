@@ -364,4 +364,26 @@ PERL
         'Zero regions_disabled on recycled SVt_PVIV/SVt_PVNV pad lexicals');
 }
 
+# Rejection-reason profiler telemetry
+{
+    my $helper = sub { return $_[0] + 1; };
+    my $with_call = sub {
+        my ($n) = @_;
+        my $s = 0;
+        for (my $i = 0; $i < $n; $i++) {
+            $s += $helper->($i);
+        }
+        return $s;
+    };
+    is($with_call->(5), 15, 'Loop with sub call matches Perl');
+    my $rejs = Perl::JIT::rejections();
+    ok(ref($rejs) eq 'ARRAY' && @$rejs >= 1, 'Perl::JIT::rejections() returned entries');
+    my ($found) = grep {
+        (($_->{op} // '') eq 'pushmark' || ($_->{op} // '') eq 'entersub')
+            && ($_->{reason} // '') eq 'unsupported_op'
+    } @$rejs;
+    ok($found && $found->{count} >= 1 && $found->{line} > 0,
+       'Rejection profiler recorded pushmark/entersub unsupported_op with line number');
+}
+
 done_testing();

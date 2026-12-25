@@ -3,6 +3,7 @@
 #include "perl.h"
 #include "XSUB.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -59,6 +60,9 @@ static UV g_code_bytes_used       = 0;
 static JitEntry **g_buckets       = NULL;
 static size_t     g_num_buckets   = 0;
 static size_t     g_num_entries   = 0;
+
+static JitRejectBucket g_rejects[JIT_MAX_REJECT_BUCKETS];
+static U32             g_num_rejects = 0;
 
 #ifdef USE_ITHREADS
 static perl_mutex       g_table_mutex;
@@ -393,6 +397,67 @@ jit_opfree_cb(pTHX_ OP *o)
 }
 
 static void
+jit_write_json_escaped(FILE *fp, const char *s)
+{
+    const char *p;
+    fputc('"', fp);
+    for (p = s ? s : ""; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', fp);
+            fputc(*p, fp);
+        }
+        else if ((unsigned char)*p >= 0x20) {
+            fputc(*p, fp);
+        }
+    }
+    fputc('"', fp);
+}
+
+static void
+jit_dump_profile_json(pTHX)
+{
+    const char *dir = getenv("PERL_JIT_PROFILE_DIR");
+    char path[512];
+    FILE *fp;
+    U32 i;
+    if (!dir || !*dir) {
+        return;
+    }
+    snprintf(path, sizeof(path), "%s/jit-%ld.json", dir, (long)PerlProc_getpid());
+    fp = fopen(path, "w");
+    if (!fp) {
+        return;
+    }
+    fprintf(fp, "{\n  \"stats\": {\n");
+    fprintf(fp, "    \"candidates_registered\": %lu,\n", (unsigned long)g_candidates_registered);
+    fprintf(fp, "    \"regions_compiled\": %lu,\n", (unsigned long)g_regions_compiled);
+    fprintf(fp, "    \"regions_rejected\": %lu,\n", (unsigned long)g_regions_rejected);
+    fprintf(fp, "    \"regions_disabled\": %lu,\n", (unsigned long)g_regions_disabled);
+    fprintf(fp, "    \"entry_bailouts\": %lu,\n", (unsigned long)g_entry_bailouts);
+    fprintf(fp, "    \"mid_deopts\": %lu\n", (unsigned long)g_mid_deopts);
+    fprintf(fp, "  },\n  \"rejections\": [\n");
+    JIT_LOCK();
+    for (i = 0; i < g_num_rejects; i++) {
+        const JitRejectBucket *b = &g_rejects[i];
+        const char *opname = (b->bad_op != OP_NULL && b->bad_op < OP_max)
+                             ? PL_op_name[b->bad_op] : "";
+        fprintf(fp, "    {\"stage\": ");
+        jit_write_json_escaped(fp, b->stage);
+        fprintf(fp, ", \"reason\": ");
+        jit_write_json_escaped(fp, b->reason);
+        fprintf(fp, ", \"op\": ");
+        jit_write_json_escaped(fp, opname);
+        fprintf(fp, ", \"count\": %lu, \"file\": ", (unsigned long)b->count);
+        jit_write_json_escaped(fp, b->sample_file);
+        fprintf(fp, ", \"line\": %ld}%s\n", (long)b->sample_line,
+                (i + 1 < g_num_rejects) ? "," : "");
+    }
+    JIT_UNLOCK();
+    fprintf(fp, "  ]\n}\n");
+    fclose(fp);
+}
+
+static void
 jit_atexit_cb(pTHX_ void *ptr)
 {
     size_t i;
@@ -415,11 +480,13 @@ jit_atexit_cb(pTHX_ void *ptr)
         g_hooks_installed = FALSE;
     }
 
+    jit_dump_profile_json(aTHX);
     jit_table_restore_all(aTHX);
 
     if (!jit_atomic_load_u32(&g_disabled_threads)) {
         jit_codegen_atexit();
         JIT_LOCK();
+        g_num_rejects = 0;
         if (g_buckets) {
             for (i = 0; i < g_num_buckets; i++) {
                 JitEntry *e = g_buckets[i];
@@ -566,6 +633,61 @@ jit_runtime_get_stats(JitStats *out)
     out->arena_bytes_mapped    = g_arena_bytes_mapped;
     out->code_bytes_used       = g_code_bytes_used;
     JIT_UNLOCK();
+}
+
+void
+jit_runtime_record_reject(pTHX_ const JitRejectInfo *rej)
+{
+    U32 i;
+    const char *stage;
+    const char *reason;
+    OPCODE bad_op;
+    if (!rej) {
+        return;
+    }
+    stage  = rej->stage ? rej->stage : "unknown";
+    reason = rej->reason ? rej->reason : "unknown";
+    bad_op = rej->bad_op;
+
+    JIT_LOCK();
+    for (i = 0; i < g_num_rejects; i++) {
+        if (g_rejects[i].bad_op == bad_op
+            && strcmp(g_rejects[i].stage, stage) == 0
+            && strcmp(g_rejects[i].reason, reason) == 0) {
+            g_rejects[i].count++;
+            JIT_UNLOCK();
+            return;
+        }
+    }
+    if (g_num_rejects < JIT_MAX_REJECT_BUCKETS) {
+        JitRejectBucket *b = &g_rejects[g_num_rejects++];
+        memset(b, 0, sizeof(*b));
+        b->stage       = stage;
+        b->reason      = reason;
+        b->bad_op      = bad_op;
+        b->count       = 1;
+        b->sample_line = rej->line;
+        if (rej->file && *rej->file) {
+            snprintf(b->sample_file, sizeof(b->sample_file), "%s", rej->file);
+        }
+    }
+    JIT_UNLOCK();
+}
+
+U32
+jit_runtime_get_rejects(JitRejectBucket *out, U32 max_out)
+{
+    U32 n = 0;
+    if (!out || max_out == 0) {
+        return 0;
+    }
+    JIT_LOCK();
+    n = (g_num_rejects < max_out) ? g_num_rejects : max_out;
+    if (n > 0) {
+        memcpy(out, g_rejects, (size_t)n * sizeof(JitRejectBucket));
+    }
+    JIT_UNLOCK();
+    return n;
 }
 
 void

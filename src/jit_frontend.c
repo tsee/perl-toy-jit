@@ -34,6 +34,7 @@ typedef struct {
     PerlInterpreter *my_perl;
 #endif
     JitFunc       *fn;
+    JitRejectInfo *rej;
     OP            *entry_op;
     OP            *cond_start;
     OP            *body_start;
@@ -212,29 +213,68 @@ fe_const_type(pTHX_ const OP *op, JitType *out_type, I64 *out_iv, double *out_nv
 }
 
 static bool
+fe_reject(FeCtx *fe, const char *stage, const char *reason, const OP *op)
+{
+#ifdef MULTIPLICITY
+    pTHX = fe->my_perl;
+#endif
+    if (fe->rej && !fe->rej->reason) {
+        const OP *scan;
+        const COP *cop = NULL;
+        fe->rej->stage      = stage;
+        fe->rej->reason     = reason;
+        fe->rej->bad_op     = op ? op->op_type : OP_NULL;
+        fe->rej->op_flags   = op ? op->op_flags : 0;
+        fe->rej->op_private = op ? op->op_private : 0;
+        scan = fe->body_start ? fe->body_start
+             : (fe->cond_start ? fe->cond_start
+                : (fe->entry_op ? fe->entry_op->op_next : NULL));
+        {
+            U16 steps = 0;
+            while (scan && steps < 16) {
+                if (scan->op_type == OP_NEXTSTATE || scan->op_type == OP_DBSTATE) {
+                    cop = (const COP *)scan;
+                    break;
+                }
+                scan = scan->op_next;
+                steps++;
+            }
+        }
+        if (!cop) {
+            cop = PL_curcop;
+        }
+        if (cop) {
+            fe->rej->file = CopFILE(cop);
+            fe->rej->line = (I32)CopLINE(cop);
+        }
+    }
+    return FALSE;
+}
+
+static bool
 fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
 {
     if (!entry_op) {
-        return FALSE;
+        return fe_reject(fe, "shape", "null_entry", NULL);
     }
     if (entry_op->op_type == OP_ENTERITER) {
         OP *first_child, *list_op, *mark_op, *lo_op, *hi_op;
         OP *iter_op, *and_op, *leaveloop;
 
         if (entry_op->op_flags != (OPf_WANT_VOID | OPf_KIDS | OPf_STACKED)) {
-            return FALSE;
+            return fe_reject(fe, "shape", "enteriter_flags", entry_op);
         }
         if (entry_op->op_private != OPpLVAL_INTRO || entry_op->op_targ == 0) {
-            return FALSE;
+            return fe_reject(fe, "shape", "enteriter_private", entry_op);
         }
         first_child = cLISTOPx(entry_op)->op_first;
         if (!first_child || first_child->op_type != OP_NULL) {
-            return FALSE;
+            return fe_reject(fe, "shape", "enteriter_child", entry_op);
         }
         list_op = OpSIBLING(first_child);
         if (!list_op || list_op->op_type != OP_NULL
             || !(list_op->op_flags & OPf_KIDS) || OpSIBLING(list_op) != NULL) {
-            return FALSE;
+            return fe_reject(fe, "shape", "enteriter_list", entry_op);
         }
         mark_op = cLISTOPx(list_op)->op_first;
         if (!mark_op || mark_op->op_type != OP_PUSHMARK) {
@@ -292,7 +332,7 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
         }
 
         if (!hi_op || OpSIBLING(hi_op) != NULL) {
-            return FALSE;
+            return fe_reject(fe, "shape", "enteriter_bounds", entry_op);
         }
         if (lo_op->op_type == OP_PADAV || lo_op->op_type == OP_RV2AV
             || hi_op->op_type == OP_PADAV || hi_op->op_type == OP_RV2AV) {
@@ -345,12 +385,12 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
     else if (entry_op->op_type == OP_ENTERLOOP) {
         OP *leaveloop;
         if ((entry_op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
-            return FALSE;
+            return fe_reject(fe, "shape", "enterloop_flags", entry_op);
         }
         leaveloop = cLOOPx(entry_op)->op_lastop;
         if (!leaveloop || leaveloop->op_type != OP_LEAVELOOP
             || (leaveloop->op_flags & OPf_WANT) != OPf_WANT_VOID) {
-            return FALSE;
+            return fe_reject(fe, "shape", "leaveloop_flags", entry_op);
         }
         fe->fn->kind       = JIT_LOOP_PATTERN_C;
         fe->fn->loop_op    = (LOOP *)entry_op;
@@ -368,7 +408,7 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
         }
         return TRUE;
     }
-    return FALSE;
+    return fe_reject(fe, "shape", "unknown_entry", entry_op);
 }
 
 #define JIT_MDEREF_MAX_STEPS 8
@@ -665,7 +705,10 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         MderefPlan plan;
         U16 s;
         if (!fe_decode_multideref(aTHX_ op, &plan)) {
-            return FALSE;
+            return fe_reject(fe, "discover",
+                             (op->op_flags & OPf_MOD) && !(op->op_private & OPpLVAL_DEFER)
+                             ? "multideref_mod" : "multideref_plan",
+                             op);
         }
         for (s = 0; s < plan.num_steps; s++) {
             const MderefStep *st = &plan.steps[s];
@@ -804,7 +847,7 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             && !(op->op_flags & (OPf_KIDS | OPf_STACKED));
 
     default:
-        return FALSE;
+        return fe_reject(fe, "discover", "unsupported_op", op);
     }
 }
 
@@ -824,10 +867,10 @@ fe_discover_ops(pTHX_ FeCtx *fe)
             continue;
         }
         if (fe->num_ops >= JIT_FE_MAX_OPS) {
-            return FALSE;
+            return fe_reject(fe, "discover", "max_ops", op);
         }
         if (!fe_is_whitelisted_op(aTHX_ fe, op)) {
-            return FALSE;
+            return fe_reject(fe, "discover", "whitelist_failed", op);
         }
         fe->ops[fe->num_ops++] = op;
 
@@ -910,7 +953,7 @@ fe_init_var_types(pTHX_ FeCtx *fe)
             vi->loop_type  = JT_F64;
         }
         else {
-            return FALSE;
+            return fe_reject(fe, "var_types", "var_type_unsupported", fe->entry_op);
         }
     }
     return TRUE;
@@ -2321,7 +2364,7 @@ fe_dfs_rpo(FeCtx *fe, U16 bb_id, U8 *vis, U16 *rpo, U16 *rpo_pos)
 }
 
 bool
-jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn)
+jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
 {
     FeCtx fe;
     U16 i, v;
@@ -2339,6 +2382,7 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn)
     fe.my_perl = aTHX;
 #endif
     fe.fn      = fn;
+    fe.rej     = rej;
     for (i = 0; i < JIT_MAX_BLOCKS; i++) {
         for (v = 0; v < JIT_MAX_VARS; v++) {
             fe.in_vals[i][v]  = JIT_VAL_NONE;

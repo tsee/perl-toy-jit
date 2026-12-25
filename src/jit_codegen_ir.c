@@ -580,8 +580,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     I32 rpo_i;
     U16 v_idx;
     void *code_fn;
+    JitRejectInfo rej;
 
-    if (!jit_frontend_build_ir(aTHX_ entry->entry_op, &fn)) {
+    memset(&rej, 0, sizeof(rej));
+    if (!jit_frontend_build_ir(aTHX_ entry->entry_op, &fn, &rej)) {
+        jit_runtime_record_reject(aTHX_ &rej);
         jit_ir_free(&fn);
         return NULL;
     }
@@ -597,12 +600,18 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     reg->deopt_count = 0;
 
     if (fn.blocks[fn.header_bb].num_preds != 2) {
+        rej.stage  = "codegen";
+        rej.reason = "header_preds_ne_2";
+        jit_runtime_record_reject(aTHX_ &rej);
         jit_cg_free_region(reg);
         jit_ir_free(&fn);
         return NULL;
     }
 
     if (!jit_populate_snapshots(&fn, reg, &max_live)) {
+        rej.stage  = "codegen";
+        rej.reason = "snapshot_alloc_failed";
+        jit_runtime_record_reject(aTHX_ &rej);
         jit_cg_free_region(reg);
         jit_ir_free(&fn);
         return NULL;
