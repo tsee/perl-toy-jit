@@ -1144,16 +1144,15 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                           GIMME_V,
                           PL_stack_sp,
                           PL_savestack_ix);
-        cx->blk_oldsp = mark;
         itersave = *itervar_p;
         if (snap->rebuild_loop_cx == JIT_REBUILD_LIST_ITER) {
             *itervar_p = newSV(0);
             cx_pushloop_for(cx,
                             snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
                             itersave);
-            cx->blk_loop.state_u.stack.basesp = mark + 1;
+            cx->blk_loop.state_u.stack.basesp = mark;
             cx->blk_loop.state_u.stack.ix = snap->loop_is_reversed
-                                            ? (cur_ix + 1) : (cur_ix - 1);
+                                            ? (mark + cur_ix + 2) : (mark + cur_ix);
         }
         else {
             SV *elem = live_vals[snap->loop_elem_val_idx].sv;
@@ -1163,8 +1162,8 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             cx_pushloop_for(cx,
                             snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
                             itersave);
-            cx->blk_loop.state_u.stack.basesp = mark + 1;
-            cx->blk_loop.state_u.stack.ix     = cur_ix;
+            cx->blk_loop.state_u.stack.basesp = mark;
+            cx->blk_loop.state_u.stack.ix     = mark + 1 + cur_ix;
         }
         if (snap->rebuild_loop_cx == JIT_REBUILD_LIST_BLOCK) {
             (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);

@@ -142,4 +142,62 @@ use Perl::JIT;
               'Reversed Pattern L with $_ preserves $_');
 }
 
+# 6. Non-zero stack mark + mid-loop deopt in forward/reversed Pattern L (CPAN regressions)
+{
+    my $bin_lit = sub () {
+        my $val = 0;
+        my @wrap = (10, 20, do {
+            for my $bit ('1', '0', '1') {
+                $val = $val * 2 + $bit;
+            }
+            $val;
+        });
+        return \@wrap;
+    };
+    is_deeply($bin_lit->(), [10, 20, 5],
+              'Forward Pattern L mid-loop deopt with non-zero stack mark matches Perl');
+
+    my $rev_bin_lit = sub () {
+        my $val = 0;
+        my @wrap = (10, 20, do {
+            for my $bit (reverse('1', '0', '1', '1')) {
+                $val = $val * 2 + $bit;
+            }
+            $val;
+        });
+        return \@wrap;
+    };
+    is_deeply($rev_bin_lit->(), [10, 20, 13],
+              'Reversed Pattern L mid-loop deopt with non-zero stack mark matches Perl');
+
+    my @objs = ({ id => 1 }, { id => 2 }, { id => 3 }, { id => 4 });
+    my $target = $objs[2];
+    my $slice_eq = sub () {
+        local $_ = 'keep_slice';
+        my $i = 1;
+        $_ eq $target ? last : $i++ for @objs[$i .. $#objs];
+        return ($i, $_);
+    };
+    is_deeply([$slice_eq->()], [2, 'keep_slice'],
+              'Forward Pattern L with $_ deopting on ref eq matches Perl');
+
+    {
+        package M4Amagic;
+        use overload '""' => sub { shift->{s} }, fallback => 1;
+        sub new ($c, $s) { bless { s => $s }, $c }
+    }
+    my $o1 = M4Amagic->new('x');
+    my $o2 = M4Amagic->new('yy');
+    my $amg_loop = sub () {
+        local $_ = 'outer_amg';
+        my $tot = 0;
+        for ($o1, $o2) {
+            $tot += length($_);
+        }
+        return ($tot, $_);
+    };
+    is_deeply([$amg_loop->()], [3, 'outer_amg'],
+              'Forward Pattern L with $_ deopting on overloaded object visits all items');
+}
+
 done_testing();
