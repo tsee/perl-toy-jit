@@ -642,18 +642,21 @@ jit_runtime_record_reject(pTHX_ const JitRejectInfo *rej)
     const char *stage;
     const char *reason;
     OPCODE bad_op;
+    const char *file_str;
     if (!rej) {
         return;
     }
-    stage  = rej->stage ? rej->stage : "unknown";
-    reason = rej->reason ? rej->reason : "unknown";
-    bad_op = rej->bad_op;
+    stage    = rej->stage ? rej->stage : "unknown";
+    reason   = rej->reason ? rej->reason : "unknown";
+    bad_op   = rej->bad_op;
+    file_str = (rej->file && *rej->file) ? rej->file : "";
 
     JIT_LOCK();
     for (i = 0; i < g_num_rejects; i++) {
         if (g_rejects[i].bad_op == bad_op
             && strcmp(g_rejects[i].stage, stage) == 0
-            && strcmp(g_rejects[i].reason, reason) == 0) {
+            && strcmp(g_rejects[i].reason, reason) == 0
+            && strcmp(g_rejects[i].sample_file, file_str) == 0) {
             g_rejects[i].count++;
             JIT_UNLOCK();
             return;
@@ -667,8 +670,8 @@ jit_runtime_record_reject(pTHX_ const JitRejectInfo *rej)
         b->bad_op      = bad_op;
         b->count       = 1;
         b->sample_line = rej->line;
-        if (rej->file && *rej->file) {
-            snprintf(b->sample_file, sizeof(b->sample_file), "%s", rej->file);
+        if (*file_str) {
+            snprintf(b->sample_file, sizeof(b->sample_file), "%s", file_str);
         }
     }
     JIT_UNLOCK();

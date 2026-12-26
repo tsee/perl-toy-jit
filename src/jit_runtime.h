@@ -132,7 +132,7 @@ typedef struct {
     I32         line;
 } JitRejectInfo;
 
-#define JIT_MAX_REJECT_BUCKETS 128
+#define JIT_MAX_REJECT_BUCKETS 512
 typedef struct {
     const char *stage;
     const char *reason;

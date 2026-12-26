@@ -2630,16 +2630,16 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
     }
 
     if (!fe_recognize_loop_shape(&fe, entry_op)) {
-        return FALSE;
+        return fe_reject(&fe, "shape", "shape_failed", entry_op);
     }
     if (!fe_discover_ops(aTHX_ &fe)) {
-        return FALSE;
+        return fe_reject(&fe, "discover", "discover_failed", entry_op);
     }
     if (!fe_detect_class_fields(aTHX_ &fe)) {
-        return FALSE;
+        return fe_reject(&fe, "class_fields", "class_fields_failed", entry_op);
     }
     if (!fe_init_var_types(aTHX_ &fe)) {
-        return FALSE;
+        return fe_reject(&fe, "var_types", "var_types_failed", entry_op);
     }
     if (!fe_infer_types(aTHX_ &fe)) {
         return fe_reject(&fe, "infer", "infer_failed", fe.entry_op);
@@ -2647,21 +2647,23 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
 
     /* Create preheader_bb, header_bb, and other leader blocks */
     pre_bb = jit_ir_new_block(fn, FALSE);
-    if (pre_bb < 0) return FALSE;
+    if (pre_bb < 0) return fe_reject(&fe, "cfg", "cfg_limit", entry_op);
     fe.preheader_bb = (U16)pre_bb;
     fn->entry_bb    = fe.preheader_bb;
 
     hdr_bb = fe_add_leader(&fe, fe.cond_start, TRUE);
-    if (hdr_bb < 0) return FALSE;
+    if (hdr_bb < 0) return fe_reject(&fe, "cfg", "cfg_limit", entry_op);
     fe.header_bb  = (U16)hdr_bb;
     fn->header_bb = fe.header_bb;
 
     {
         I32 body_bb = fe_add_leader(&fe, fe.body_start, FALSE);
-        if (body_bb < 0) return FALSE;
+        if (body_bb < 0) return fe_reject(&fe, "cfg", "cfg_limit", entry_op);
         fe.body_bb = (U16)body_bb;
     }
-    if (fe_add_leader(&fe, fe.continue_op, FALSE) < 0) return FALSE;
+    if (fe_add_leader(&fe, fe.continue_op, FALSE) < 0) {
+        return fe_reject(&fe, "cfg", "cfg_limit", entry_op);
+    }
 
     for (i = 0; i < fe.num_ops; i++) {
         OP *op = fe.ops[i];
@@ -2936,7 +2938,7 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
 
     /* Populate exit_bb PHIs and fn->exit_vals */
     if (fe.num_exit_preds == 0) {
-        return FALSE;
+        return fe_reject(&fe, "lower", "phi_or_exit_failed", entry_op);
     }
     for (v = 0; v < fn->num_vars; v++) {
         JitVarInfo *vi = &fn->vars[v];
@@ -2972,7 +2974,7 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
         }
     }
     if (!jit_ir_emit_ret_exit(fn, fe.exit_bb)) {
-        return FALSE;
+        return fe_reject(&fe, "lower", "phi_or_exit_failed", entry_op);
     }
 
     jit_ir_gvn(fn);
