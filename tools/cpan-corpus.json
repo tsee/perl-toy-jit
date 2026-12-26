@@ -1,0 +1,12 @@
+[
+  { "name": "Mojolicious",    "domain": "web / DOM / templates / JSON / HTTP" },
+  { "name": "JSON-PP",        "domain": "JSON parsing & serialization" },
+  { "name": "YAML-PP",        "domain": "YAML 1.2 parsing & dumping" },
+  { "name": "Text-CSV",       "domain": "CSV parsing (Text::CSV_PP)" },
+  { "name": "Moo",            "domain": "lightweight OO & runtime codegen" },
+  { "name": "Type-Tiny",      "domain": "type constraints, coercions & closures" },
+  { "name": "Path-Tiny",      "domain": "filesystem & text munging" },
+  { "name": "PPI",            "domain": "Perl AST lexing & parsing" },
+  { "name": "Algorithm-Diff", "domain": "LCS / diff array & numeric loops" },
+  { "name": "SQL-Abstract",   "domain": "SQL AST generation" }
+]
