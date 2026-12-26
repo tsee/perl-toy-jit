@@ -517,6 +517,13 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_GUARD_OBJ_STASH:
+            case JIR_OBJ_FIELD:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_BR:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_BOOL)) {
                     return FALSE;
@@ -600,6 +607,8 @@ jit_ir_op_name(JitIrOp op)
     case JIR_HV_STORE_CONST_NV:  return "hv_store_const_nv";
     case JIR_HV_STORE_DYN_IV:    return "hv_store_dyn_iv";
     case JIR_HV_STORE_DYN_NV:    return "hv_store_dyn_nv";
+    case JIR_GUARD_OBJ_STASH:    return "guard_obj_stash";
+    case JIR_OBJ_FIELD:          return "obj_field";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
@@ -636,6 +645,8 @@ jit_ir_is_gvn_op(JitIrOp op)
     case JIR_SV_DEFINED:
     case JIR_SV_TRUTHY:
     case JIR_I64_TO_F64:
+    case JIR_GUARD_OBJ_STASH:
+    case JIR_OBJ_FIELD:
         return TRUE;
     default:
         return FALSE;
@@ -729,7 +740,8 @@ jit_ir_gvn(JitFunc *fn)
             JitIns *ins = &fn->insns[cur];
             bool allow_gvn = jit_ir_is_gvn_op(ins->op);
             if (has_store && ins->op != JIR_RV_TO_HV
-                && ins->op != JIR_RV_TO_AV && ins->op != JIR_I64_TO_F64) {
+                && ins->op != JIR_RV_TO_AV && ins->op != JIR_I64_TO_F64
+                && ins->op != JIR_GUARD_OBJ_STASH) {
                 allow_gvn = FALSE;
             }
             ins->op1 = jit_ir_resolve_repl(repl, ins->op1);

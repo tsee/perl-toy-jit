@@ -652,6 +652,18 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         return NULL;
     }
 
+    if (fn.num_call_guards > 0) {
+        reg->call_guards = (JitCallGuard *)calloc(fn.num_call_guards, sizeof(JitCallGuard));
+        if (!reg->call_guards) {
+            jit_cg_free_region(reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        memcpy(reg->call_guards, fn.call_guards,
+               (size_t)fn.num_call_guards * sizeof(JitCallGuard));
+        reg->num_call_guards = fn.num_call_guards;
+    }
+
     if (!g_cpu_inited) {
         g_cpu_mflags = ir_cpuinfo();
         g_cpu_inited = TRUE;
@@ -934,6 +946,37 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_IF_TRUE_cold(if_dk);
             ir_END_list(bail_list);
             ir_IF_FALSE(if_dk);
+        }
+    }
+
+    /* 3c. Preheader direct-sub and method-generation invalidation guards */
+    if (fn.num_call_guards > 0) {
+        U16 cg_i;
+        for (cg_i = 0; cg_i < fn.num_call_guards; cg_i++) {
+            const JitCallGuard *cg = &reg->call_guards[cg_i];
+            ir_ref ok_cg, if_cg;
+            if (cg->kind == JIT_CGUARD_DIRECT) {
+#ifdef MULTIPLICITY
+                ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
+                                  thx_ref, ir_CONST_ADDR(cg));
+#else
+                ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
+                                  ir_CONST_ADDR(cg));
+#endif
+            }
+            else {
+#ifdef MULTIPLICITY
+                ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
+                                  thx_ref, ir_CONST_ADDR(cg));
+#else
+                ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
+                                  ir_CONST_ADDR(cg));
+#endif
+            }
+            if_cg = ir_IF(ir_EQ(ok_cg, ir_CONST_BOOL(0)));
+            ir_IF_TRUE_cold(if_cg);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_cg);
         }
     }
 
@@ -1712,6 +1755,89 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     all_ends[5] = end_hit[3];
                     ir_MERGE_N(6, all_ends);
                 }
+                break;
+            }
+
+            case JIR_GUARD_OBJ_STASH: {
+                ir_ref sv = val_map[ins->op1];
+                ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref if_rok = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVf_ROK | SVs_GMG)),
+                                            ir_CONST_U32(SVf_ROK)));
+                ir_ref rv, rvf, if_obj, stash, if_st;
+                ir_IF_TRUE_cold(if_rok);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_rok);
+
+                rv = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
+                rvf = ir_LOAD_U32(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_FLAGS));
+                if_obj = ir_IF(ir_EQ(ir_AND_U32(rvf, ir_CONST_U32(SVs_OBJECT)),
+                                     ir_CONST_U32(0)));
+                ir_IF_TRUE_cold(if_obj);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_obj);
+
+                stash = ir_LOAD_A(ir_ADD_OFFSET(
+                    ir_LOAD_A(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_ANY)),
+                    (intptr_t)JIT_OFF_XPVMG_STASH));
+                if_st = ir_IF(ir_NE(stash, ir_CONST_ADDR(ins->imm_ptr)));
+                ir_IF_TRUE_cold(if_st);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_st);
+                break;
+            }
+
+            case JIR_OBJ_FIELD: {
+#ifdef ObjectFIELDS
+                ir_ref sv = val_map[ins->op1];
+                ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref if_rok = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVf_ROK | SVs_GMG)),
+                                            ir_CONST_U32(SVf_ROK)));
+                ir_ref obj, of, if_obj, obj_any, stash, if_st, maxf, if_maxf, flds, fld, if_fld;
+                ir_IF_TRUE_cold(if_rok);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_rok);
+
+                obj = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
+                of  = ir_LOAD_U32(ir_ADD_OFFSET(obj, (intptr_t)JIT_OFF_SV_FLAGS));
+                if_obj = ir_IF(ir_NE(ir_AND_U32(of, ir_CONST_U32(SVTYPEMASK | SVs_OBJECT)),
+                                     ir_CONST_U32(SVt_PVOBJ | SVs_OBJECT)));
+                ir_IF_TRUE_cold(if_obj);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_obj);
+
+                obj_any = ir_LOAD_A(ir_ADD_OFFSET(obj, (intptr_t)JIT_OFF_SV_ANY));
+                stash   = ir_LOAD_A(ir_ADD_OFFSET(obj_any, (intptr_t)JIT_OFF_XPVMG_STASH));
+                if_st   = ir_IF(ir_NE(stash, ir_CONST_ADDR(ins->imm_ptr)));
+                ir_IF_TRUE_cold(if_st);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_st);
+
+                maxf    = ir_LOAD_I64(ir_ADD_OFFSET(obj_any, (intptr_t)JIT_OFF_XPVOBJ_MAXFIELD));
+                if_maxf = ir_IF(ir_UGT(ir_CONST_I64((I64)ins->imm_u32), maxf));
+                ir_IF_TRUE_cold(if_maxf);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_maxf);
+
+                flds   = ir_LOAD_A(ir_ADD_OFFSET(obj_any, (intptr_t)JIT_OFF_XPVOBJ_FIELDS));
+                fld    = ir_LOAD_A(ir_ADD_OFFSET(flds, (intptr_t)(ins->imm_u32 * sizeof(SV *))));
+                if_fld = ir_IF(ir_EQ(fld, ir_CONST_ADDR(NULL)));
+                ir_IF_TRUE_cold(if_fld);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fld);
+                val_map[cur] = fld;
+#else
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                val_map[cur] = JIT_PL_ADDR(thx_ref, sv_undef);
+#endif
                 break;
             }
 

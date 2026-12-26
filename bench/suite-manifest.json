@@ -70,6 +70,13 @@
     "script": "bench/kernels/b_class_fields.pl"
   },
   {
+    "id": "c_leaf_inlining",
+    "tier": "C",
+    "milestone": "M3",
+    "kind": "steady",
+    "script": "bench/kernels/c_leaf_inlining.pl"
+  },
+  {
     "id": "d_json_pp_decode",
     "tier": "D",
     "milestone": "M0",

@@ -146,6 +146,7 @@ jit_region_free(JitRegion *reg)
     }
     free(reg->snapshots);
     free(reg->slots_buf);
+    free(reg->call_guards);
     free(reg);
 }
 
@@ -1155,4 +1156,42 @@ void
 jit_helper_croak(pTHX_ const char *msg)
 {
     Perl_croak(aTHX_ "%s", msg ? msg : "Perl::JIT croak");
+}
+
+bool
+jit_check_direct_cv(pTHX_ const JitCallGuard *cg)
+{
+    if (!cg || !cg->cv) {
+        return FALSE;
+    }
+    if (cg->gv) {
+        if (!isGV(cg->gv) || !GvGP(cg->gv)) {
+            return FALSE;
+        }
+        return (GvGP(cg->gv)->gp_cv == cg->cv && CvROOT(cg->cv) == cg->cv_root)
+               ? TRUE : FALSE;
+    }
+    return (PL_sub_generation == cg->sub_gen && CvROOT(cg->cv) == cg->cv_root)
+           ? TRUE : FALSE;
+}
+
+bool
+jit_check_method_gen(pTHX_ const JitCallGuard *cg)
+{
+    HV *cur;
+    struct mro_meta *meta;
+    if (!cg || !cg->stash || cg->pkg_len == 0) {
+        return FALSE;
+    }
+    cur = gv_stashpvn(cg->pkg_name, cg->pkg_len, 0);
+    if (cur != cg->stash) {
+        return FALSE;
+    }
+    meta = HvMROMETA(cur);
+    if (!meta) {
+        return FALSE;
+    }
+    return (meta->pkg_gen == cg->pkg_gen
+            && meta->cache_gen == cg->cache_gen
+            && PL_sub_generation == cg->sub_gen) ? TRUE : FALSE;
 }

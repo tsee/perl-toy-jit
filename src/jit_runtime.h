@@ -6,8 +6,27 @@
 
 #define JIT_MAX_ENTRY_DEOPTS 16
 #define JIT_MAX_MID_DEOPTS   16
+#define JIT_MAX_CALL_GUARDS  8
 
 typedef struct JitRegion JitRegion;
+
+typedef enum {
+    JIT_CGUARD_DIRECT = 1,
+    JIT_CGUARD_METHOD = 2
+} JitCallGuardKind;
+
+typedef struct {
+    JitCallGuardKind kind;
+    GV              *gv;
+    CV              *cv;
+    OP              *cv_root;
+    HV              *stash;
+    char             pkg_name[128];
+    STRLEN           pkg_len;
+    U32              pkg_gen;
+    U32              cache_gen;
+    U32              sub_gen;
+} JitCallGuard;
 
 typedef enum {
     JIT_DEOPT_ARITH_OVF  = 0,
@@ -77,6 +96,8 @@ struct JitRegion {
     DeoptSnapshot *snapshots;
     U16            num_snapshots;
     DeoptSlot     *slots_buf;
+    JitCallGuard  *call_guards;
+    U16            num_call_guards;
 };
 
 typedef enum {
@@ -176,6 +197,8 @@ bool jit_av_store_iv(pTHX_ AV *av, IV idx, IV val, AV *iter_av);
 bool jit_av_store_nv(pTHX_ AV *av, IV idx, NV val, AV *iter_av);
 bool jit_hv_store_iv(pTHX_ HV *hv, SV *keysv, U32 hash, IV val);
 bool jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val);
+bool jit_check_direct_cv(pTHX_ const JitCallGuard *cg);
+bool jit_check_method_gen(pTHX_ const JitCallGuard *cg);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 

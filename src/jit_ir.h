@@ -106,6 +106,10 @@ typedef enum {
     JIR_HV_STORE_DYN_IV,
     JIR_HV_STORE_DYN_NV,
 
+    /* M3 pure-leaf call & method inlining */
+    JIR_GUARD_OBJ_STASH,
+    JIR_OBJ_FIELD,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -210,6 +214,8 @@ typedef struct {
     JitSnapSpec *snaps;
     U16          num_snaps;
     U16          cap_snaps;
+    U16          num_call_guards;
+    JitCallGuard call_guards[JIT_MAX_CALL_GUARDS];
 } JitFunc;
 
 void jit_ir_init(JitFunc *fn);
