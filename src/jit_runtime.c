@@ -1053,13 +1053,16 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         SV *itersave;
 
         PL_op = (OP *)snap->loop_op;
-        cx = cx_pushblock(CXt_LOOP_LAZYIV | (snap->loop_iter_is_defgv ? CXp_FOR_DEF : CXp_FOR_PAD),
+        cx = cx_pushblock(CXt_LOOP_LAZYIV | (snap->loop_iter_is_defgv
+                                             ? (CXp_FOR_DEF | CXp_FOR_GV) : CXp_FOR_PAD),
                           GIMME_V,
                           PL_stack_sp,
                           PL_savestack_ix);
         itersave = *itervar_p;
         *itervar_p = newSViv(cur_i);
-        cx_pushloop_for(cx, itervar_p, itersave);
+        cx_pushloop_for(cx,
+                        snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
+                        itersave);
         cx->blk_loop.state_u.lazyiv.cur = cur_i + 1;
         cx->blk_loop.state_u.lazyiv.end = end_i;
         if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
@@ -1091,14 +1094,17 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         IV cur_ix = live_vals[snap->loop_cur_val_idx].iv;
 
         PL_op = (OP *)snap->loop_op;
-        cx = cx_pushblock(CXt_LOOP_ARY | (snap->loop_iter_is_defgv ? CXp_FOR_DEF : CXp_FOR_PAD),
+        cx = cx_pushblock(CXt_LOOP_ARY | (snap->loop_iter_is_defgv
+                                          ? (CXp_FOR_DEF | CXp_FOR_GV) : CXp_FOR_PAD),
                           GIMME_V,
                           PL_stack_sp,
                           PL_savestack_ix);
         itersave = *itervar_p;
         if (snap->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
             *itervar_p = newSV(0);
-            cx_pushloop_for(cx, itervar_p, itersave);
+            cx_pushloop_for(cx,
+                            snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
+                            itersave);
             cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
             cx->blk_loop.state_u.ary.ix  = snap->loop_is_reversed
                                            ? (cur_ix + 1) : (cur_ix - 1);
@@ -1108,7 +1114,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             *itervar_p =
                 (elem && SvPADTMP(elem)) ? newSVsv(elem)
                                          : (elem ? SvREFCNT_inc_NN(elem) : newSV(0));
-            cx_pushloop_for(cx, itervar_p, itersave);
+            cx_pushloop_for(cx,
+                            snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
+                            itersave);
             cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
             cx->blk_loop.state_u.ary.ix  = cur_ix;
         }
@@ -1131,7 +1139,8 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             rpp_popfree_1_NN();
         }
         PL_op = (OP *)snap->loop_op;
-        cx = cx_pushblock(CXt_LOOP_LIST | (snap->loop_iter_is_defgv ? CXp_FOR_DEF : CXp_FOR_PAD),
+        cx = cx_pushblock(CXt_LOOP_LIST | (snap->loop_iter_is_defgv
+                                           ? (CXp_FOR_DEF | CXp_FOR_GV) : CXp_FOR_PAD),
                           GIMME_V,
                           PL_stack_sp,
                           PL_savestack_ix);
@@ -1139,7 +1148,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         itersave = *itervar_p;
         if (snap->rebuild_loop_cx == JIT_REBUILD_LIST_ITER) {
             *itervar_p = newSV(0);
-            cx_pushloop_for(cx, itervar_p, itersave);
+            cx_pushloop_for(cx,
+                            snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
+                            itersave);
             cx->blk_loop.state_u.stack.basesp = mark + 1;
             cx->blk_loop.state_u.stack.ix = snap->loop_is_reversed
                                             ? (cur_ix + 1) : (cur_ix - 1);
@@ -1149,7 +1160,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             *itervar_p =
                 (elem && SvPADTMP(elem)) ? newSVsv(elem)
                                          : (elem ? SvREFCNT_inc_NN(elem) : newSV(0));
-            cx_pushloop_for(cx, itervar_p, itersave);
+            cx_pushloop_for(cx,
+                            snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
+                            itersave);
             cx->blk_loop.state_u.stack.basesp = mark + 1;
             cx->blk_loop.state_u.stack.ix     = cur_ix;
         }
