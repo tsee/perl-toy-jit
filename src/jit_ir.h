@@ -110,6 +110,16 @@ typedef enum {
     JIR_GUARD_OBJ_STASH,
     JIR_OBJ_FIELD,
 
+    /* M3.5 string & SV fast paths */
+    JIR_CONST_SV,
+    JIR_SV_LENGTH,
+    JIR_CMP_STR,
+    JIR_SV_ORD,
+    JIR_SV_INDEX,
+    JIR_SV_STORE_SV,
+    JIR_SV_APPEND_SV,
+    JIR_SV_MULTICONCAT,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,

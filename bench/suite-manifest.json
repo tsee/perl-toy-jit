@@ -77,6 +77,13 @@
     "script": "bench/kernels/c_leaf_inlining.pl"
   },
   {
+    "id": "c_string_ops",
+    "tier": "C",
+    "milestone": "M3.5",
+    "kind": "steady",
+    "script": "bench/kernels/c_string_ops.pl"
+  },
+  {
     "id": "d_json_pp_decode",
     "tier": "D",
     "milestone": "M0",

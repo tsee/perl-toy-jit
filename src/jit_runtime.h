@@ -199,6 +199,13 @@ bool jit_hv_store_iv(pTHX_ HV *hv, SV *keysv, U32 hash, IV val);
 bool jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val);
 bool jit_check_direct_cv(pTHX_ const JitCallGuard *cg);
 bool jit_check_method_gen(pTHX_ const JitCallGuard *cg);
+bool jit_sv_length(pTHX_ SV *sv, IV *out_len);
+bool jit_sv_cmp_str(pTHX_ SV *a, SV *b, IV *out_cmp);
+bool jit_sv_ord(pTHX_ SV *sv, IV *out_ord);
+bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out_pos);
+bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
+bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
+bool jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 

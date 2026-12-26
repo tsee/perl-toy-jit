@@ -46,3 +46,6 @@ Revision history for Perl::JIT
       (blessed-hash OO and feature 'class' SVt_PVOBJ) with preheader
       generation/CV guards, JIR_GUARD_OBJ_STASH/JIR_OBJ_FIELD GVN,
       t/11-m3-inlining.t, and c_leaf_inlining Tier C benchmark.
+    - M3.5: add string & SV fast paths (length, ord, index, eq/ne/lt/le/gt/ge,
+      concat, multiconcat, writable SV pad vars, DEOPT_DEST_PAD_SV),
+      t/12-m35-strings.t, and bench/kernels/c_string_ops.pl.

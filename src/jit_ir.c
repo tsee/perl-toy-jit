@@ -524,6 +524,52 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_CONST_SV:
+                if (!ins->imm_ptr) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_LENGTH:
+            case JIR_SV_ORD:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_CMP_STR:
+            case JIR_SV_STORE_SV:
+            case JIR_SV_APPEND_SV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_INDEX:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                if (ins->op3 != JIT_VAL_NONE && !jit_ir_valid_val(fn, ins->op3, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_MULTICONCAT:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                if (ins->imm_u8 >= 1 && !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                if (ins->imm_u8 >= 2 && !jit_ir_valid_val(fn, ins->op3, JT_SV)) {
+                    return FALSE;
+                }
+                if (ins->imm_u8 > 2) {
+                    return FALSE;
+                }
+                break;
             case JIR_BR:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_BOOL)) {
                     return FALSE;
@@ -609,6 +655,14 @@ jit_ir_op_name(JitIrOp op)
     case JIR_HV_STORE_DYN_NV:    return "hv_store_dyn_nv";
     case JIR_GUARD_OBJ_STASH:    return "guard_obj_stash";
     case JIR_OBJ_FIELD:          return "obj_field";
+    case JIR_CONST_SV:           return "const.sv";
+    case JIR_SV_LENGTH:          return "sv_length";
+    case JIR_CMP_STR:            return "cmp.str";
+    case JIR_SV_ORD:             return "sv_ord";
+    case JIR_SV_INDEX:           return "sv_index";
+    case JIR_SV_STORE_SV:        return "sv_store_sv";
+    case JIR_SV_APPEND_SV:       return "sv_append_sv";
+    case JIR_SV_MULTICONCAT:     return "sv_multiconcat";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
@@ -647,6 +701,10 @@ jit_ir_is_gvn_op(JitIrOp op)
     case JIR_I64_TO_F64:
     case JIR_GUARD_OBJ_STASH:
     case JIR_OBJ_FIELD:
+    case JIR_SV_LENGTH:
+    case JIR_CMP_STR:
+    case JIR_SV_ORD:
+    case JIR_SV_INDEX:
         return TRUE;
     default:
         return FALSE;
@@ -684,7 +742,9 @@ jit_ir_gvn(JitFunc *fn)
     }
     for (u = 0; u < fn->num_insns; u++) {
         JitIrOp op = fn->insns[u].op;
-        if (op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV) {
+        if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
+            || op == JIR_SV_STORE_SV || op == JIR_SV_APPEND_SV
+            || op == JIR_SV_MULTICONCAT) {
             has_store = TRUE;
             break;
         }
@@ -755,8 +815,10 @@ jit_ir_gvn(JitFunc *fn)
                     if ((dom[b] & ((uint64_t)1 << prev->bb_id)) != 0
                         && prev->op == ins->op
                         && prev->type == ins->type
+                        && prev->cmp_op == ins->cmp_op
                         && prev->op1 == ins->op1
                         && prev->op2 == ins->op2
+                        && prev->op3 == ins->op3
                         && prev->imm_ptr == ins->imm_ptr
                         && prev->imm_u32 == ins->imm_u32
                         && prev->imm_u8 == ins->imm_u8) {

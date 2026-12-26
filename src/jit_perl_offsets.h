@@ -86,6 +86,9 @@ STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_cur) == 8);
 #define JIT_SV_READ_NV_MASK   (SVf_NOK | SVf_ROK | SVs_GMG)
 #define JIT_SV_READ_NV_EXPECT (SVf_NOK)
 
+#define JIT_SV_READ_PV_MASK   (SVf_POK | SVs_GMG | SVf_ROK | SVf_UTF8)
+#define JIT_SV_READ_PV_EXPECT (SVf_POK)
+
 #define JIT_SV_WRITE_MASK       0xFFFFFFFFU
 #define JIT_SV_WRITE_IV_EXPECT  (SVt_IV | SVf_IOK | SVp_IOK)
 #define JIT_SV_WRITE_NV_EXPECT  (SVt_NV | SVf_NOK | SVp_NOK)
