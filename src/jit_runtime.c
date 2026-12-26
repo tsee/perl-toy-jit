@@ -818,6 +818,37 @@ jit_enteriter_pop_1_av(pTHX)
     rpp_popfree_1_NN();
 }
 
+void
+jit_enteriter_pop_2_clean_ivs_def(pTHX)
+{
+    (void)POPMARK;
+    rpp_popfree_1_NN();
+    rpp_popfree_2_NN();
+}
+
+void
+jit_enteriter_pop_1_av_def(pTHX)
+{
+    (void)POPMARK;
+    rpp_popfree_2_NN();
+}
+
+void
+jit_enteriter_pop_list(pTHX)
+{
+    I32 mark = POPMARK;
+    rpp_popfree_to(PL_stack_base + mark);
+}
+
+void
+jit_loop_exit_push_want(pTHX_ U8 want_mode)
+{
+    if (want_mode == OPf_WANT_SCALAR || want_mode == OPf_WANT_LIST
+        || (want_mode == 0 && GIMME_V != G_VOID)) {
+        rpp_push_1(&PL_sv_no);
+    }
+}
+
 SV *
 jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash)
 {
@@ -1016,16 +1047,19 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         IV cur_i = live_vals[snap->loop_cur_val_idx].iv;
         IV end_i = live_vals[snap->loop_end_val_idx].iv;
         PERL_CONTEXT *cx;
+        SV **itervar_p = snap->loop_iter_is_defgv
+                         ? &GvSV(PL_defgv)
+                         : &PL_curpad[snap->loop_iter_padix];
         SV *itersave;
 
         PL_op = (OP *)snap->loop_op;
-        cx = cx_pushblock(CXt_LOOP_LAZYIV | CXp_FOR_PAD,
+        cx = cx_pushblock(CXt_LOOP_LAZYIV | (snap->loop_iter_is_defgv ? CXp_FOR_DEF : CXp_FOR_PAD),
                           GIMME_V,
                           PL_stack_sp,
                           PL_savestack_ix);
-        itersave = PL_curpad[snap->loop_iter_padix];
-        PL_curpad[snap->loop_iter_padix] = newSViv(cur_i);
-        cx_pushloop_for(cx, &PL_curpad[snap->loop_iter_padix], itersave);
+        itersave = *itervar_p;
+        *itervar_p = newSViv(cur_i);
+        cx_pushloop_for(cx, itervar_p, itersave);
         cx->blk_loop.state_u.lazyiv.cur = cur_i + 1;
         cx->blk_loop.state_u.lazyiv.end = end_i;
         if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
@@ -1049,32 +1083,77 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
              || snap->rebuild_loop_cx == JIT_REBUILD_ARY_BLOCK
              || snap->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
         PERL_CONTEXT *cx;
+        SV **itervar_p = snap->loop_iter_is_defgv
+                         ? &GvSV(PL_defgv)
+                         : &PL_curpad[snap->loop_iter_padix];
         SV *itersave;
         AV *av = (AV *)live_vals[snap->loop_ary_val_idx].sv;
         IV cur_ix = live_vals[snap->loop_cur_val_idx].iv;
 
         PL_op = (OP *)snap->loop_op;
-        cx = cx_pushblock(CXt_LOOP_ARY | CXp_FOR_PAD,
+        cx = cx_pushblock(CXt_LOOP_ARY | (snap->loop_iter_is_defgv ? CXp_FOR_DEF : CXp_FOR_PAD),
                           GIMME_V,
                           PL_stack_sp,
                           PL_savestack_ix);
-        itersave = PL_curpad[snap->loop_iter_padix];
+        itersave = *itervar_p;
         if (snap->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
-            PL_curpad[snap->loop_iter_padix] = newSV(0);
-            cx_pushloop_for(cx, &PL_curpad[snap->loop_iter_padix], itersave);
+            *itervar_p = newSV(0);
+            cx_pushloop_for(cx, itervar_p, itersave);
             cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
-            cx->blk_loop.state_u.ary.ix  = cur_ix - 1;
+            cx->blk_loop.state_u.ary.ix  = snap->loop_is_reversed
+                                           ? (cur_ix + 1) : (cur_ix - 1);
         }
         else {
             SV *elem = live_vals[snap->loop_elem_val_idx].sv;
-            PL_curpad[snap->loop_iter_padix] =
+            *itervar_p =
                 (elem && SvPADTMP(elem)) ? newSVsv(elem)
                                          : (elem ? SvREFCNT_inc_NN(elem) : newSV(0));
-            cx_pushloop_for(cx, &PL_curpad[snap->loop_iter_padix], itersave);
+            cx_pushloop_for(cx, itervar_p, itersave);
             cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
             cx->blk_loop.state_u.ary.ix  = cur_ix;
         }
         if (snap->rebuild_loop_cx == JIT_REBUILD_ARY_BLOCK) {
+            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
+        }
+    }
+    else if (snap->rebuild_loop_cx == JIT_REBUILD_LIST
+             || snap->rebuild_loop_cx == JIT_REBUILD_LIST_BLOCK
+             || snap->rebuild_loop_cx == JIT_REBUILD_LIST_ITER) {
+        PERL_CONTEXT *cx;
+        I32 mark = POPMARK;
+        SV **itervar_p = snap->loop_iter_is_defgv
+                         ? &GvSV(PL_defgv)
+                         : &PL_curpad[snap->loop_iter_padix];
+        SV *itersave;
+        IV cur_ix = live_vals[snap->loop_cur_val_idx].iv;
+
+        if (snap->loop_iter_is_defgv) {
+            rpp_popfree_1_NN();
+        }
+        PL_op = (OP *)snap->loop_op;
+        cx = cx_pushblock(CXt_LOOP_LIST | (snap->loop_iter_is_defgv ? CXp_FOR_DEF : CXp_FOR_PAD),
+                          GIMME_V,
+                          PL_stack_sp,
+                          PL_savestack_ix);
+        cx->blk_oldsp = mark;
+        itersave = *itervar_p;
+        if (snap->rebuild_loop_cx == JIT_REBUILD_LIST_ITER) {
+            *itervar_p = newSV(0);
+            cx_pushloop_for(cx, itervar_p, itersave);
+            cx->blk_loop.state_u.stack.basesp = mark + 1;
+            cx->blk_loop.state_u.stack.ix = snap->loop_is_reversed
+                                            ? (cur_ix + 1) : (cur_ix - 1);
+        }
+        else {
+            SV *elem = live_vals[snap->loop_elem_val_idx].sv;
+            *itervar_p =
+                (elem && SvPADTMP(elem)) ? newSVsv(elem)
+                                         : (elem ? SvREFCNT_inc_NN(elem) : newSV(0));
+            cx_pushloop_for(cx, itervar_p, itersave);
+            cx->blk_loop.state_u.stack.basesp = mark + 1;
+            cx->blk_loop.state_u.stack.ix     = cur_ix;
+        }
+        if (snap->rebuild_loop_cx == JIT_REBUILD_LIST_BLOCK) {
             (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
         }
     }

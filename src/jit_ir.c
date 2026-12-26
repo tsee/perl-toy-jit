@@ -425,10 +425,18 @@ jit_ir_verify(const JitFunc *fn)
             case JIR_ARY_AV:
             case JIR_ARY_BASE:
             case JIR_ARY_FILL:
+            case JIR_LIST_BASE:
+            case JIR_LIST_COUNT:
                 break;
             case JIR_LOAD_ITER_ELEM:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
                     || !jit_ir_valid_val(fn, ins->op1, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_LOAD_LIST_ELEM:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
                     return FALSE;
                 }
                 break;
@@ -663,6 +671,9 @@ jit_ir_op_name(JitIrOp op)
     case JIR_SV_STORE_SV:        return "sv_store_sv";
     case JIR_SV_APPEND_SV:       return "sv_append_sv";
     case JIR_SV_MULTICONCAT:     return "sv_multiconcat";
+    case JIR_LIST_BASE:          return "list_base";
+    case JIR_LIST_COUNT:         return "list_count";
+    case JIR_LOAD_LIST_ELEM:     return "load_list_elem";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";

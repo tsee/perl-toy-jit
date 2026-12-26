@@ -314,6 +314,20 @@ jit_emit_deopt_call_idx(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg, U16 snap_id
         ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v_cur);
         idx++;
     }
+    else if (sp->rebuild_loop_cx == JIT_REBUILD_LIST
+             || sp->rebuild_loop_cx == JIT_REBUILD_LIST_BLOCK) {
+        ir_ref v_cur  = val_map[sp->loop_cur_val_id];
+        ir_ref v_elem = val_map[sp->loop_elem_val_id];
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v_cur);
+        idx++;
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v_elem);
+        idx++;
+    }
+    else if (sp->rebuild_loop_cx == JIT_REBUILD_LIST_ITER) {
+        ir_ref v_cur = val_map[sp->loop_cur_val_id];
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)(idx * sizeof(JitValue))), v_cur);
+        idx++;
+    }
 
 #ifdef MULTIPLICITY
     args[0] = thx_ref;
@@ -357,11 +371,13 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             U16 live_idx = 0;
             U16 k;
 
-            ds->resume_op       = sp->resume_op;
-            ds->resume_cop      = sp->resume_cop;
-            ds->rebuild_loop_cx = sp->rebuild_loop_cx;
-            ds->check_signals   = sp->check_signals;
-            ds->region          = reg;
+            ds->resume_op          = sp->resume_op;
+            ds->resume_cop         = sp->resume_cop;
+            ds->rebuild_loop_cx    = sp->rebuild_loop_cx;
+            ds->check_signals      = sp->check_signals;
+            ds->loop_iter_is_defgv = sp->loop_iter_is_defgv;
+            ds->loop_is_reversed   = sp->loop_is_reversed;
+            ds->region             = reg;
             ds->deopt_reason    = sp->deopt_reason;
             ds->loop_iter_padix = fn->iter_padix;
             ds->loop_op         = fn->loop_op;
@@ -397,6 +413,14 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             }
             else if (sp->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
                 ds->loop_ary_val_idx  = live_idx++;
+                ds->loop_cur_val_idx  = live_idx++;
+            }
+            else if (sp->rebuild_loop_cx == JIT_REBUILD_LIST
+                     || sp->rebuild_loop_cx == JIT_REBUILD_LIST_BLOCK) {
+                ds->loop_cur_val_idx  = live_idx++;
+                ds->loop_elem_val_idx = live_idx++;
+            }
+            else if (sp->rebuild_loop_cx == JIT_REBUILD_LIST_ITER) {
                 ds->loop_cur_val_idx  = live_idx++;
             }
             if (live_idx > max_live) {
@@ -603,6 +627,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref sv_lo = IR_UNUSED, sv_hi = IR_UNUSED, curpad;
     ir_ref lo_ref = IR_UNUSED, hi_ref = IR_UNUSED;
     ir_ref iter_av = IR_UNUSED, ary_base_ref = IR_UNUSED, ary_fill_ref = IR_UNUSED;
+    ir_ref list_base_ref = IR_UNUSED, list_cnt_ref = IR_UNUSED;
     ir_ref dyn_key_buf = IR_UNUSED;
 #ifdef ObjectFIELDS
     ir_ref obj_fields_ref = IR_UNUSED;
@@ -727,19 +752,26 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     /* 2. Pattern A bound peek + guards */
     if (fn.kind == JIT_LOOP_PATTERN_A) {
         ir_ref f_lo, f_hi, if_lo, if_hi, if_lo_min, if_hi_min, if_hi_max;
+        intptr_t expect_bytes = (fn.iter_is_defgv ? 3 : 2) * (intptr_t)sizeof(SV *);
         sp         = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_sp));
         sbase      = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_base));
         mptr       = ir_LOAD_A(JIT_PL_ADDR(thx_ref, markstack_ptr));
         mark_bytes = jit_emit_mark_offset_bytes(ctx, mptr);
         mark_ptr   = ir_ADD_A(sbase, mark_bytes);
         sp_diff    = ir_SUB_A(sp, mark_ptr);
-        if_argc    = ir_IF(ir_NE(sp_diff, ir_CONST_ADDR(2 * sizeof(SV *))));
+        if_argc    = ir_IF(ir_NE(sp_diff, ir_CONST_ADDR(expect_bytes)));
         ir_IF_TRUE_cold(if_argc);
         ir_END_list(bail_list);
         ir_IF_FALSE(if_argc);
 
-        sv_lo = ir_LOAD_A(ir_ADD_OFFSET(sp, -(intptr_t)sizeof(SV *)));
-        sv_hi = ir_LOAD_A(sp);
+        if (fn.iter_is_defgv) {
+            sv_lo = ir_LOAD_A(ir_ADD_OFFSET(sp, -2 * (intptr_t)sizeof(SV *)));
+            sv_hi = ir_LOAD_A(ir_ADD_OFFSET(sp, -(intptr_t)sizeof(SV *)));
+        }
+        else {
+            sv_lo = ir_LOAD_A(ir_ADD_OFFSET(sp, -(intptr_t)sizeof(SV *)));
+            sv_hi = ir_LOAD_A(sp);
+        }
 
         f_lo  = ir_LOAD_U32(ir_ADD_OFFSET(sv_lo, (intptr_t)JIT_OFF_SV_FLAGS));
         if_lo = ir_IF(ir_NE(ir_AND_U32(f_lo, ir_CONST_U32(JIT_SV_READ_BOUND_IV_MASK)),
@@ -777,18 +809,21 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
     else if (fn.kind == JIT_LOOP_PATTERN_B) {
         ir_ref f_av, if_av;
+        intptr_t expect_bytes = (fn.iter_is_defgv ? 2 : 1) * (intptr_t)sizeof(SV *);
         sp         = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_sp));
         sbase      = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_base));
         mptr       = ir_LOAD_A(JIT_PL_ADDR(thx_ref, markstack_ptr));
         mark_bytes = jit_emit_mark_offset_bytes(ctx, mptr);
         mark_ptr   = ir_ADD_A(sbase, mark_bytes);
         sp_diff    = ir_SUB_A(sp, mark_ptr);
-        if_argc    = ir_IF(ir_NE(sp_diff, ir_CONST_ADDR(sizeof(SV *))));
+        if_argc    = ir_IF(ir_NE(sp_diff, ir_CONST_ADDR(expect_bytes)));
         ir_IF_TRUE_cold(if_argc);
         ir_END_list(bail_list);
         ir_IF_FALSE(if_argc);
 
-        iter_av = ir_LOAD_A(sp);
+        iter_av = fn.iter_is_defgv
+                  ? ir_LOAD_A(ir_ADD_OFFSET(sp, -(intptr_t)sizeof(SV *)))
+                  : ir_LOAD_A(sp);
         f_av    = ir_LOAD_U32(ir_ADD_OFFSET(iter_av, (intptr_t)JIT_OFF_SV_FLAGS));
         if_av   = ir_IF(ir_NE(ir_AND_U32(f_av, ir_CONST_U32(JIT_AV_PLAIN_MASK)),
                               ir_CONST_U32(JIT_AV_PLAIN_EXPECT)));
@@ -805,6 +840,25 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_IF_FALSE(if_rc_av);
         }
 #endif
+    }
+
+    else if (fn.kind == JIT_LOOP_PATTERN_LIST) {
+        ir_ref item_cnt, min_cnt, if_bad_cnt;
+        sp         = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_sp));
+        sbase      = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_base));
+        mptr       = ir_LOAD_A(JIT_PL_ADDR(thx_ref, markstack_ptr));
+        mark_bytes = jit_emit_mark_offset_bytes(ctx, mptr);
+        mark_ptr   = ir_ADD_A(sbase, mark_bytes);
+        sp_diff    = ir_SUB_A(sp, mark_ptr);
+        item_cnt   = ir_SAR_I64(ir_BITCAST_I64(sp_diff), ir_CONST_I64(3));
+        min_cnt    = ir_CONST_I64(fn.iter_is_defgv ? 1 : 0);
+        if_bad_cnt = ir_IF(ir_LT(item_cnt, min_cnt));
+        ir_IF_TRUE_cold(if_bad_cnt);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_bad_cnt);
+        list_cnt_ref  = fn.iter_is_defgv
+                        ? ir_SUB_I64(item_cnt, ir_CONST_I64(1)) : item_cnt;
+        list_base_ref = ir_ADD_OFFSET(mark_ptr, (intptr_t)sizeof(SV *));
     }
 
     /* 3. Pad variable, class field, and invariant container guards */
@@ -1003,17 +1057,23 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 
     /* 4. Pop Pattern A/B stack args after all entry guards pass, then unbox entry vars */
     if (fn.kind == JIT_LOOP_PATTERN_A) {
+        void *pop_fn = fn.iter_is_defgv
+                       ? (void *)jit_enteriter_pop_2_clean_ivs_def
+                       : (void *)jit_enteriter_pop_2_clean_ivs;
 #ifdef MULTIPLICITY
-        ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_2_clean_ivs), thx_ref);
+        ir_CALL_1(IR_VOID, ir_CONST_ADDR(pop_fn), thx_ref);
 #else
-        ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_2_clean_ivs));
+        ir_CALL(IR_VOID, ir_CONST_ADDR(pop_fn));
 #endif
     }
     else if (fn.kind == JIT_LOOP_PATTERN_B) {
+        void *pop_fn = fn.iter_is_defgv
+                       ? (void *)jit_enteriter_pop_1_av_def
+                       : (void *)jit_enteriter_pop_1_av;
 #ifdef MULTIPLICITY
-        ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_1_av), thx_ref);
+        ir_CALL_1(IR_VOID, ir_CONST_ADDR(pop_fn), thx_ref);
 #else
-        ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_1_av));
+        ir_CALL(IR_VOID, ir_CONST_ADDR(pop_fn));
 #endif
         ary_base_ref = ir_LOAD_A(ir_ADD_OFFSET(iter_av, (intptr_t)JIT_OFF_AV_ARRAY));
         ary_fill_ref = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(iter_av, (intptr_t)JIT_OFF_SV_ANY)),
@@ -1274,9 +1334,18 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 val_map[cur] = ary_fill_ref;
                 break;
 
-            case JIR_LOAD_ITER_ELEM: {
-                ir_ref ix_val = val_map[ins->op1];
-                ir_ref elem = ir_LOAD_A(ir_ADD_A(ary_base_ref,
+            case JIR_LIST_BASE:
+                val_map[cur] = list_base_ref;
+                break;
+            case JIR_LIST_COUNT:
+                val_map[cur] = list_cnt_ref;
+                break;
+
+            case JIR_LOAD_ITER_ELEM:
+            case JIR_LOAD_LIST_ELEM: {
+                ir_ref base_p = (ins->op == JIR_LOAD_LIST_ELEM) ? list_base_ref : ary_base_ref;
+                ir_ref ix_val = (ins->op == JIR_LOAD_LIST_ELEM) ? val_map[ins->op2] : val_map[ins->op1];
+                ir_ref elem = ir_LOAD_A(ir_ADD_A(base_p,
                                                  ir_SHL_A(ir_BITCAST_A(ix_val), ir_CONST_ADDR(3))));
                 ir_ref if_null = ir_IF(ir_EQ(elem, ir_CONST_ADDR(NULL)));
                 ir_IF_TRUE_cold(if_null);
@@ -2160,6 +2229,22 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
                         }
                     }
+                }
+                if (fn.kind == JIT_LOOP_PATTERN_LIST) {
+#ifdef MULTIPLICITY
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list), thx_ref);
+#else
+                    ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list));
+#endif
+                }
+                if (fn.want_mode != OPf_WANT_VOID) {
+#ifdef MULTIPLICITY
+                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_loop_exit_push_want),
+                              thx_ref, ir_CONST_U8(fn.want_mode));
+#else
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_loop_exit_push_want),
+                              ir_CONST_U8(fn.want_mode));
+#endif
                 }
                 ir_RETURN(ir_CONST_ADDR(reg->exit_op));
                 break;

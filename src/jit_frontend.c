@@ -298,20 +298,90 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
     if (entry_op->op_type == OP_ENTERITER) {
         OP *first_child, *list_op, *mark_op, *lo_op, *hi_op;
         OP *iter_op, *and_op, *leaveloop;
+        bool is_rev, is_def, is_pad, is_stacked;
+        U8 priv_base;
 
-        if (entry_op->op_flags != (OPf_WANT_VOID | OPf_KIDS | OPf_STACKED)) {
+        if ((entry_op->op_flags & ~(OPf_WANT | OPf_KIDS | OPf_STACKED | OPf_PARENS)) != 0
+            || !(entry_op->op_flags & OPf_KIDS)) {
             return fe_reject(fe, "shape", "enteriter_flags", entry_op);
         }
-        if (entry_op->op_private != OPpLVAL_INTRO || entry_op->op_targ == 0) {
+        is_rev    = (entry_op->op_private & OPpITER_REVERSED) ? TRUE : FALSE;
+        priv_base = (U8)(entry_op->op_private & ~OPpITER_REVERSED);
+        is_def    = (priv_base == OPpITER_DEF && entry_op->op_targ == 0) ? TRUE : FALSE;
+        is_pad    = ((priv_base == OPpLVAL_INTRO || priv_base == 0)
+                     && entry_op->op_targ != 0) ? TRUE : FALSE;
+        if (!is_def && !is_pad) {
             return fe_reject(fe, "shape", "enteriter_private", entry_op);
         }
+        is_stacked = (entry_op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+
+        iter_op = entry_op->op_next;
+        if (!iter_op || iter_op->op_type != OP_ITER
+            || iter_op->op_targ != 0
+            || iter_op->op_private != (is_rev ? OPpITER_REVERSED : 0)) {
+            return FALSE;
+        }
+        and_op = iter_op->op_next;
+        if (!and_op || and_op->op_type != OP_AND) {
+            return FALSE;
+        }
+        leaveloop = and_op->op_next;
+        if (!leaveloop || leaveloop->op_type != OP_LEAVELOOP
+            || (leaveloop->op_flags & ~(OPf_WANT | OPf_KIDS | OPf_SPECIAL | OPf_PARENS)) != 0) {
+            return FALSE;
+        }
+
+        fe->fn->want_mode     = (U8)(leaveloop->op_flags & OPf_WANT);
+        fe->fn->iter_is_defgv = is_def;
+        fe->fn->is_reversed   = is_rev;
+
+        if (!is_stacked) {
+            fe->fn->kind       = JIT_LOOP_PATTERN_LIST;
+            fe->fn->loop_op    = (LOOP *)entry_op;
+            fe->fn->iter_padix = is_def ? 0 : entry_op->op_targ;
+            fe->fn->ary_padix  = 0;
+            fe->fn->exit_op    = leaveloop->op_next;
+            fe->entry_op       = entry_op;
+            fe->iter_op        = iter_op;
+            fe->cond_start     = iter_op;
+            fe->body_start     = cLOGOPx(and_op)->op_other;
+            fe->continue_op    = cLOOPx(entry_op)->op_nextop;
+            fe->leaveloop      = leaveloop;
+            fe->exit_op        = leaveloop->op_next;
+            fe->lo_op          = NULL;
+            fe->hi_op          = NULL;
+
+            if (!fe->body_start || !fe->continue_op) {
+                return FALSE;
+            }
+            fe->iter_elem_var = is_def
+                ? fe_add_synthetic_var(fe, JIT_VAR_READ | JIT_VAR_LOOP_ITER, JT_SV)
+                : fe_find_or_add_var(fe, entry_op->op_targ, JIT_VAR_READ | JIT_VAR_LOOP_ITER);
+            fe->ary_ix_var    = fe_add_synthetic_var(fe, JIT_VAR_LOOP_ITER, JT_I64);
+            if (fe->iter_elem_var < 0 || fe->ary_ix_var < 0) {
+                return FALSE;
+            }
+            fe->fn->vars[fe->iter_elem_var].entry_type = JT_SV;
+            fe->fn->vars[fe->iter_elem_var].loop_type  = JT_SV;
+            return TRUE;
+        }
+
         first_child = cLISTOPx(entry_op)->op_first;
         if (!first_child || first_child->op_type != OP_NULL) {
             return fe_reject(fe, "shape", "enteriter_child", entry_op);
         }
         list_op = OpSIBLING(first_child);
         if (!list_op || list_op->op_type != OP_NULL
-            || !(list_op->op_flags & OPf_KIDS) || OpSIBLING(list_op) != NULL) {
+            || !(list_op->op_flags & OPf_KIDS)) {
+            return fe_reject(fe, "shape", "enteriter_list", entry_op);
+        }
+        if (is_def) {
+            OP *gv_sib = OpSIBLING(list_op);
+            if (!gv_sib || gv_sib->op_type != OP_GV || OpSIBLING(gv_sib) != NULL) {
+                return fe_reject(fe, "shape", "enteriter_list", entry_op);
+            }
+        }
+        else if (OpSIBLING(list_op) != NULL) {
             return fe_reject(fe, "shape", "enteriter_list", entry_op);
         }
         mark_op = cLISTOPx(list_op)->op_first;
@@ -324,25 +394,18 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
             return FALSE;
         }
 
+        if (is_rev && hi_op == NULL && lo_op->op_type == OP_NULL && (lo_op->op_flags & OPf_KIDS)) {
+            OP *rev_k0 = cLISTOPx(lo_op)->op_first;
+            OP *rev_k1 = rev_k0 ? OpSIBLING(rev_k0) : NULL;
+            if (rev_k1 && OpSIBLING(rev_k1) == NULL
+                && (rev_k1->op_type == OP_PADAV || rev_k1->op_type == OP_RV2AV)) {
+                lo_op = rev_k1;
+            }
+        }
         if (hi_op == NULL && (lo_op->op_type == OP_PADAV || lo_op->op_type == OP_RV2AV)) {
-            iter_op = entry_op->op_next;
-            if (!iter_op || iter_op->op_type != OP_ITER
-                || iter_op->op_targ != 0 || iter_op->op_private != 0) {
-                return FALSE;
-            }
-            and_op = iter_op->op_next;
-            if (!and_op || and_op->op_type != OP_AND) {
-                return FALSE;
-            }
-            leaveloop = and_op->op_next;
-            if (!leaveloop || leaveloop->op_type != OP_LEAVELOOP
-                || (leaveloop->op_flags & OPf_WANT) != OPf_WANT_VOID) {
-                return FALSE;
-            }
-
             fe->fn->kind       = JIT_LOOP_PATTERN_B;
             fe->fn->loop_op    = (LOOP *)entry_op;
-            fe->fn->iter_padix = entry_op->op_targ;
+            fe->fn->iter_padix = is_def ? 0 : entry_op->op_targ;
             fe->fn->ary_padix  = (lo_op->op_type == OP_PADAV) ? lo_op->op_targ : 0;
             fe->fn->exit_op    = leaveloop->op_next;
             fe->entry_op       = entry_op;
@@ -358,8 +421,9 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
             if (!fe->body_start || !fe->continue_op) {
                 return FALSE;
             }
-            fe->iter_elem_var = fe_find_or_add_var(fe, entry_op->op_targ,
-                                                   JIT_VAR_READ | JIT_VAR_LOOP_ITER);
+            fe->iter_elem_var = is_def
+                ? fe_add_synthetic_var(fe, JIT_VAR_READ | JIT_VAR_LOOP_ITER, JT_SV)
+                : fe_find_or_add_var(fe, entry_op->op_targ, JIT_VAR_READ | JIT_VAR_LOOP_ITER);
             fe->ary_ix_var    = fe_add_synthetic_var(fe, JIT_VAR_LOOP_ITER, JT_I64);
             if (fe->iter_elem_var < 0 || fe->ary_ix_var < 0) {
                 return FALSE;
@@ -369,6 +433,9 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
             return TRUE;
         }
 
+        if (is_rev) {
+            return fe_reject(fe, "shape", "enteriter_flags", entry_op);
+        }
         if (!hi_op || OpSIBLING(hi_op) != NULL) {
             return fe_reject(fe, "shape", "enteriter_bounds", entry_op);
         }
@@ -377,24 +444,9 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
             return FALSE;
         }
 
-        iter_op = entry_op->op_next;
-        if (!iter_op || iter_op->op_type != OP_ITER
-            || iter_op->op_targ != 0 || iter_op->op_private != 0) {
-            return FALSE;
-        }
-        and_op = iter_op->op_next;
-        if (!and_op || and_op->op_type != OP_AND) {
-            return FALSE;
-        }
-        leaveloop = and_op->op_next;
-        if (!leaveloop || leaveloop->op_type != OP_LEAVELOOP
-            || (leaveloop->op_flags & OPf_WANT) != OPf_WANT_VOID) {
-            return FALSE;
-        }
-
         fe->fn->kind       = JIT_LOOP_PATTERN_A;
         fe->fn->loop_op    = (LOOP *)entry_op;
-        fe->fn->iter_padix = entry_op->op_targ;
+        fe->fn->iter_padix = is_def ? 0 : entry_op->op_targ;
         fe->fn->exit_op    = leaveloop->op_next;
         fe->entry_op       = entry_op;
         fe->iter_op        = iter_op;
@@ -410,11 +462,13 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
             return FALSE;
         }
         {
-            I32 iv = fe_find_or_add_var(fe, entry_op->op_targ,
-                                        JIT_VAR_READ | JIT_VAR_LOOP_ITER);
+            I32 iv = is_def
+                ? fe_add_synthetic_var(fe, JIT_VAR_READ | JIT_VAR_LOOP_ITER, JT_I64)
+                : fe_find_or_add_var(fe, entry_op->op_targ, JIT_VAR_READ | JIT_VAR_LOOP_ITER);
             if (iv < 0) {
                 return FALSE;
             }
+            fe->iter_elem_var = iv;
             fe->fn->vars[iv].entry_type = JT_I64;
             fe->fn->vars[iv].loop_type  = JT_I64;
         }
@@ -422,15 +476,16 @@ fe_recognize_loop_shape(FeCtx *fe, OP *entry_op)
     }
     else if (entry_op->op_type == OP_ENTERLOOP) {
         OP *leaveloop;
-        if ((entry_op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
+        if ((entry_op->op_flags & ~(OPf_WANT | OPf_PARENS)) != 0) {
             return fe_reject(fe, "shape", "enterloop_flags", entry_op);
         }
         leaveloop = cLOOPx(entry_op)->op_lastop;
         if (!leaveloop || leaveloop->op_type != OP_LEAVELOOP
-            || (leaveloop->op_flags & OPf_WANT) != OPf_WANT_VOID) {
+            || (leaveloop->op_flags & ~(OPf_WANT | OPf_KIDS | OPf_SPECIAL | OPf_PARENS)) != 0) {
             return fe_reject(fe, "shape", "leaveloop_flags", entry_op);
         }
         fe->fn->kind       = JIT_LOOP_PATTERN_C;
+        fe->fn->want_mode  = (U8)(leaveloop->op_flags & OPf_WANT);
         fe->fn->loop_op    = (LOOP *)entry_op;
         fe->fn->iter_padix = 0;
         fe->fn->exit_op    = leaveloop->op_next;
@@ -461,6 +516,7 @@ typedef enum {
 typedef struct {
     MderefStepKind kind;
     PADOFFSET      root_padix;
+    bool           root_is_defgv;
     bool           is_const_idx;
     SV            *key_sv;
     IV             av_const_idx;
@@ -523,6 +579,14 @@ fe_decode_multideref(pTHX_ const OP *op, MderefPlan *plan)
             if (st->root_padix == 0) return FALSE;
             is_hv = TRUE;
             break;
+        case MDEREF_HV_gvsv_vivify_rv2hv_helem: {
+            SV *gsv = UNOP_AUX_item_sv(++items);
+            if (plan->num_steps != 0 || (GV *)gsv != PL_defgv) return FALSE;
+            st->kind = MSTEP_RV_HV;
+            st->root_is_defgv = TRUE;
+            is_hv = TRUE;
+            break;
+        }
         case MDEREF_HV_vivify_rv2hv_helem:
             if (plan->num_steps == 0) return FALSE;
             st->kind = MSTEP_RV_HV;
@@ -541,6 +605,13 @@ fe_decode_multideref(pTHX_ const OP *op, MderefPlan *plan)
             st->root_padix = (++items)->pad_offset;
             if (st->root_padix == 0) return FALSE;
             break;
+        case MDEREF_AV_gvsv_vivify_rv2av_aelem: {
+            SV *gsv = UNOP_AUX_item_sv(++items);
+            if (plan->num_steps != 0 || (GV *)gsv != PL_defgv) return FALSE;
+            st->kind = MSTEP_RV_AV;
+            st->root_is_defgv = TRUE;
+            break;
+        }
         case MDEREF_AV_vivify_rv2av_aelem:
             if (plan->num_steps == 0) return FALSE;
             st->kind = MSTEP_RV_AV;
@@ -709,7 +780,9 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         if ((op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO)) || op->op_targ == 0) {
             return FALSE;
         }
-        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
+        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+             || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+            && !fe->fn->iter_is_defgv
             && op->op_targ == fe->fn->iter_padix && (op->op_flags & OPf_MOD)) {
             return FALSE;
         }
@@ -717,12 +790,19 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         return fe_find_or_add_var(fe, op->op_targ, flags) >= 0;
     }
 
+    case OP_GVSV:
+        return fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
+            && !(op->op_flags & OPf_MOD)
+            && cGVOPx_gv(op) == PL_defgv;
+
     case OP_PADSV_STORE: {
         U8 flags;
         if ((op->op_private & OPpPAD_STATE) || op->op_targ == 0) {
             return FALSE;
         }
-        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
+        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+             || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+            && !fe->fn->iter_is_defgv
             && op->op_targ == fe->fn->iter_padix) {
             return FALSE;
         }
@@ -744,7 +824,14 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         }
         for (s = 0; s < plan.num_steps; s++) {
             const MderefStep *st = &plan.steps[s];
-            if (st->root_padix != 0) {
+            if (st->root_is_defgv) {
+                if (!fe->fn->iter_is_defgv
+                    || (fe->fn->kind != JIT_LOOP_PATTERN_B && fe->fn->kind != JIT_LOOP_PATTERN_LIST)
+                    || fe->iter_elem_var < 0) {
+                    return FALSE;
+                }
+            }
+            else if (st->root_padix != 0) {
                 if (st->kind == MSTEP_PAD_AV || st->kind == MSTEP_PAD_HV) {
                     I32 v = fe_find_or_add_var(fe, st->root_padix,
                                                JIT_VAR_READ | JIT_VAR_INVARIANT_SV);
@@ -949,7 +1036,8 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         return cLOGOPx(op)->op_other != NULL;
 
     case OP_ITER:
-        return (fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
+        return (fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+                || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
             && op == fe->iter_op;
 
     case OP_NEXT:
@@ -1658,6 +1746,14 @@ fe_infer_types(pTHX_ FeCtx *fe)
                 break;
             }
 
+            case OP_GVSV:
+                if (tsp < JIT_MAX_STACK_LIVE && fe->iter_elem_var >= 0) {
+                    tstk[tsp] = fe->fn->vars[fe->iter_elem_var].loop_type;
+                    lval_pad[tsp] = 0;
+                    tsp++;
+                }
+                break;
+
             case OP_MULTIDEREF:
             case OP_AELEMFAST_LEX:
                 if (tsp < JIT_MAX_STACK_LIVE) {
@@ -1978,6 +2074,9 @@ fe_snap_rebuild_kind(const FeCtx *fe, U8 block_depth)
     if (fe->fn->kind == JIT_LOOP_PATTERN_B) {
         return block_depth > 0 ? JIT_REBUILD_ARY_BLOCK : JIT_REBUILD_ARY;
     }
+    if (fe->fn->kind == JIT_LOOP_PATTERN_LIST) {
+        return block_depth > 0 ? JIT_REBUILD_LIST_BLOCK : JIT_REBUILD_LIST;
+    }
     return block_depth > 0 ? JIT_REBUILD_PLAIN_BLOCK : JIT_REBUILD_PLAIN;
 }
 
@@ -1991,18 +2090,24 @@ fe_build_snap(FeCtx *fe, OP *resume_op, COP *resume_cop, U8 block_depth,
     int s;
     (void)stacked_lval_idx;
     memset(&snap, 0, sizeof(snap));
-    snap.resume_op        = resume_op;
-    snap.resume_cop       = resume_cop;
-    snap.rebuild_loop_cx  = fe_snap_rebuild_kind(fe, block_depth);
-    snap.check_signals    = check_sig ? 1 : 0;
-    snap.deopt_reason     = check_sig ? JIT_DEOPT_SIGNAL : JIT_DEOPT_TYPE_GUARD;
-    snap.loop_cur_val_id  = JIT_VAL_NONE;
-    snap.loop_end_val_id  = JIT_VAL_NONE;
-    snap.loop_ary_val_id  = JIT_VAL_NONE;
-    snap.loop_elem_val_id = JIT_VAL_NONE;
+    snap.resume_op          = resume_op;
+    snap.resume_cop         = resume_cop;
+    snap.rebuild_loop_cx    = fe_snap_rebuild_kind(fe, block_depth);
+    snap.check_signals      = check_sig ? 1 : 0;
+    snap.loop_iter_is_defgv = fe->fn->iter_is_defgv ? 1 : 0;
+    snap.loop_is_reversed   = fe->fn->is_reversed ? 1 : 0;
+    snap.deopt_reason       = check_sig ? JIT_DEOPT_SIGNAL : JIT_DEOPT_TYPE_GUARD;
+    snap.loop_cur_val_id    = JIT_VAL_NONE;
+    snap.loop_end_val_id    = JIT_VAL_NONE;
+    snap.loop_ary_val_id    = JIT_VAL_NONE;
+    snap.loop_elem_val_id   = JIT_VAL_NONE;
 
     if (fe->fn->kind == JIT_LOOP_PATTERN_B) {
         snap.loop_ary_val_id  = fe->ary_av_val;
+        snap.loop_cur_val_id  = cur_vals[fe->ary_ix_var];
+        snap.loop_elem_val_id = cur_vals[fe->iter_elem_var];
+    }
+    else if (fe->fn->kind == JIT_LOOP_PATTERN_LIST) {
         snap.loop_cur_val_id  = cur_vals[fe->ary_ix_var];
         snap.loop_elem_val_id = cur_vals[fe->iter_elem_var];
     }
@@ -2086,8 +2191,9 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         sp++;
     }
 
-    /* Pattern B: load current array element at top of body_bb BEFORE JIR_CHECK_SIG */
-    if (fe->fn->kind == JIT_LOOP_PATTERN_B && bb_id == fe->body_bb) {
+    /* Pattern B / List: load current element at top of body_bb BEFORE JIR_CHECK_SIG */
+    if ((fe->fn->kind == JIT_LOOP_PATTERN_B || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+        && bb_id == fe->body_bb) {
         COP *iter_cop = cur_cop;
         I32 snap_iter, elem_id;
         if (!iter_cop && fe->body_start && fe->body_start->op_type == OP_NEXTSTATE) {
@@ -2096,22 +2202,27 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         snap_iter = fe_build_snap(fe, fe->iter_op, iter_cop, 0, FALSE,
                                   cur_vals, NULL, 0, -1);
         if (snap_iter < 0) return FALSE;
-        fe->fn->snaps[snap_iter].rebuild_loop_cx = JIT_REBUILD_ARY_ITER;
-        elem_id = jit_ir_emit(fe->fn, bb_id, JIR_LOAD_ITER_ELEM, JT_SV,
-                              cur_vals[fe->ary_ix_var], JIT_VAL_NONE);
+        fe->fn->snaps[snap_iter].rebuild_loop_cx =
+            (fe->fn->kind == JIT_LOOP_PATTERN_LIST) ? JIT_REBUILD_LIST_ITER : JIT_REBUILD_ARY_ITER;
+        if (fe->fn->kind == JIT_LOOP_PATTERN_LIST) {
+            elem_id = jit_ir_emit(fe->fn, bb_id, JIR_LOAD_LIST_ELEM, JT_SV,
+                                  fe->ary_base_val, cur_vals[fe->ary_ix_var]);
+        }
+        else {
+            elem_id = jit_ir_emit(fe->fn, bb_id, JIR_LOAD_ITER_ELEM, JT_SV,
+                                  cur_vals[fe->ary_ix_var], JIT_VAL_NONE);
+        }
         if (elem_id < 0) return FALSE;
         fe->fn->insns[elem_id].snap_id = snap_iter;
         cur_vals[fe->iter_elem_var] = elem_id;
     }
 
-    /* Emit top-of-loop signal check before any body mutation:
-     * Pattern A/B -> top of body_bb (after OP_ITER confirms in bounds);
-     * Pattern C   -> top of header_bb (before condition/body). */
-    if (((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
+    /* Emit top-of-loop signal check before any body mutation */
+    if (((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+          || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
          && bb_id == fe->body_bb)
         || (fe->fn->kind == JIT_LOOP_PATTERN_C && bb_id == fe->header_bb)) {
-        OP *sig_resume = (fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
-                         ? fe->body_start : fe->cond_start;
+        OP *sig_resume = (fe->fn->kind == JIT_LOOP_PATTERN_C) ? fe->cond_start : fe->body_start;
         COP *sig_cop = cur_cop;
         if (!sig_cop && fe->body_start && fe->body_start->op_type == OP_NEXTSTATE) {
             sig_cop = (COP *)fe->body_start;
@@ -2142,21 +2253,31 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         return FALSE;
                     }
                     if (fe->fn->kind == JIT_LOOP_PATTERN_A) {
-                        I32 i_idx = fe_find_var(fe, fe->fn->iter_padix);
                         I32 one, i_next;
-                        if (i_idx < 0 || cur_vals[i_idx] < 0) return FALSE;
+                        if (fe->iter_elem_var < 0 || cur_vals[fe->iter_elem_var] < 0) return FALSE;
                         one    = jit_ir_emit_const_i64(fe->fn, bb_id, 1);
                         i_next = jit_ir_emit(fe->fn, bb_id, JIR_ADD_I64_WRAP, JT_I64,
-                                             cur_vals[i_idx], one);
+                                             cur_vals[fe->iter_elem_var], one);
                         if (one < 0 || i_next < 0) return FALSE;
-                        cur_vals[i_idx] = i_next;
+                        cur_vals[fe->iter_elem_var] = i_next;
                     }
                     else if (fe->fn->kind == JIT_LOOP_PATTERN_B) {
                         I32 one, ix_next;
                         if (cur_vals[fe->ary_ix_var] < 0) return FALSE;
                         one     = jit_ir_emit_const_i64(fe->fn, bb_id, 1);
-                        ix_next = jit_ir_emit(fe->fn, bb_id, JIR_ADD_I64_WRAP, JT_I64,
-                                              cur_vals[fe->ary_ix_var], one);
+                        ix_next = jit_ir_emit(fe->fn, bb_id,
+                                              fe->fn->is_reversed ? JIR_SUB_I64_WRAP : JIR_ADD_I64_WRAP,
+                                              JT_I64, cur_vals[fe->ary_ix_var], one);
+                        if (one < 0 || ix_next < 0) return FALSE;
+                        cur_vals[fe->ary_ix_var] = ix_next;
+                    }
+                    else if (fe->fn->kind == JIT_LOOP_PATTERN_LIST) {
+                        I32 one, ix_next;
+                        if (cur_vals[fe->ary_ix_var] < 0) return FALSE;
+                        one     = jit_ir_emit_const_i64(fe->fn, bb_id, 1);
+                        ix_next = jit_ir_emit(fe->fn, bb_id,
+                                              fe->fn->is_reversed ? JIR_SUB_I64_WRAP : JIR_ADD_I64_WRAP,
+                                              JT_I64, cur_vals[fe->ary_ix_var], one);
                         if (one < 0 || ix_next < 0) return FALSE;
                         cur_vals[fe->ary_ix_var] = ix_next;
                     }
@@ -2671,6 +2792,21 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             stk[sp].is_pad_lval = (!cur_ic && (op->op_flags & OPf_MOD)) ? TRUE : FALSE;
             stk[sp].is_sv_lval  = FALSE;
             stk[sp].padix       = op->op_targ;
+            sp++;
+            op = op->op_next;
+            break;
+        }
+
+        case OP_GVSV: {
+            if (sp >= JIT_MAX_STACK_LIVE || fe->iter_elem_var < 0
+                || cur_vals[fe->iter_elem_var] < 0) {
+                return FALSE;
+            }
+            stk[sp].val_id      = cur_vals[fe->iter_elem_var];
+            stk[sp].type        = fe->fn->insns[cur_vals[fe->iter_elem_var]].type;
+            stk[sp].is_pad_lval = FALSE;
+            stk[sp].is_sv_lval  = FALSE;
+            stk[sp].padix       = 0;
             sp++;
             op = op->op_next;
             break;
@@ -3517,7 +3653,11 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 I32 container_val = JIT_VAL_NONE;
                 if (st->kind == MSTEP_RV_HV || st->kind == MSTEP_RV_AV) {
                     I32 rv_in;
-                    if (st->root_padix != 0) {
+                    if (st->root_is_defgv) {
+                        if (fe->iter_elem_var < 0 || cur_vals[fe->iter_elem_var] < 0) return FALSE;
+                        rv_in = cur_vals[fe->iter_elem_var];
+                    }
+                    else if (st->root_padix != 0) {
                         I32 rv_v = fe_find_var(fe, st->root_padix);
                         if (rv_v < 0 || cur_vals[rv_v] < 0) return FALSE;
                         rv_in = cur_vals[rv_v];
@@ -3592,7 +3732,11 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 I32 st_id;
                 if (st->kind == MSTEP_RV_HV || st->kind == MSTEP_RV_AV) {
                     I32 rv_in;
-                    if (st->root_padix != 0) {
+                    if (st->root_is_defgv) {
+                        if (fe->iter_elem_var < 0 || cur_vals[fe->iter_elem_var] < 0) return FALSE;
+                        rv_in = cur_vals[fe->iter_elem_var];
+                    }
+                    else if (st->root_padix != 0) {
                         I32 rv_v = fe_find_var(fe, st->root_padix);
                         if (rv_v < 0 || cur_vals[rv_v] < 0) return FALSE;
                         rv_in = cur_vals[rv_v];
@@ -3695,15 +3839,35 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 return FALSE;
             }
             if (fe->fn->kind == JIT_LOOP_PATTERN_A) {
-                I32 i_idx = fe_find_var(fe, fe->fn->iter_padix);
-                if (i_idx < 0 || cur_vals[i_idx] < 0) return FALSE;
+                if (fe->iter_elem_var < 0 || cur_vals[fe->iter_elem_var] < 0) return FALSE;
                 cond = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, JCMP_LE,
-                                       cur_vals[i_idx], fe->hi_val);
+                                       cur_vals[fe->iter_elem_var], fe->hi_val);
             }
             else if (fe->fn->kind == JIT_LOOP_PATTERN_B) {
                 if (cur_vals[fe->ary_ix_var] < 0) return FALSE;
-                cond = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, JCMP_LE,
-                                       cur_vals[fe->ary_ix_var], fe->ary_fill_val);
+                if (fe->fn->is_reversed) {
+                    I32 z = jit_ir_emit_const_i64(fe->fn, bb_id, 0);
+                    if (z < 0) return FALSE;
+                    cond = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, JCMP_GE,
+                                           cur_vals[fe->ary_ix_var], z);
+                }
+                else {
+                    cond = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, JCMP_LE,
+                                           cur_vals[fe->ary_ix_var], fe->ary_fill_val);
+                }
+            }
+            else if (fe->fn->kind == JIT_LOOP_PATTERN_LIST) {
+                if (cur_vals[fe->ary_ix_var] < 0) return FALSE;
+                if (fe->fn->is_reversed) {
+                    I32 z = jit_ir_emit_const_i64(fe->fn, bb_id, 0);
+                    if (z < 0) return FALSE;
+                    cond = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, JCMP_GE,
+                                           cur_vals[fe->ary_ix_var], z);
+                }
+                else {
+                    cond = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, JCMP_LT,
+                                           cur_vals[fe->ary_ix_var], fe->ary_fill_val);
+                }
             }
             else {
                 return FALSE;
@@ -3798,21 +3962,31 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             if (tgt == fe->header_bb) {
                 if (fe->num_backedges >= JIT_MAX_PREDS) return FALSE;
                 if (fe->fn->kind == JIT_LOOP_PATTERN_A) {
-                    I32 i_idx = fe_find_var(fe, fe->fn->iter_padix);
                     I32 one, i_next;
-                    if (i_idx < 0 || cur_vals[i_idx] < 0) return FALSE;
+                    if (fe->iter_elem_var < 0 || cur_vals[fe->iter_elem_var] < 0) return FALSE;
                     one    = jit_ir_emit_const_i64(fe->fn, bb_id, 1);
                     i_next = jit_ir_emit(fe->fn, bb_id, JIR_ADD_I64_WRAP, JT_I64,
-                                         cur_vals[i_idx], one);
+                                         cur_vals[fe->iter_elem_var], one);
                     if (one < 0 || i_next < 0) return FALSE;
-                    cur_vals[i_idx] = i_next;
+                    cur_vals[fe->iter_elem_var] = i_next;
                 }
                 else if (fe->fn->kind == JIT_LOOP_PATTERN_B) {
                     I32 one, ix_next;
                     if (cur_vals[fe->ary_ix_var] < 0) return FALSE;
                     one     = jit_ir_emit_const_i64(fe->fn, bb_id, 1);
-                    ix_next = jit_ir_emit(fe->fn, bb_id, JIR_ADD_I64_WRAP, JT_I64,
-                                          cur_vals[fe->ary_ix_var], one);
+                    ix_next = jit_ir_emit(fe->fn, bb_id,
+                                          fe->fn->is_reversed ? JIR_SUB_I64_WRAP : JIR_ADD_I64_WRAP,
+                                          JT_I64, cur_vals[fe->ary_ix_var], one);
+                    if (one < 0 || ix_next < 0) return FALSE;
+                    cur_vals[fe->ary_ix_var] = ix_next;
+                }
+                else if (fe->fn->kind == JIT_LOOP_PATTERN_LIST) {
+                    I32 one, ix_next;
+                    if (cur_vals[fe->ary_ix_var] < 0) return FALSE;
+                    one     = jit_ir_emit_const_i64(fe->fn, bb_id, 1);
+                    ix_next = jit_ir_emit(fe->fn, bb_id,
+                                          fe->fn->is_reversed ? JIR_SUB_I64_WRAP : JIR_ADD_I64_WRAP,
+                                          JT_I64, cur_vals[fe->ary_ix_var], one);
                     if (one < 0 || ix_next < 0) return FALSE;
                     cur_vals[fe->ary_ix_var] = ix_next;
                 }
@@ -4032,7 +4206,7 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
     fe.exit_bb  = (U16)exit_bb;
     fn->exit_bb = fe.exit_bb;
 
-    /* Emit preheader entry variables + Pattern A bounds / Pattern B array */
+    /* Emit preheader entry variables + Pattern A bounds / Pattern B array / Pattern L list */
     if (fn->kind == JIT_LOOP_PATTERN_B) {
         I32 av = jit_ir_emit(fn, fe.preheader_bb, JIR_ARY_AV, JT_AV, JIT_VAL_NONE, JIT_VAL_NONE);
         I32 ab = jit_ir_emit(fn, fe.preheader_bb, JIR_ARY_BASE, JT_VOID, JIT_VAL_NONE, JIT_VAL_NONE);
@@ -4041,6 +4215,13 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
         fe.ary_av_val   = av;
         fe.ary_base_val = ab;
         fe.ary_fill_val = af;
+    }
+    else if (fn->kind == JIT_LOOP_PATTERN_LIST) {
+        I32 lb = jit_ir_emit(fn, fe.preheader_bb, JIR_LIST_BASE, JT_VOID, JIT_VAL_NONE, JIT_VAL_NONE);
+        I32 lc = jit_ir_emit(fn, fe.preheader_bb, JIR_LIST_COUNT, JT_I64, JIT_VAL_NONE, JIT_VAL_NONE);
+        if (lb < 0 || lc < 0) return FALSE;
+        fe.ary_base_val = lb;
+        fe.ary_fill_val = lc;
     }
     for (v = 0; v < fn->num_vars; v++) {
         JitVarInfo *vi = &fn->vars[v];
@@ -4057,9 +4238,25 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
                 fe.out_vals[fe.preheader_bb][v] = lo;
             }
             else if (fn->kind == JIT_LOOP_PATTERN_B && (I32)v == fe.ary_ix_var) {
-                I32 z = jit_ir_emit_const_i64(fn, fe.preheader_bb, 0);
+                I32 z = fn->is_reversed
+                        ? fe.ary_fill_val
+                        : jit_ir_emit_const_i64(fn, fe.preheader_bb, 0);
                 if (z < 0) return FALSE;
                 fe.out_vals[fe.preheader_bb][v] = z;
+            }
+            else if (fn->kind == JIT_LOOP_PATTERN_LIST && (I32)v == fe.ary_ix_var) {
+                I32 init_ix;
+                if (fn->is_reversed) {
+                    I32 one = jit_ir_emit_const_i64(fn, fe.preheader_bb, 1);
+                    if (one < 0) return FALSE;
+                    init_ix = jit_ir_emit(fn, fe.preheader_bb, JIR_SUB_I64_WRAP, JT_I64,
+                                          fe.ary_fill_val, one);
+                }
+                else {
+                    init_ix = jit_ir_emit_const_i64(fn, fe.preheader_bb, 0);
+                }
+                if (init_ix < 0) return FALSE;
+                fe.out_vals[fe.preheader_bb][v] = init_ix;
             }
         }
         else {
@@ -4087,6 +4284,17 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
         fe.empty_exit_bb = (U16)emp_bb;
         zero_c   = jit_ir_emit_const_i64(fn, fe.preheader_bb, 0);
         cond_emp = jit_ir_emit_cmp(fn, fe.preheader_bb, JIR_CMP_I64, JCMP_LT, fe.ary_fill_val, zero_c);
+        if (zero_c < 0 || cond_emp < 0) return FALSE;
+        if (!jit_ir_emit_br(fn, fe.preheader_bb, cond_emp, fe.empty_exit_bb, fe.header_bb)) return FALSE;
+        if (!jit_ir_emit_ret_exit(fn, fe.empty_exit_bb)) return FALSE;
+    }
+    else if (fn->kind == JIT_LOOP_PATTERN_LIST) {
+        I32 emp_bb = jit_ir_new_block(fn, FALSE);
+        I32 zero_c, cond_emp;
+        if (emp_bb < 0) return FALSE;
+        fe.empty_exit_bb = (U16)emp_bb;
+        zero_c   = jit_ir_emit_const_i64(fn, fe.preheader_bb, 0);
+        cond_emp = jit_ir_emit_cmp(fn, fe.preheader_bb, JIR_CMP_I64, JCMP_LE, fe.ary_fill_val, zero_c);
         if (zero_c < 0 || cond_emp < 0) return FALSE;
         if (!jit_ir_emit_br(fn, fe.preheader_bb, cond_emp, fe.empty_exit_bb, fe.header_bb)) return FALSE;
         if (!jit_ir_emit_ret_exit(fn, fe.empty_exit_bb)) return FALSE;
@@ -4145,7 +4353,8 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
         for (v = 0; v < fn->num_vars; v++) {
             JitVarInfo *vi = &fn->vars[v];
             if (vi->flags & JIT_VAR_LOOP_LOCAL) continue;
-            if (fn->kind == JIT_LOOP_PATTERN_B && (I32)v == fe.iter_elem_var) continue;
+            if ((fn->kind == JIT_LOOP_PATTERN_B || fn->kind == JIT_LOOP_PATTERN_LIST)
+                && (I32)v == fe.iter_elem_var) continue;
             if (vi->flags & (JIT_VAR_WRITTEN | JIT_VAR_LOOP_ITER)) {
                 I32 phi = jit_ir_emit_phi(fn, fe.header_bb, vi->loop_type, (U16)(1 + n_back));
                 if (phi < 0) return FALSE;

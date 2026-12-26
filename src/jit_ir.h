@@ -25,9 +25,10 @@ typedef enum {
 } JitType;
 
 typedef enum {
-    JIT_LOOP_PATTERN_A = 1,
-    JIT_LOOP_PATTERN_C = 2,
-    JIT_LOOP_PATTERN_B = 3
+    JIT_LOOP_PATTERN_A    = 1,
+    JIT_LOOP_PATTERN_C    = 2,
+    JIT_LOOP_PATTERN_B    = 3,
+    JIT_LOOP_PATTERN_LIST = 4
 } JitLoopKind;
 
 typedef enum {
@@ -120,6 +121,11 @@ typedef enum {
     JIR_SV_APPEND_SV,
     JIR_SV_MULTICONCAT,
 
+    /* M4 list-loop ops */
+    JIR_LIST_BASE,
+    JIR_LIST_COUNT,
+    JIR_LOAD_LIST_ELEM,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -146,6 +152,8 @@ typedef struct {
     COP          *resume_cop;
     U8             rebuild_loop_cx;
     U8             check_signals;
+    U8             loop_iter_is_defgv;
+    U8             loop_is_reversed;
     JitDeoptReason deopt_reason;
     U16           num_pad_slots;
     U16           pad_var_idx[JIT_MAX_VARS];
@@ -202,6 +210,9 @@ typedef struct {
     OP          *exit_op;
     PADOFFSET    iter_padix;
     PADOFFSET    ary_padix;
+    U8           want_mode;
+    bool         is_reversed;
+    bool         iter_is_defgv;
     OP          *methstart_op;
     PADOFFSET    self_padix;
     U32          max_obj_fieldix;

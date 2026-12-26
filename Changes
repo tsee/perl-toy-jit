@@ -49,3 +49,7 @@ Revision history for Perl::JIT
     - M3.5: add string & SV fast paths (length, ord, index, eq/ne/lt/le/gt/ge,
       concat, multiconcat, writable SV pad vars, DEOPT_DEST_PAD_SV),
       t/12-m35-strings.t, and bench/kernels/c_string_ops.pl.
+    - M4: expand loop shape coverage (OPf_WANT_* return contexts, pre-declared
+      for $x, OPpITER_DEF default $_ + $_->{k}, and JIT_LOOP_PATTERN_LIST for
+      keys %h, list literals, and reverse @a / reverse lo..hi), plus
+      t/13-m4-loop-shapes.t.
