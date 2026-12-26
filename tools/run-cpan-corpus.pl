@@ -10,7 +10,7 @@ use File::Copy qw(copy);
 use File::Find qw(find);
 use File::Path qw(make_path);
 use File::Spec;
-use File::Temp qw(tempdir);
+use File::Temp qw(tempdir tempfile);
 use Getopt::Long qw(GetOptions);
 use JSON::PP ();
 use POSIX qw(:sys_wait_h setpgid);
@@ -27,6 +27,7 @@ my $manifest    = '';
 my $cache_dir   = ($ENV{XDG_CACHE_HOME} // "$ENV{HOME}/.cache") . '/perljit-cpan';
 my $installdeps = undef;
 my $max_tests   = 0;
+my $jobs        = 4;
 my $json_out    = '';
 
 GetOptions(
@@ -41,8 +42,10 @@ GetOptions(
     'cache-dir=s'   => \$cache_dir,
     'installdeps!'  => \$installdeps,
     'max-tests=i'   => \$max_tests,
+    'jobs=i'        => \$jobs,
     'json-out=s'    => \$json_out,
 ) or die "Usage: $0 [options] [<dir|tarball|dist>...]\n";
+$jobs = 1 if $jobs < 1;
 
 $jit_root = File::Spec->rel2abs($jit_root);
 die "Perl binary not executable: $perl_bin\n" unless -x $perl_bin;
@@ -100,25 +103,21 @@ sub build_clean_env (%extra) {
 
 sub run_cmd_timeout ($cmd, $cwd, $env, $timeout_sec) {
     my $t0 = [gettimeofday];
-    pipe(my $out_r, my $out_w) or die "pipe: $!";
-    pipe(my $err_r, my $err_w) or die "pipe: $!";
+    my ($out_fh, undef) = tempfile('pj-out-XXXXXX', TMPDIR => 1, UNLINK => 1);
+    my ($err_fh, undef) = tempfile('pj-err-XXXXXX', TMPDIR => 1, UNLINK => 1);
 
     my $pid = fork();
     die "fork failed: $!" unless defined $pid;
     if ($pid == 0) {
-        close $out_r;
-        close $err_r;
         setpgid(0, 0);
-        open STDOUT, '>&', $out_w or POSIX::_exit(127);
-        open STDERR, '>&', $err_w or POSIX::_exit(127);
+        open STDOUT, '>&', $out_fh or POSIX::_exit(127);
+        open STDERR, '>&', $err_fh or POSIX::_exit(127);
         chdir $cwd or POSIX::_exit(127);
         %ENV = %$env;
         { no warnings 'exec'; exec { $cmd->[0] } @$cmd; }
         POSIX::_exit(127);
     }
 
-    close $out_w;
-    close $err_w;
     setpgid($pid, $pid);
 
     my $timed_out = 0;
@@ -142,11 +141,13 @@ sub run_cmd_timeout ($cmd, $cwd, $env, $timeout_sec) {
         select(undef, undef, undef, 0.05);
     }
 
+    seek($out_fh, 0, 0);
+    seek($err_fh, 0, 0);
     local $/;
-    my $stdout = <$out_r> // '';
-    my $stderr = <$err_r> // '';
-    close $out_r;
-    close $err_r;
+    my $stdout = <$out_fh> // '';
+    my $stderr = <$err_fh> // '';
+    close $out_fh;
+    close $err_fh;
 
     return {
         exit_code => $timed_out ? -1 : ($status >> 8),
@@ -412,45 +413,86 @@ for my $item (@targets) {
     my ($stock_pass, $stock_fail, $jit_pass, $jit_fail, $regressions) = (0, 0, 0, 0, 0);
     my ($stock_s, $jit_s) = (0.0, 0.0);
     my @reg_details;
+    my $res_dir = File::Spec->catdir($tmp, 'results');
+    make_path($res_dir);
 
-    for my $t (@tests) {
-        my $s_env = build_clean_env(
-            HOME             => $home,
-            TMPDIR           => $home,
-            PERL5LIB         => join(':', $blib_arch, $blib_lib, @dlibs),
-            PERL_JIT_DISABLE => '1',
-        );
-        my $sr = run_cmd_timeout([$perl_bin, $t], $dist_dir, $s_env, $timeout);
-        $stock_s += $sr->{elapsed_s};
-        my $s_ok = (!$sr->{timed_out} && $sr->{exit_code} == 0 && $sr->{signal} == 0
-                    && $sr->{stderr} !~ $diag_re);
-        $s_ok ? $stock_pass++ : $stock_fail++;
+    my %active;
+    my $idx = 0;
+    while ($idx < @tests || %active) {
+        while ($idx < @tests && scalar(keys %active) < $jobs) {
+            my $cur_idx = $idx++;
+            my $t = $tests[$cur_idx];
+            my $pid = fork();
+            die "fork failed: $!" unless defined $pid;
+            if ($pid == 0) {
+                my $t_home = File::Spec->catdir($tmp, "home-$cur_idx");
+                make_path($t_home);
+                my $s_env = build_clean_env(
+                    HOME             => $t_home,
+                    TMPDIR           => $t_home,
+                    PERL5LIB         => join(':', $blib_arch, $blib_lib, @dlibs),
+                    PERL_JIT_DISABLE => '1',
+                );
+                my $sr = run_cmd_timeout([$perl_bin, $t], $dist_dir, $s_env, $timeout);
+                my $s_ok = (!$sr->{timed_out} && $sr->{exit_code} == 0 && $sr->{signal} == 0
+                            && $sr->{stderr} !~ $diag_re) ? 1 : 0;
 
-        my %j_extra = (
-            HOME                 => $home,
-            TMPDIR               => $home,
-            PERL5LIB             => join(':', $blib_arch, $blib_lib, @dlibs, $jit_arch, $jit_lib),
-            PERL5OPT             => '-MPerl::JIT',
-            PERL_JIT_THRESHOLD   => "$threshold",
-            PERL_JIT_MAX_CODE_MB => '32',
-        );
-        $j_extra{PERL_JIT_PROFILE_DIR} = $prof_dir if $profile;
-        my $j_env = build_clean_env(%j_extra);
-        my $jr = run_cmd_timeout([$perl_bin, $t], $dist_dir, $j_env, $timeout);
-        $jit_s += $jr->{elapsed_s};
-        my $j_ok = (!$jr->{timed_out} && $jr->{exit_code} == 0 && $jr->{signal} == 0
-                    && $jr->{stderr} !~ $diag_re);
-        $j_ok ? $jit_pass++ : $jit_fail++;
+                my %j_extra = (
+                    HOME                 => $t_home,
+                    TMPDIR               => $t_home,
+                    PERL5LIB             => join(':', $blib_arch, $blib_lib, @dlibs, $jit_arch, $jit_lib),
+                    PERL5OPT             => '-MPerl::JIT',
+                    PERL_JIT_THRESHOLD   => "$threshold",
+                    PERL_JIT_MAX_CODE_MB => '32',
+                );
+                $j_extra{PERL_JIT_PROFILE_DIR} = $prof_dir if $profile;
+                my $j_env = build_clean_env(%j_extra);
+                my $jr = run_cmd_timeout([$perl_bin, $t], $dist_dir, $j_env, $timeout);
+                my $j_ok = (!$jr->{timed_out} && $jr->{exit_code} == 0 && $jr->{signal} == 0
+                            && $jr->{stderr} !~ $diag_re) ? 1 : 0;
 
-        if ($s_ok && !$j_ok) {
+                my $rec = {
+                    test      => $t,
+                    s_ok      => $s_ok,
+                    s_s       => $sr->{elapsed_s},
+                    j_ok      => $j_ok,
+                    j_s       => $jr->{elapsed_s},
+                    exit_code => $jr->{exit_code},
+                    signal    => $jr->{signal},
+                    timed_out => $jr->{timed_out},
+                    stderr    => ($s_ok && !$j_ok) ? substr($jr->{stderr}, 0, 500) : '',
+                };
+                my $rf = File::Spec->catfile($res_dir, "res-$cur_idx.json");
+                open my $rfh, '>', $rf or POSIX::_exit(1);
+                print {$rfh} JSON::PP::encode_json($rec);
+                close $rfh;
+                POSIX::_exit(0);
+            }
+            $active{$pid} = 1;
+        }
+        my $done = waitpid(-1, 0);
+        delete $active{$done} if $done > 0;
+    }
+
+    for my $i (0 .. $#tests) {
+        my $rf = File::Spec->catfile($res_dir, "res-$i.json");
+        open my $rfh, '<', $rf or next;
+        local $/;
+        my $rec = JSON::PP::decode_json(<$rfh>);
+        close $rfh;
+        $stock_s += $rec->{s_s};
+        $jit_s   += $rec->{j_s};
+        $rec->{s_ok} ? $stock_pass++ : $stock_fail++;
+        $rec->{j_ok} ? $jit_pass++   : $jit_fail++;
+        if ($rec->{s_ok} && !$rec->{j_ok}) {
             $regressions++;
             $overall_regressions++;
             push @reg_details, {
-                test      => $t,
-                exit_code => $jr->{exit_code},
-                signal    => $jr->{signal},
-                timed_out => $jr->{timed_out},
-                stderr    => substr($jr->{stderr}, 0, 500),
+                test      => $rec->{test},
+                exit_code => $rec->{exit_code},
+                signal    => $rec->{signal},
+                timed_out => $rec->{timed_out},
+                stderr    => $rec->{stderr},
             };
         }
     }
