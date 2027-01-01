@@ -1020,6 +1020,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     fn_use_rc_guard = (fn.kind == JIT_LOOP_PATTERN_B || fn.kind == JIT_LOOP_PATTERN_LIST);
     {
         U32 iu;
+        bool has_shared_unboxed = FALSE;
         for (iu = 0; iu < fn.num_insns; iu++) {
             JitIrOp op = fn.insns[iu].op;
             if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
@@ -1036,6 +1037,27 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN
                 || op == JIR_AV_POP || op == JIR_AV_SHIFT
                 || op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
+                fn_use_rc_guard = TRUE;
+            }
+        }
+        if (!fn_use_rc_guard) {
+            for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+                const JitVarInfo *vi = &fn.vars[v_idx];
+                SV *sv;
+                if ((vi->flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_OBJECT_FIELD | JIT_VAR_INVARIANT_SV))
+                    || vi->loop_type == JT_SV) {
+                    continue;
+                }
+                if (!(vi->flags & JIT_VAR_WRITTEN) && !fn_has_mem_store) {
+                    continue;
+                }
+                sv = (vi->flags & JIT_VAR_EXTERNAL_SV) ? vi->ext_sv : PL_curpad[vi->padix];
+                if (sv && SvREFCNT(sv) > 1) {
+                    has_shared_unboxed = TRUE;
+                    break;
+                }
+            }
+            if (!has_shared_unboxed) {
                 fn_use_rc_guard = TRUE;
             }
         }
