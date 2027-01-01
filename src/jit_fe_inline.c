@@ -1839,7 +1839,8 @@ fe_lower_callee_span(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
         }
         case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
         case OP_I_LT: case OP_I_LE: case OP_I_GT: case OP_I_GE: case OP_I_EQ: case OP_I_NE: {
-            bool is_ic = (ct_op >= OP_I_LT && ct_op <= OP_I_NE);
+            bool is_ic = (ct_op == OP_I_LT || ct_op == OP_I_LE || ct_op == OP_I_GT
+                          || ct_op == OP_I_GE || ct_op == OP_I_EQ || ct_op == OP_I_NE);
             OpStackEntry lhs, rhs;
             JitCmpOp cmp;
             I32 res_id;

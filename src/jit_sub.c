@@ -2967,7 +2967,8 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
 
             case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
             case OP_I_LT: case OP_I_LE: case OP_I_GT: case OP_I_GE: case OP_I_EQ: case OP_I_NE: {
-                bool is_i_op = (t >= OP_I_EQ && t <= OP_I_GE);
+                bool is_i_op = (t == OP_I_LT || t == OP_I_LE || t == OP_I_GT
+                                || t == OP_I_GE || t == OP_I_EQ || t == OP_I_NE);
                 ir_ref lv, rv, cres;
                 JitType lt, rt;
                 if (sp < 2) { ir_free(ctx); return NULL; }
