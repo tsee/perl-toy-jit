@@ -69,7 +69,9 @@ static JitSubSlot **g_slot_buckets     = NULL;
 static size_t       g_num_slot_buckets = 0;
 static U32          g_num_slots        = 0;
 
-static JitStatefulFrame *g_stateful_frame = NULL;
+static JitStatefulFrame *g_stateful_frame   = NULL;
+static U8                g_loop_catch_throw = 0;
+static I32               g_pending_jmp_ret  = 0;
 
 static JitRejectBucket g_rejects[JIT_MAX_REJECT_BUCKETS];
 static U32             g_num_rejects = 0;
@@ -1308,6 +1310,18 @@ jit_runtime_stateful_frame_addr(void)
     return &g_stateful_frame;
 }
 
+U8 *
+jit_runtime_loop_catch_throw_addr(void)
+{
+    return &g_loop_catch_throw;
+}
+
+I32 *
+jit_runtime_pending_jmp_ret_addr(void)
+{
+    return &g_pending_jmp_ret;
+}
+
 UV
 jit_runtime_max_code_bytes(void)
 {
@@ -1442,6 +1456,10 @@ jit_stateful_push_sub_cx(pTHX_ JitStatefulFrame *f, OP *cur_op)
     PL_op = saved_op;
 }
 
+#define JIT_CLEAR_LOCAL_BAD_FLAGS \
+    (SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG | SVs_OBJECT \
+     | SVf_READONLY | SVf_PROTECT | SVf_IsCOW | SVf_FAKE | SVf_OOK)
+
 I32
 jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_locals)
 {
@@ -1453,23 +1471,30 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
     for (i = 0; i < num_locals; i++) {
         PADOFFSET pix = locals[i];
         SV *sv = (pix != 0) ? pad[pix] : NULL;
+        U32 fl;
         if (!sv) {
             continue;
         }
-        if (SvREFCNT(sv) == 1 && !SvROK(sv) && !SvMAGICAL(sv)) {
-            if (!SvOBJECT(sv) && !SvREADONLY(sv) && !(SvFLAGS(sv) & SVf_PROTECT)
-                && SvTYPE(sv) <= SVt_PVMG
-                && !SvIsCOW(sv) && !SvFAKE(sv) && !SvOOK(sv)
-                && (SvTYPE(sv) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096)) {
+        fl = SvFLAGS(sv);
+        if (LIKELY(SvREFCNT(sv) == 1 && (fl & JIT_CLEAR_LOCAL_BAD_FLAGS) == 0
+                   && (fl & SVTYPEMASK) <= SVt_PVMG)) {
+            if ((fl & (SVf_IOK | SVf_NOK | SVf_POK | SVp_IOK | SVp_NOK | SVp_POK)) == 0) {
+                SvPADSTALE_on(sv);
+            }
+            else if ((fl & SVTYPEMASK) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096) {
                 SvOK_off(sv);
                 SvPADSTALE_on(sv);
             }
             else {
-                if (SvOK(sv)) {
-                    sv_set_undef(sv);
-                }
+                sv_set_undef(sv);
                 SvPADSTALE_on(sv);
             }
+        }
+        else if (SvREFCNT(sv) == 1 && !SvROK(sv) && !SvMAGICAL(sv)) {
+            if (SvOK(sv)) {
+                sv_set_undef(sv);
+            }
+            SvPADSTALE_on(sv);
         }
         else {
             any_slow = TRUE;
@@ -1988,11 +2013,16 @@ jit_unwind_tmps_above(pTHX_ SSize_t saved_ix, bool allow_destroy)
         SSize_t k;
         for (k = saved_ix + 1; k <= PL_tmps_ix; k++) {
             SV *sv = PL_tmps_stack[k];
-            if (sv && SvROK(sv) && SvREFCNT(sv) == 1) {
-                SV *rv = SvRV(sv);
-                if (rv && SvREFCNT(rv) == 1
-                    && (SvOBJECT(rv) || SvTYPE(rv) > SVt_PVMG)) {
+            if (sv && SvREFCNT(sv) == 1) {
+                if (SvOBJECT(sv) || SvTYPE(sv) > SVt_PVMG) {
                     return;
+                }
+                if (SvROK(sv)) {
+                    SV *rv = SvRV(sv);
+                    if (rv && SvREFCNT(rv) == 1
+                        && (SvOBJECT(rv) || SvTYPE(rv) > SVt_PVMG)) {
+                        return;
+                    }
                 }
             }
         }
@@ -2641,16 +2671,22 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
     if (deopt_cop) {
         PL_curcop = deopt_cop;
     }
-    JMPENV_PUSH(jr);
-    if (jr == 0) {
-        PL_op = deopt_op;
-        CALLRUNOPS(aTHX);
-        JMPENV_POP;
-    }
-    else {
-        JMPENV_POP;
-        PL_op = saved_op;
-        return (I32)(-jr);
+    {
+        volatile U8 prev_catch = g_loop_catch_throw;
+        g_loop_catch_throw = 0;
+        JMPENV_PUSH(jr);
+        if (jr == 0) {
+            PL_op = deopt_op;
+            CALLRUNOPS(aTHX);
+            JMPENV_POP;
+            g_loop_catch_throw = prev_catch;
+        }
+        else {
+            JMPENV_POP;
+            g_loop_catch_throw = prev_catch;
+            PL_op = saved_op;
+            return (I32)(-jr);
+        }
     }
 
     PL_op     = saved_op;
@@ -2668,25 +2704,83 @@ jit_region_release_fast(pTHX_ JitRegion *reg, bool release_svs)
     jit_region_release(aTHX_ reg, release_svs);
 }
 
+static OP *
+jit_stateful_run_loop_jmpenv(pTHX_ JitRegion *lreg, I32 *out_jr)
+{
+    dJMPENV;
+    int jr = 0;
+    JitRegion * volatile v_lreg = lreg;
+    volatile U8 v_prev_catch    = g_loop_catch_throw;
+    OP * volatile next_op       = NULL;
+
+    g_loop_catch_throw = 0;
+    JMPENV_PUSH(jr);
+    if (jr == 0) {
+        next_op = v_lreg->code_fn(aTHX);
+        JMPENV_POP;
+    }
+    else {
+        JMPENV_POP;
+    }
+    g_loop_catch_throw = v_prev_catch;
+    *out_jr = (I32)jr;
+    return next_op;
+}
+
+static I32
+jit_stateful_run_loop_resume(pTHX_ JitStatefulFrame *frame, OP *next_op,
+                             OP *saved_op, COP *saved_cop, SSize_t base_sp,
+                             JitStatefulRet *ret)
+{
+    dJMPENV;
+    int jr = 0;
+    OP * volatile v_saved_op = saved_op;
+    COP * volatile v_saved_cop = saved_cop;
+    SSize_t volatile v_base_sp = base_sp;
+    JitStatefulRet * volatile v_ret = ret;
+    volatile U8 v_prev_catch = g_loop_catch_throw;
+
+    if (!frame->pushed_sub_cx) {
+        jit_stateful_push_sub_cx(aTHX_ frame, next_op);
+    }
+    g_loop_catch_throw = 0;
+    JMPENV_PUSH(jr);
+    if (jr == 0) {
+        PL_op = next_op;
+        CALLRUNOPS(aTHX);
+        JMPENV_POP;
+        g_loop_catch_throw = v_prev_catch;
+    }
+    else {
+        JMPENV_POP;
+        g_loop_catch_throw = v_prev_catch;
+        PL_op = v_saved_op;
+        return (I32)(-jr);
+    }
+    PL_op     = v_saved_op;
+    PL_curcop = v_saved_cop;
+    return jit_stateful_collect_return(aTHX_ v_base_sp, v_ret);
+}
+
 I32
 jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                       PAD *saved_comppad, SV **saved_curpad,
                       I32 saved_depth, JitStatefulRet *ret)
 {
-    dJMPENV;
-    JitRegion * volatile lreg = site->cached_reg;
-    CV * volatile cv          = site->cv;
-    OP * volatile enterloop_op = site->enterloop_op;
-    COP * volatile cur_cop    = site->cur_cop;
-    U8 bdepth                 = site->bdepth;
-    const PADOFFSET *locals   = site->locals;
-    U16 num_locals            = site->num_locals;
-    OP * volatile saved_op    = PL_op;
-    COP * volatile saved_cop  = PL_curcop;
-    SSize_t volatile base_sp  = PL_stack_sp - PL_stack_base;
-    OP * volatile next_op     = NULL;
+    JitRegion *lreg         = site->cached_reg;
+    CV *cv                  = site->cv;
+    OP *enterloop_op        = site->enterloop_op;
+    COP *cur_cop            = site->cur_cop;
+    U8 bdepth               = site->bdepth;
+    const PADOFFSET *locals = site->locals;
+    U16 num_locals          = site->num_locals;
+    OP *saved_op            = PL_op;
+    COP *saved_cop          = PL_curcop;
+    SSize_t base_sp         = PL_stack_sp - PL_stack_base;
+    OP *next_op             = NULL;
     JitStatefulFrame frame;
-    JitStatefulFrame * volatile prev_sf;
+    JitStatefulFrame *prev_sf;
+    I32 throw_jr            = 0;
 
     if (LIKELY(lreg != NULL)) {
         if (UNLIKELY(!lreg->sub_alive || !lreg->code_fn
@@ -2716,17 +2810,19 @@ jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                                       NULL, NULL, 0, NULL, 0, ret);
     }
 
-    memset(&frame, 0, sizeof(frame));
-    frame.prev                 = g_stateful_frame;
+    prev_sf                    = g_stateful_frame;
+    frame.prev                 = prev_sf;
     frame.cv                   = cv;
     frame.saved_comppad        = saved_comppad;
     frame.saved_curpad         = saved_curpad;
     frame.saved_depth          = saved_depth;
     frame.prologue_block_depth = bdepth;
+    frame.pushed_sub_cx        = 0;
     frame.want                 = ret ? ret->want : 1;
+    frame.has_ret              = 0;
+    frame.ret_sv               = NULL;
     frame.num_locals           = num_locals;
     frame.local_padix          = locals;
-    prev_sf                    = g_stateful_frame;
     g_stateful_frame           = &frame;
 
     if (cur_cop) {
@@ -2734,32 +2830,38 @@ jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
     }
     PL_op = enterloop_op;
     lreg->refcnt++;
-    {
-        int jr = 0;
-        JMPENV_PUSH(jr);
-        if (jr == 0) {
-            next_op = lreg->code_fn(aTHX);
-            JMPENV_POP;
-        }
-        else {
-            JMPENV_POP;
-            g_stateful_frame = prev_sf;
-            if (!frame.pushed_sub_cx) {
-                SV **callee_pad = PL_curpad;
-                CvDEPTH(cv) = saved_depth;
-                PL_comppad  = saved_comppad;
-                PL_curpad   = saved_curpad;
-                (void)jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals);
-            }
-            PL_op = saved_op;
-            jit_region_release_fast(aTHX_ lreg, TRUE);
-            return (I32)(-jr);
+
+    if (LIKELY(lreg->no_direct_croak)) {
+        U8 prev_catch = g_loop_catch_throw;
+        g_loop_catch_throw = 1;
+        next_op = lreg->code_fn(aTHX);
+        g_loop_catch_throw = prev_catch;
+        if (UNLIKELY(next_op == JIT_LOOP_THROW_SENTINEL)) {
+            throw_jr          = g_pending_jmp_ret;
+            g_pending_jmp_ret = 0;
         }
     }
+    else {
+        next_op = jit_stateful_run_loop_jmpenv(aTHX_ lreg, &throw_jr);
+    }
+
     g_stateful_frame = prev_sf;
+    if (UNLIKELY(throw_jr != 0)) {
+        if (!frame.pushed_sub_cx) {
+            SV **callee_pad = PL_curpad;
+            CvDEPTH(cv) = saved_depth;
+            PL_comppad  = saved_comppad;
+            PL_curpad   = saved_curpad;
+            (void)jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals);
+        }
+        PL_op = saved_op;
+        jit_region_release_fast(aTHX_ lreg, TRUE);
+        return -throw_jr;
+    }
+
     jit_region_release_fast(aTHX_ lreg, TRUE);
 
-    if (next_op == JIT_STATEFUL_RET_SENTINEL) {
+    if (LIKELY(next_op == JIT_STATEFUL_RET_SENTINEL)) {
         SV **callee_pad = PL_curpad;
         I32 cjr;
         if (ret) {
@@ -2771,32 +2873,14 @@ jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
         PL_op       = saved_op;
         PL_curcop   = saved_cop;
         cjr = jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals);
-        if (cjr != 0) {
+        if (UNLIKELY(cjr != 0)) {
             return (I32)(-cjr);
         }
         return 1;
     }
 
-    if (!frame.pushed_sub_cx) {
-        jit_stateful_push_sub_cx(aTHX_ &frame, next_op);
-    }
-    {
-        int jr = 0;
-        JMPENV_PUSH(jr);
-        if (jr == 0) {
-            PL_op = next_op;
-            CALLRUNOPS(aTHX);
-            JMPENV_POP;
-        }
-        else {
-            JMPENV_POP;
-            PL_op = saved_op;
-            return (I32)(-jr);
-        }
-    }
-    PL_op     = saved_op;
-    PL_curcop = saved_cop;
-    return jit_stateful_collect_return(aTHX_ base_sp, ret);
+    return jit_stateful_run_loop_resume(aTHX_ &frame, next_op,
+                                        saved_op, saved_cop, base_sp, ret);
 }
 
 PERL_STATIC_INLINE bool
@@ -2832,49 +2916,48 @@ jit_slot_check_site_gen(pTHX_ JitPerlCallRuntime *site, const JitSubSlot *slot)
 }
 
 static I32
-jit_slot_call_loop_wrapper(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv)
+jit_slot_call_loop_wrapper_slow(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv,
+                                OP *start_op, OP *stop_op, bool run_code_fn,
+                                PAD *saved_comppad, SV **saved_curpad,
+                                OP *saved_op, COP *saved_cop, SSize_t saved_sp,
+                                JitStatefulFrame *saved_sf)
 {
     dJMPENV;
     int jr = 0;
     JitSubSlot * volatile v_slot = slot;
     JitRegion * volatile v_reg   = lreg;
     CV * volatile v_cv           = cv;
-    PAD * volatile saved_comppad = PL_comppad;
-    SV ** volatile saved_curpad  = PL_curpad;
-    OP  * volatile saved_op      = PL_op;
-    COP * volatile saved_cop     = PL_curcop;
-    SSize_t volatile saved_sp    = PL_stack_sp - PL_stack_base;
-    JitStatefulFrame * volatile saved_sf = g_stateful_frame;
-    OP * volatile stop_op        = lreg->exit_op;
+    PAD * volatile v_comppad     = saved_comppad;
+    SV ** volatile v_curpad      = saved_curpad;
+    OP * volatile v_saved_op     = saved_op;
+    COP * volatile v_saved_cop   = saved_cop;
+    SSize_t volatile v_saved_sp  = saved_sp;
+    JitStatefulFrame * volatile v_saved_sf = saved_sf;
+    OP * volatile v_stop_op      = stop_op;
+    volatile U8 v_prev_catch     = g_loop_catch_throw;
 
-    SvREFCNT_inc_simple_void_NN((SV *)cv);
-    lreg->refcnt++;
-    g_stateful_frame = NULL;
-    v_slot->in_call  = 1;
-    CvDEPTH(v_cv)    = 1;
-    PL_comppad       = PadlistARRAY(CvPADLIST(v_cv))[1];
-    PL_curpad        = PadARRAY(PL_comppad);
-    PL_op            = v_reg->entry_op;
-
+    g_loop_catch_throw = 0;
     JMPENV_PUSH(jr);
     if (jr == 0) {
-        OP *next_op = v_reg->code_fn(aTHX);
-        if (next_op != stop_op) {
+        OP *next_op = run_code_fn ? v_reg->code_fn(aTHX) : start_op;
+        if (next_op != v_stop_op) {
             PL_op = next_op;
-            while (PL_op && PL_op != stop_op) {
+            while (PL_op && PL_op != v_stop_op) {
                 PL_op = PL_op->op_ppaddr(aTHX);
             }
         }
         JMPENV_POP;
+        g_loop_catch_throw = v_prev_catch;
     }
     else {
         JMPENV_POP;
-        CvDEPTH(v_cv)    = 0;
-        v_slot->in_call  = 0;
-        PL_comppad       = saved_comppad;
-        PL_curpad        = saved_curpad;
-        PL_op            = saved_op;
-        g_stateful_frame = saved_sf;
+        g_loop_catch_throw = v_prev_catch;
+        CvDEPTH(v_cv)      = 0;
+        v_slot->in_call    = 0;
+        PL_comppad         = v_comppad;
+        PL_curpad          = v_curpad;
+        PL_op              = v_saved_op;
+        g_stateful_frame   = v_saved_sf;
         jit_region_release_fast(aTHX_ v_reg, TRUE);
         SvREFCNT_dec_NN((SV *)v_cv);
         return (I32)jr;
@@ -2882,17 +2965,86 @@ jit_slot_call_loop_wrapper(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv)
 
     CvDEPTH(v_cv)    = 0;
     v_slot->in_call  = 0;
-    if (PL_stack_sp > PL_stack_base + saved_sp) {
-        rpp_popfree_to(PL_stack_base + saved_sp);
+    if (PL_stack_sp > PL_stack_base + v_saved_sp) {
+        rpp_popfree_to(PL_stack_base + v_saved_sp);
     }
-    PL_comppad       = saved_comppad;
-    PL_curpad        = saved_curpad;
-    PL_op            = saved_op;
-    PL_curcop        = saved_cop;
-    g_stateful_frame = saved_sf;
+    PL_comppad       = v_comppad;
+    PL_curpad        = v_curpad;
+    PL_op            = v_saved_op;
+    PL_curcop        = v_saved_cop;
+    g_stateful_frame = v_saved_sf;
     jit_region_release_fast(aTHX_ v_reg, TRUE);
     SvREFCNT_dec_NN((SV *)v_cv);
     return 0;
+}
+
+static I32
+jit_slot_call_loop_wrapper(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv)
+{
+    PAD *saved_comppad = PL_comppad;
+    SV **saved_curpad  = PL_curpad;
+    OP  *saved_op      = PL_op;
+    COP *saved_cop     = PL_curcop;
+    SSize_t saved_sp   = PL_stack_sp - PL_stack_base;
+    JitStatefulFrame *saved_sf = g_stateful_frame;
+    OP *stop_op        = lreg->exit_op;
+
+    SvREFCNT_inc_simple_void_NN((SV *)cv);
+    lreg->refcnt++;
+    g_stateful_frame = NULL;
+    slot->in_call    = 1;
+    CvDEPTH(cv)      = 1;
+    PL_comppad       = PadlistARRAY(CvPADLIST(cv))[1];
+    PL_curpad        = PadARRAY(PL_comppad);
+    PL_op            = lreg->entry_op;
+
+    if (LIKELY(lreg->no_direct_croak)) {
+        U8 prev_catch = g_loop_catch_throw;
+        OP *next_op;
+        g_loop_catch_throw = 1;
+        next_op = lreg->code_fn(aTHX);
+        g_loop_catch_throw = prev_catch;
+
+        if (LIKELY(next_op == stop_op)) {
+            CvDEPTH(cv)      = 0;
+            slot->in_call    = 0;
+            if (UNLIKELY(PL_stack_sp > PL_stack_base + saved_sp)) {
+                rpp_popfree_to(PL_stack_base + saved_sp);
+            }
+            PL_comppad       = saved_comppad;
+            PL_curpad        = saved_curpad;
+            PL_op            = saved_op;
+            PL_curcop        = saved_cop;
+            g_stateful_frame = saved_sf;
+            jit_region_release_fast(aTHX_ lreg, TRUE);
+            SvREFCNT_dec_NN((SV *)cv);
+            return 0;
+        }
+        if (next_op == JIT_LOOP_THROW_SENTINEL) {
+            I32 jr            = g_pending_jmp_ret;
+            g_pending_jmp_ret = 0;
+            CvDEPTH(cv)       = 0;
+            slot->in_call     = 0;
+            PL_comppad        = saved_comppad;
+            PL_curpad         = saved_curpad;
+            PL_op             = saved_op;
+            g_stateful_frame  = saved_sf;
+            jit_region_release_fast(aTHX_ lreg, TRUE);
+            SvREFCNT_dec_NN((SV *)cv);
+            return jr;
+        }
+        return jit_slot_call_loop_wrapper_slow(aTHX_ slot, lreg, cv,
+                                               next_op, stop_op, FALSE,
+                                               saved_comppad, saved_curpad,
+                                               saved_op, saved_cop, saved_sp,
+                                               saved_sf);
+    }
+
+    return jit_slot_call_loop_wrapper_slow(aTHX_ slot, lreg, cv,
+                                           NULL, stop_op, TRUE,
+                                           saved_comppad, saved_curpad,
+                                           saved_op, saved_cop, saved_sp,
+                                           saved_sf);
 }
 
 I32
@@ -2963,8 +3115,10 @@ jit_call_slot_0arg_tail_fallback(pTHX_ const JitPerlCallRuntime *site,
     AV * volatile push_av = (ret && ret->want == 2) ? ret->push_av : NULL;
     COP * volatile saved_cop = PL_curcop;
     JitStatefulFrame * volatile saved_sf = g_stateful_frame;
+    volatile U8 prev_catch = g_loop_catch_throw;
 
-    g_stateful_frame = NULL;
+    g_stateful_frame   = NULL;
+    g_loop_catch_throw = 0;
     if (site->call_cop) {
         PL_curcop = site->call_cop;
     }
@@ -3028,11 +3182,13 @@ jit_call_slot_0arg_tail_fallback(pTHX_ const JitPerlCallRuntime *site,
         if (ret_pinned && ret_copy) {
             SvREFCNT_dec(ret_copy);
         }
-        g_stateful_frame = saved_sf;
+        g_stateful_frame   = saved_sf;
+        g_loop_catch_throw = prev_catch;
         return (I32)(-jr);
     }
-    PL_curcop = saved_cop;
-    g_stateful_frame = saved_sf;
+    PL_curcop          = saved_cop;
+    g_stateful_frame   = saved_sf;
+    g_loop_catch_throw = prev_catch;
     if (ret) {
         ret->sv = (tail_rc == 1 && ret_copy) ? sv_2mortal(ret_copy) : &PL_sv_undef;
     }
@@ -3229,90 +3385,95 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
     if (site->call_cop) {
         PL_curcop = site->call_cop;
     }
-    ENTER;
-    SAVETMPS;
-    if (site->want_val == 2 && out_sv) {
-        SvREFCNT_inc_simple_void_NN((SV *)out_sv);
-        SAVEFREESV((SV *)out_sv);
-    }
-
-    PUSHMARK(PL_stack_sp);
-    rpp_extend((SSize_t)site->argc);
-    for (i = 0; i < site->argc; i++) {
-        iter_svs[i] = NULL;
-        if (site->arg_padix[i] != 0) {
-            SV *psv = PL_curpad[site->arg_padix[i]];
-            rpp_push_1(psv ? psv : &PL_sv_undef);
+    {
+        volatile U8 prev_catch = g_loop_catch_throw;
+        g_loop_catch_throw = 0;
+        ENTER;
+        SAVETMPS;
+        if (site->want_val == 2 && out_sv) {
+            SvREFCNT_inc_simple_void_NN((SV *)out_sv);
+            SAVEFREESV((SV *)out_sv);
         }
-        else {
-            U8 at = site->arg_types[i];
-            if (at == 4) { /* JT_SV */
-                rpp_push_1(args[i].sv ? args[i].sv : &PL_sv_undef);
+
+        PUSHMARK(PL_stack_sp);
+        rpp_extend((SSize_t)site->argc);
+        for (i = 0; i < site->argc; i++) {
+            iter_svs[i] = NULL;
+            if (site->arg_padix[i] != 0) {
+                SV *psv = PL_curpad[site->arg_padix[i]];
+                rpp_push_1(psv ? psv : &PL_sv_undef);
             }
-            else if (at == 1) { /* JT_I64 */
-                SV *msv = sv_2mortal(newSViv(args[i].iv));
-                if (site->iter_arg_mask & (U16)(1U << i)) {
-                    SvTEMP_off(msv);
-                    iter_svs[i] = msv;
+            else {
+                U8 at = site->arg_types[i];
+                if (at == 4) { /* JT_SV */
+                    rpp_push_1(args[i].sv ? args[i].sv : &PL_sv_undef);
                 }
-                rpp_push_1(msv);
-            }
-            else if (at == 2) { /* JT_F64 */
-                rpp_push_1(sv_2mortal(newSVnv(args[i].nv)));
-            }
-            else if (at == 3) { /* JT_BOOL */
-                rpp_push_1(args[i].iv ? &PL_sv_yes : &PL_sv_no);
-            }
-            else {
-                rpp_push_1(&PL_sv_undef);
+                else if (at == 1) { /* JT_I64 */
+                    SV *msv = sv_2mortal(newSViv(args[i].iv));
+                    if (site->iter_arg_mask & (U16)(1U << i)) {
+                        SvTEMP_off(msv);
+                        iter_svs[i] = msv;
+                    }
+                    rpp_push_1(msv);
+                }
+                else if (at == 2) { /* JT_F64 */
+                    rpp_push_1(sv_2mortal(newSVnv(args[i].nv)));
+                }
+                else if (at == 3) { /* JT_BOOL */
+                    rpp_push_1(args[i].iv ? &PL_sv_yes : &PL_sv_no);
+                }
+                else {
+                    rpp_push_1(&PL_sv_undef);
+                }
             }
         }
-    }
 
-    JMPENV_PUSH(jmp_ret);
-    if (jmp_ret == 0) {
-        I32 flags = ((site->want_val == 2) ? G_ARRAY
-                     : ((site->want_val == 1) ? G_SCALAR : (G_VOID | G_DISCARD)))
-                    | (site->is_method ? G_METHOD : 0);
-        I32 cnt = call_sv(site->dispatch_sv, flags);
-        if (site->want_val == 1) {
-            if (cnt > 0) {
-                SV *r = *PL_stack_sp;
-                SV *rc = newSVsv(r ? r : &PL_sv_undef);
-                SAVEFREESV(rc);
-                ret_copy = rc;
-                rpp_popfree_to(PL_stack_sp - cnt);
+        JMPENV_PUSH(jmp_ret);
+        if (jmp_ret == 0) {
+            I32 flags = ((site->want_val == 2) ? G_ARRAY
+                         : ((site->want_val == 1) ? G_SCALAR : (G_VOID | G_DISCARD)))
+                        | (site->is_method ? G_METHOD : 0);
+            I32 cnt = call_sv(site->dispatch_sv, flags);
+            if (site->want_val == 1) {
+                if (cnt > 0) {
+                    SV *r = *PL_stack_sp;
+                    SV *rc = newSVsv(r ? r : &PL_sv_undef);
+                    SAVEFREESV(rc);
+                    ret_copy = rc;
+                    rpp_popfree_to(PL_stack_sp - cnt);
+                }
+                else {
+                    SV *rc = newSV(0);
+                    SAVEFREESV(rc);
+                    ret_copy = rc;
+                }
             }
-            else {
-                SV *rc = newSV(0);
-                SAVEFREESV(rc);
-                ret_copy = rc;
+            else if (site->want_val == 2) {
+                jit_push_stack_items_to_av_unsafe(aTHX_ (AV *)out_sv, cnt);
             }
-        }
-        else if (site->want_val == 2) {
-            jit_push_stack_items_to_av_unsafe(aTHX_ (AV *)out_sv, cnt);
-        }
-        if (site->iter_arg_mask != 0) {
-            for (i = 0; i < site->argc; i++) {
-                SV *isv = iter_svs[i];
-                if (isv) {
-                    if (SvREFCNT(isv) > 1
-                        || (SvFLAGS(isv) & JIT_SV_WRITE_FLAGS_MASK) != JIT_SV_WRITE_IV_FLAGS
-                        || SvIVX(isv) != args[i].iv) {
-                        iter_mut_sv = SvREFCNT_inc_simple_NN(isv);
-                        break;
+            if (site->iter_arg_mask != 0) {
+                for (i = 0; i < site->argc; i++) {
+                    SV *isv = iter_svs[i];
+                    if (isv) {
+                        if (SvREFCNT(isv) > 1
+                            || (SvFLAGS(isv) & JIT_SV_WRITE_FLAGS_MASK) != JIT_SV_WRITE_IV_FLAGS
+                            || SvIVX(isv) != args[i].iv) {
+                            iter_mut_sv = SvREFCNT_inc_simple_NN(isv);
+                            break;
+                        }
                     }
                 }
             }
+            if (site->want_val == 1 && ret_copy) {
+                SvREFCNT_inc_simple_void_NN(ret_copy);
+                ret_pinned = TRUE;
+            }
+            FREETMPS;
+            LEAVE;
         }
-        if (site->want_val == 1 && ret_copy) {
-            SvREFCNT_inc_simple_void_NN(ret_copy);
-            ret_pinned = TRUE;
-        }
-        FREETMPS;
-        LEAVE;
+        JMPENV_POP;
+        g_loop_catch_throw = prev_catch;
     }
-    JMPENV_POP;
 
     if (jmp_ret != 0) {
         if (ret_pinned && ret_copy) {

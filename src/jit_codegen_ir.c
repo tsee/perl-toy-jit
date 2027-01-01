@@ -1436,10 +1436,34 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
 
     {
-        bool loop_sub_ok    = jit_check_loop_sub_eligible(&fn);
-        bool has_perl_calls = (fn.num_perl_call_sites > 0) ? TRUE : FALSE;
-        OP  *loop_exit      = fn.exit_op;
+        bool loop_sub_ok     = jit_check_loop_sub_eligible(&fn);
+        bool has_perl_calls  = (fn.num_perl_call_sites > 0) ? TRUE : FALSE;
+        bool no_direct_croak = (fn.kind != JIT_LOOP_PATTERN_B) ? TRUE : FALSE;
+        OP  *loop_exit       = fn.exit_op;
         char lbl[224];
+        if (no_direct_croak) {
+            U16 vi_c;
+            U32 ii_c;
+            for (vi_c = 0; vi_c < fn.num_vars; vi_c++) {
+                if ((fn.vars[vi_c].flags & JIT_VAR_LOOP_LOCAL)
+                    && fn.vars[vi_c].loop_type == JT_SV) {
+                    no_direct_croak = FALSE;
+                    break;
+                }
+            }
+            for (ii_c = 0; no_direct_croak && ii_c < fn.num_insns; ii_c++) {
+                JitIrOp opc = fn.insns[ii_c].op;
+                if (opc == JIR_DIV_I64_GUARDED || opc == JIR_MOD_I64_GUARDED
+                    || opc == JIR_DIV_F64_GUARDED || opc == JIR_BLESS
+                    || opc == JIR_ANONHASH || opc == JIR_ANONLIST
+                    || opc == JIR_HV_DELETE_CONST || opc == JIR_HV_DELETE_DYN
+                    || opc == JIR_AV_POP || opc == JIR_AV_SHIFT
+                    || opc == JIR_SV_SUBST || opc == JIR_SV_TRANS) {
+                    no_direct_croak = FALSE;
+                    break;
+                }
+            }
+        }
         snprintf(lbl, sizeof(lbl), "loop@%s:%ld",
                  jit_cop_file(PL_curcop),
                  PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
@@ -1461,9 +1485,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             return NULL;
         }
 
-        reg->code_fn        = (JitPpFn)code_fn;
-        reg->sub_alive      = 1;
-        reg->has_perl_calls = has_perl_calls ? 1 : 0;
+        reg->code_fn         = (JitPpFn)code_fn;
+        reg->sub_alive       = 1;
+        reg->has_perl_calls  = has_perl_calls ? 1 : 0;
+        reg->no_direct_croak = no_direct_croak ? 1 : 0;
         if (loop_sub_ok) {
             reg->loop_sub_eligible = 1;
             reg->exit_op           = loop_exit;

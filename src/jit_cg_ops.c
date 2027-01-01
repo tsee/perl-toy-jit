@@ -2368,11 +2368,32 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 #endif
                     }
                     else {
+                        ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv_dst, (intptr_t)JIT_OFF_SV_FLAGS));
+                        ir_ref svt = ir_AND_U32(sf, ir_CONST_U32(SVTYPEMASK));
+                        ir_ref fl_ok = ir_AND_B(
+                            ir_EQ(ir_AND_U32(sf, ir_CONST_U32(JIT_SV_WRITE_FLAGS_MASK)),
+                                  ir_CONST_U32(JIT_SV_WRITE_IV_FLAGS)),
+                            ir_OR_B(ir_EQ(svt, ir_CONST_U32(SVt_IV)),
+                                    ir_OR_B(ir_EQ(svt, ir_CONST_U32(SVt_PVIV)),
+                                            ir_EQ(svt, ir_CONST_U32(SVt_PVNV)))));
+                        ir_ref if_iv = ir_IF(fl_ok);
+                        ir_ref sp_end0, sp_end1;
+                        ir_IF_TRUE(if_iv);
+                        {
+                            ir_ref any_p = ir_LOAD_A(ir_ADD_OFFSET(sv_dst, (intptr_t)JIT_OFF_SV_ANY));
+                            ir_STORE(ir_ADD_OFFSET(any_p, (intptr_t)JIT_OFF_XPVIV_IV), vv);
+                            sp_end0 = ir_END();
+                        }
+                        ir_IF_FALSE_cold(if_iv);
+                        {
 #ifdef MULTIPLICITY
-                        ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_sv_setiv_safe), thx_ref, sv_dst, vv);
+                            ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_sv_setiv_safe), thx_ref, sv_dst, vv);
 #else
-                        ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_setiv_safe), sv_dst, vv);
+                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_setiv_safe), sv_dst, vv);
 #endif
+                            sp_end1 = ir_END();
+                        }
+                        ir_MERGE_2(sp_end0, sp_end1);
                     }
                 }
 
@@ -2420,6 +2441,14 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 #else
                     ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), iter_av);
 #endif
+                }
+                {
+                    ir_ref catch_f = ir_LOAD_U8(ir_CONST_ADDR(jit_runtime_loop_catch_throw_addr()));
+                    ir_ref if_catch = ir_IF(ir_NE(catch_f, ir_CONST_U8(0)));
+                    ir_IF_TRUE(if_catch);
+                    ir_STORE(ir_CONST_ADDR(jit_runtime_pending_jmp_ret_addr()), jmp_ret);
+                    ir_RETURN(ir_CONST_ADDR(JIT_LOOP_THROW_SENTINEL));
+                    ir_IF_FALSE(if_catch);
                 }
 #ifdef MULTIPLICITY
                 ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_rethrow_jmpenv), thx_ref, jmp_ret);

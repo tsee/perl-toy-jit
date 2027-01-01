@@ -479,17 +479,23 @@ jit_sv_can_store_sv(pTHX_ SV *dst)
 void
 jit_sv_clear_padlocal(pTHX_ SV *sv)
 {
+    U32 fl;
     if (!sv || SvREFCNT(sv) > 1) {
         return;
     }
-    if (!SvROK(sv) && !SvMAGICAL(sv) && !SvOBJECT(sv)
-        && !SvREADONLY(sv) && !(SvFLAGS(sv) & SVf_PROTECT)
-        && SvTYPE(sv) <= SVt_PVMG
-        && !SvIsCOW(sv) && !SvFAKE(sv) && !SvOOK(sv)
-        && (SvTYPE(sv) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096)) {
-        SvOK_off(sv);
-        SvPADSTALE_on(sv);
-        return;
+    fl = SvFLAGS(sv);
+    if (LIKELY((fl & (SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG | SVs_OBJECT
+                      | SVf_READONLY | SVf_PROTECT | SVf_IsCOW | SVf_FAKE | SVf_OOK)) == 0
+               && (fl & SVTYPEMASK) <= SVt_PVMG)) {
+        if ((fl & (SVf_IOK | SVf_NOK | SVf_POK | SVp_IOK | SVp_NOK | SVp_POK)) == 0) {
+            SvPADSTALE_on(sv);
+            return;
+        }
+        if ((fl & SVTYPEMASK) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096) {
+            SvOK_off(sv);
+            SvPADSTALE_on(sv);
+            return;
+        }
     }
     if (SvOK(sv) || SvROK(sv)) {
         sv_set_undef(sv);

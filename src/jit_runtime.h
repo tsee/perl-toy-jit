@@ -154,6 +154,7 @@ typedef struct JitStatefulFrame {
 } JitStatefulFrame;
 
 #define JIT_STATEFUL_RET_SENTINEL ((OP *)(uintptr_t)1)
+#define JIT_LOOP_THROW_SENTINEL   ((OP *)(uintptr_t)3)
 
 typedef enum {
     JIT_CGUARD_DIRECT = 1,
@@ -288,6 +289,7 @@ struct JitRegion {
     U8             sub_ret_type;
     U8             loop_sub_eligible;
     U8             has_perl_calls;
+    U8             no_direct_croak;
     U16                  num_stateful_locals;
     PADOFFSET           *stateful_locals;
     JitStatefulLoopSite *stateful_loop_sites;
@@ -385,6 +387,8 @@ void jit_runtime_on_opfree(pTHX_ OP *o);
 U32  jit_runtime_disabled_threads(void);
 U32 *jit_runtime_disabled_threads_addr(void);
 JitStatefulFrame **jit_runtime_stateful_frame_addr(void);
+U8  *jit_runtime_loop_catch_throw_addr(void);
+I32 *jit_runtime_pending_jmp_ret_addr(void);
 UV   jit_runtime_max_code_bytes(void);
 void jit_runtime_record_arena_alloc(size_t mapped_delta, size_t used_delta);
 U32  jit_runtime_trace_flags(void);
