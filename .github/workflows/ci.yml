@@ -1,0 +1,268 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x64:
+    name: Linux x86_64 (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: gcc + ithreads
+            multi-thread: 'true'
+            cc: gcc
+          - label: gcc + no-threads
+            multi-thread: 'false'
+            cc: gcc
+          - label: clang + ithreads
+            multi-thread: 'true'
+            cc: clang
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        if: matrix.cc == 'clang'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Set up Perl 5.44
+        uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.44'
+          multi-thread: ${{ matrix.multi-thread }}
+
+      - name: Verify Perl configuration
+        run: |
+          perl -V:version -V:archname -V:useithreads -V:ccflags
+          if [ "${{ matrix.multi-thread }}" = "true" ]; then
+            perl -MConfig -e 'die "Expected useithreads" unless $Config{useithreads}'
+          else
+            perl -MConfig -e 'die "Expected non-threaded perl" if $Config{useithreads}'
+          fi
+
+      - name: Build with strict compiler warnings
+        run: |
+          CCFLAGS="$(perl -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
+          if [ "${{ matrix.cc }}" = "clang" ]; then
+            perl Makefile.PL CC=clang LD=clang "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+            make -j4 CC=clang LD=clang "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          else
+            perl Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+            make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          fi
+
+      - name: Check load-time warnings
+        run: |
+          out="$(perl -w -Mblib -e 'require Perl::JIT' 2>&1)"
+          if [ -n "$out" ]; then
+            echo "Unexpected load-time warning: $out"
+            exit 1
+          fi
+
+      - name: Run tests (default threshold)
+        run: prove -j4 --exec "perl -Mblib" t/
+
+      - name: Run tests (PERL_JIT_THRESHOLD=1)
+        env:
+          PERL_JIT_THRESHOLD: '1'
+        run: prove -j4 --exec "perl -Mblib" t/
+
+  linux-arm64:
+    name: Linux arm64 (gcc + ithreads)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Perl 5.44
+        uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.44'
+          multi-thread: 'true'
+
+      - name: Verify Perl configuration
+        run: |
+          perl -V:version -V:archname -V:useithreads
+          perl -MConfig -e 'die "Expected useithreads" unless $Config{useithreads}'
+
+      - name: Build with strict compiler warnings
+        run: |
+          CCFLAGS="$(perl -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
+          perl Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+
+      - name: Check load-time warnings
+        run: |
+          out="$(perl -w -Mblib -e 'require Perl::JIT' 2>&1)"
+          if [ -n "$out" ]; then
+            echo "Unexpected load-time warning: $out"
+            exit 1
+          fi
+
+      - name: Run tests (default threshold)
+        run: prove -j4 --exec "perl -Mblib" t/
+
+      - name: Run tests (PERL_JIT_THRESHOLD=1)
+        env:
+          PERL_JIT_THRESHOLD: '1'
+        run: prove -j4 --exec "perl -Mblib" t/
+
+  macos-arm64:
+    name: macOS arm64 (clang + ithreads)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Perl 5.44
+        uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.44'
+          multi-thread: 'true'
+
+      - name: Verify Perl configuration
+        run: |
+          perl -V:version -V:archname -V:useithreads
+          perl -MConfig -e 'die "Expected useithreads" unless $Config{useithreads}'
+
+      - name: Build with strict compiler warnings
+        run: |
+          CCFLAGS="$(perl -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
+          perl Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+
+      - name: Check load-time warnings
+        run: |
+          out="$(perl -w -Mblib -e 'require Perl::JIT' 2>&1)"
+          if [ -n "$out" ]; then
+            echo "Unexpected load-time warning: $out"
+            exit 1
+          fi
+
+      - name: Run tests (default threshold)
+        run: prove -j4 --exec "perl -Mblib" t/
+
+      - name: Run tests (PERL_JIT_THRESHOLD=1)
+        env:
+          PERL_JIT_THRESHOLD: '1'
+        run: prove -j4 --exec "perl -Mblib" t/
+
+  linux-rc-stack-debugging:
+    name: Linux x86_64 (PERL_RC_STACK + DEBUGGING)
+    runs-on: ubuntu-latest
+    env:
+      PERL_PREFIX: ${{ github.workspace }}/../perl-5.44-rc-dbg
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Perl 5.44.0 (PERL_RC_STACK + DEBUGGING)
+        id: cache-perl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PERL_PREFIX }}
+          key: perl-5.44.0-rc-dbg-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build Perl 5.44.0 (PERL_RC_STACK + DEBUGGING)
+        if: steps.cache-perl.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/perl-build
+          cd /tmp/perl-build
+          curl -fsSL https://www.cpan.org/src/5.0/perl-5.44.0.tar.gz -o perl-5.44.0.tar.gz
+          tar xzf perl-5.44.0.tar.gz
+          cd perl-5.44.0
+          sh Configure -des \
+            -Dprefix="$PERL_PREFIX" \
+            -Dusethreads \
+            -DDEBUGGING \
+            -Accflags=-DPERL_RC_STACK \
+            -Dman1dir=none -Dman3dir=none
+          make -j4
+          make install
+          rm -rf /tmp/perl-build
+
+      - name: Build and test under PERL_RC_STACK + DEBUGGING
+        run: |
+          PERL="$PERL_PREFIX/bin/perl"
+          "$PERL" -MConfig -e 'die "Expected PERL_RC_STACK" unless $Config{ccflags} =~ /PERL_RC_STACK/'
+          CCFLAGS="$("$PERL" -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
+          "$PERL" Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          prove -j4 --exec "$PERL -Mblib" t/
+          PERL_JIT_THRESHOLD=1 prove -j4 --exec "$PERL -Mblib" t/
+
+  linux-asan:
+    name: Linux x86_64 (AddressSanitizer)
+    runs-on: ubuntu-latest
+    env:
+      PERL_PREFIX: ${{ github.workspace }}/../perl-5.44-asan
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Perl 5.44.0 (ASan)
+        id: cache-perl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PERL_PREFIX }}
+          key: perl-5.44.0-asan-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build Perl 5.44.0 (ASan)
+        if: steps.cache-perl.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/perl-build
+          cd /tmp/perl-build
+          curl -fsSL https://www.cpan.org/src/5.0/perl-5.44.0.tar.gz -o perl-5.44.0.tar.gz
+          tar xzf perl-5.44.0.tar.gz
+          cd perl-5.44.0
+          sh Configure -des \
+            -Dprefix="$PERL_PREFIX" \
+            -Dusethreads \
+            -DDEBUGGING \
+            -Accflags="-fsanitize=address -fno-omit-frame-pointer -g" \
+            -Aldflags="-fsanitize=address" \
+            -Alddlflags="-shared -fsanitize=address" \
+            -Dman1dir=none -Dman3dir=none
+          make -j4
+          make install
+          rm -rf /tmp/perl-build
+
+      - name: Build and test under ASan
+        run: |
+          PERL="$PERL_PREFIX/bin/perl"
+          CCFLAGS="$("$PERL" -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
+          "$PERL" Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          prove -j4 --exec "$PERL -Mblib" t/
+          PERL_JIT_THRESHOLD=1 prove -j4 --exec "$PERL -Mblib" t/
+
+  linux-valgrind:
+    name: Linux x86_64 (Valgrind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Valgrind
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
+      - name: Set up Perl 5.44
+        uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.44'
+          multi-thread: 'true'
+
+      - name: Build with debug symbols
+        run: |
+          CCFLAGS="$(perl -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
+          perl Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+
+      - name: Run Valgrind across full test suite
+        run: perl tools/run-valgrind.pl --perl "$(which perl)" --jobs 4
