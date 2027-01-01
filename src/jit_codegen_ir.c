@@ -949,9 +949,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 if (cg->gv) {
                     ir_ref gv_ref = ir_CONST_ADDR(cg->gv);
                     ir_ref gv_f   = ir_LOAD_U32(ir_ADD_OFFSET(gv_ref, (intptr_t)JIT_OFF_SV_FLAGS));
-                    ir_ref if_ngv = ir_IF(ir_NE(ir_AND_U32(gv_f, ir_CONST_U32(SVTYPEMASK)),
-                                                ir_CONST_U32(SVt_PVGV)));
-                    ir_ref gp, if_ngp, gp_cv, if_ncv;
+                    ir_ref if_ngv = ir_IF(ir_NE(
+                        ir_AND_U32(gv_f, ir_CONST_U32(SVTYPEMASK | SVp_POK | SVpgv_GP)),
+                        ir_CONST_U32(SVt_PVGV | SVpgv_GP)));
+                    ir_ref gp, if_ngp, gp_cvgen, if_cgen, gp_cv, if_ncv;
                     ir_IF_TRUE_cold(if_ngv);
                     ir_END_list(bail_list);
                     ir_IF_FALSE(if_ngv);
@@ -960,6 +961,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     ir_IF_TRUE_cold(if_ngp);
                     ir_END_list(bail_list);
                     ir_IF_FALSE(if_ngp);
+                    gp_cvgen = ir_LOAD_U32(ir_ADD_OFFSET(gp, (intptr_t)JIT_OFF_GP_CVGEN));
+                    if_cgen  = ir_IF(ir_NE(gp_cvgen, ir_CONST_U32(0)));
+                    ir_IF_TRUE_cold(if_cgen);
+                    ir_END_list(bail_list);
+                    ir_IF_FALSE(if_cgen);
                     gp_cv  = ir_LOAD_A(ir_ADD_OFFSET(gp, (intptr_t)JIT_OFF_GP_CV));
                     if_ncv = ir_IF(ir_NE(gp_cv, cv_ref));
                     ir_IF_TRUE_cold(if_ncv);
@@ -1134,7 +1140,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
         else {
             U32 mask = (vi->entry_type == JT_F64)
-                       ? JIT_SV_READ_NV_MASK : JIT_SV_READ_IV_MASK;
+                       ? (JIT_SV_READ_NV_MASK | SVf_POK)
+                       : (JIT_SV_READ_IV_MASK | SVf_NOK | SVf_POK);
             U32 expt = (vi->entry_type == JT_F64)
                        ? JIT_SV_READ_NV_EXPECT : JIT_SV_READ_IV_EXPECT;
             if_f = ir_IF(ir_NE(ir_AND_U32(f_sv, ir_CONST_U32(mask)), ir_CONST_U32(expt)));

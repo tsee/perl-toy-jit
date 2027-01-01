@@ -347,4 +347,54 @@ use Perl::JIT;
     is(m14_reftype(42), '', 'OP_REF returns empty string for non-ref IV');
 }
 
+# =========================================================================
+# Part 3: M14 Soundness Audit Regression Tests (P0 #1, P0 #2)
+# =========================================================================
+
+{
+    # P0 #1: Chained OP_AND/OP_OR must return actual LHS value, not JT_BOOL
+    sub m14_chain_and_or { my ($a, $b, $c) = @_; ($a && $b) || ($c == 1) }
+    sub m14_chain_or_and { my ($a, $b, $c) = @_; ($a || $b) && ($c == 1) }
+
+    my ($r1, $r2, $r3);
+    for (1 .. 70) {
+        $r1 = m14_chain_and_or('hello', 'world', 0);
+        $r2 = m14_chain_and_or(0, 'world', 1);
+        $r3 = m14_chain_or_and(0, 0, 1);
+    }
+    is($r1, 'world', 'P0 #1: ($a && $b) || ($c == 1) returns verbatim string "world"');
+    ok(!is_bool($r1), 'P0 #1: short-circuit string result is not coerced to bool');
+    ok($r2 && is_bool($r2), 'P0 #1: RHS comparison branch returns bool true');
+    is($r3, 0, 'P0 #1: ($a || $b) && ($c == 1) returns verbatim false LHS 0');
+    ok(!is_bool($r3), 'P0 #1: short-circuit numeric 0 is not coerced to bool');
+}
+
+{
+    # P0 #2: PV buffer reuse must preserve builtin::is_bool and dualvar numeric values
+    require Scalar::Util;
+    my $dv = Scalar::Util::dualvar(42, 'abc');
+    my $bt = builtin::true;
+    my $bf = builtin::false;
+
+    my $dst_bool = 'initial_pv_buffer';
+    my $dst_dv   = 'initial_pv_buffer';
+    for my $i (1 .. 70) {
+        $dst_bool = ($i % 2) ? $bt : $bf;
+        $dst_dv   = $dv;
+    }
+    ok(is_bool($dst_bool), 'P0 #2: storing builtin::bool into PV buffer preserves is_bool');
+    ok(!$dst_bool, 'P0 #2: stored builtin::false has false value');
+    is("$dst_dv", 'abc', 'P0 #2: storing dualvar preserves string slot');
+    is(0 + $dst_dv, 42, 'P0 #2: storing dualvar preserves numeric slot');
+
+    # Also test overwriting existing HV entry via sub-JIT dynamic HV store
+    my %box = (b => 'old_pv', d => 'old_pv');
+    for (1 .. 70) {
+        m14_hv_set(\%box, 'b', $bt);
+        m14_hv_set(\%box, 'd', $dv);
+    }
+    ok(is_bool($box{b}), 'P0 #2: HV overwrite preserves builtin::is_bool');
+    is(0 + $box{d}, 42, 'P0 #2: HV overwrite preserves dualvar numeric value');
+}
+
 done_testing();

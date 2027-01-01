@@ -153,6 +153,7 @@ sub_find_or_add_outer(pTHX_ SubCtx *sc, PADOFFSET padix)
     I32 idx = sub_find_var(sc, padix);
     PADNAMELIST *pnl;
     PADNAME *pn;
+    PERL_UNUSED_CONTEXT;
     if (idx >= 0) {
         return idx;
     }
@@ -1079,8 +1080,14 @@ static bool
 sub_op_is_bool_consumer(const OP *op)
 {
     if (!op) return FALSE;
-    return op->op_type == OP_AND || op->op_type == OP_OR
-           || op->op_type == OP_COND_EXPR || op->op_type == OP_NOT;
+    if (op->op_type == OP_COND_EXPR || op->op_type == OP_NOT) {
+        return TRUE;
+    }
+    if ((op->op_type == OP_AND || op->op_type == OP_OR)
+        && (op->op_flags & OPf_WANT) == OPf_WANT_VOID) {
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static bool

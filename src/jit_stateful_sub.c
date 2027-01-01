@@ -1988,6 +1988,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                         stk[sp].is_lval    = FALSE;
                         stk[sp].is_outer   = FALSE;
                         stk[sp].is_scratch = FALSE;
+                        stk[sp].is_const   = FALSE;
                         stk[sp].padix      = 0;
                         stk[sp].outer_sv   = NULL;
                         sp++;
@@ -2000,6 +2001,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                     stk[sp].is_lval    = FALSE;
                     stk[sp].is_outer   = FALSE;
                     stk[sp].is_scratch = FALSE;
+                    stk[sp].is_const   = FALSE;
                     stk[sp].padix      = 0;
                     stk[sp].outer_sv   = NULL;
                     sp++;
@@ -2074,6 +2076,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                 }
                 stk[sp - 1].is_lval    = FALSE;
                 stk[sp - 1].is_scratch = FALSE;
+                stk[sp - 1].is_const   = FALSE;
                 op = op->op_next;
                 break;
             }
@@ -2110,6 +2113,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                 stk[sp - 1].type       = JT_BOOL;
                 stk[sp - 1].is_lval    = FALSE;
                 stk[sp - 1].is_scratch = FALSE;
+                stk[sp - 1].is_const   = FALSE;
                 op = op->op_next;
                 break;
             }

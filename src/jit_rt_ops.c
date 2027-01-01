@@ -423,8 +423,8 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
     }
     if (dst != src) {
         if (SvTYPE(dst) >= SVt_PV
-            && !(SvFLAGS(dst) & (SVf_IsCOW | SVf_OOK))
-            && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK
+            && !(SvFLAGS(dst) & (SVf_IsCOW | SVf_FAKE | SVf_OOK))
+            && (SvFLAGS(src) & (SVf_POK | SVf_IOK | SVf_NOK | SVp_IOK | SVp_NOK | SVf_ROK | SVf_UTF8)) == SVf_POK
             && SvPVX(dst) != NULL
             && SvCUR(src) < SvLEN(dst)) {
             STRLEN slen = SvCUR(src);
@@ -485,7 +485,7 @@ jit_sv_clear_padlocal(pTHX_ SV *sv)
     if (!SvROK(sv) && !SvMAGICAL(sv) && !SvOBJECT(sv)
         && !SvREADONLY(sv) && !(SvFLAGS(sv) & SVf_PROTECT)
         && SvTYPE(sv) <= SVt_PVMG
-        && !SvIsCOW(sv) && !SvOOK(sv)
+        && !SvIsCOW(sv) && !SvFAKE(sv) && !SvOOK(sv)
         && (SvTYPE(sv) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096)) {
         SvOK_off(sv);
         SvPADSTALE_on(sv);
@@ -508,11 +508,11 @@ jit_sv_append_sv(pTHX_ SV *dst, SV *src)
         return FALSE;
     }
     if (dst != src
-        && (SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW | SVf_OOK)) == SVf_POK
+        && (SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW | SVf_FAKE | SVf_OOK)) == SVf_POK
         && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK) {
         STRLEN dcur = SvCUR(dst);
         STRLEN scur = SvCUR(src);
-        if (dcur + scur < SvLEN(dst)) {
+        if (dcur < SvLEN(dst) && scur < SvLEN(dst) - dcur) {
             char *dpv = SvPVX(dst);
             if (scur == 1) {
                 dpv[dcur]     = SvPVX_const(src)[0];
@@ -720,7 +720,7 @@ jit_sv_substr(pTHX_ SV *src, IV off, IV len, bool has_len, SV *targ, SV **out_sv
         take = (end <= start) ? 0 : (end - start);
     }
     if (SvTYPE(targ) >= SVt_PV
-        && !(SvFLAGS(targ) & (SVf_IsCOW | SVf_OOK))
+        && !(SvFLAGS(targ) & (SVf_IsCOW | SVf_FAKE | SVf_OOK))
         && SvPVX(targ) != NULL
         && (STRLEN)take < SvLEN(targ)) {
         char *dpv = SvPVX(targ);

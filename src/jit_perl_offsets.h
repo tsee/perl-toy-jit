@@ -32,6 +32,7 @@
 #define JIT_OFF_XPVMG_STASH   offsetof(XPVMG, xmg_stash)
 #define JIT_OFF_GV_GP         offsetof(GV, sv_u.svu_gp)
 #define JIT_OFF_GP_CV         offsetof(GP, gp_cv)
+#define JIT_OFF_GP_CVGEN      offsetof(GP, gp_cvgen)
 #define JIT_OFF_XPVCV_ROOT    offsetof(XPVCV, xcv_root_u.xcv_root)
 
 #ifdef ObjectFIELDS
@@ -81,6 +82,7 @@ STATIC_ASSERT_DECL(sizeof(((XPVOBJ *)0)->xobject_maxfield) == sizeof(SSize_t));
 #endif
 STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_cur) == 8);
 STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_len_u.xpvlenu_len) == 8);
+STATIC_ASSERT_DECL(sizeof(((GP *)0)->gp_cvgen) == 4);
 
 /* Verified SvFLAGS read & write bitmasks */
 #define JIT_SV_READ_IV_MASK   (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)
@@ -98,7 +100,7 @@ STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_len_u.xpvlenu_len) == 8);
 
 #define JIT_SV_WRITE_PV_MASK \
     (SVf_POK | SVp_POK | SVf_IOK | SVf_NOK | SVp_IOK | SVp_NOK | SVf_ROK \
-     | SVf_UTF8 | SVf_IsCOW | SVf_OOK | SVf_READONLY | SVf_PROTECT \
+     | SVf_UTF8 | SVf_IsCOW | SVf_FAKE | SVf_OOK | SVf_READONLY | SVf_PROTECT \
      | SVs_GMG | SVs_SMG | SVs_RMG | SVs_PADSTALE)
 #define JIT_SV_WRITE_PV_EXPECT (SVf_POK | SVp_POK)
 
@@ -326,9 +328,10 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
 
     /* 8b. GV / GP / CV offsets */
     cv_chk = (CV *)newSV_type(SVt_PVCV);
-    if (!PL_defgv || !isGV(PL_defgv) || !GvGP(PL_defgv)
+    if (!PL_defgv || !isGV_with_GP(PL_defgv) || !GvGP(PL_defgv)
         || (const void *)((const char *)PL_defgv + JIT_OFF_GV_GP) != (const void *)&PL_defgv->sv_u.svu_gp
         || (const void *)((const char *)GvGP(PL_defgv) + JIT_OFF_GP_CV) != (const void *)&GvGP(PL_defgv)->gp_cv
+        || (const void *)((const char *)GvGP(PL_defgv) + JIT_OFF_GP_CVGEN) != (const void *)&GvGP(PL_defgv)->gp_cvgen
         || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_ROOT) != (const void *)&CvROOT(cv_chk)) {
         err = "GV / GP / XPVCV layout mismatch";
         ok = FALSE;
@@ -347,6 +350,7 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         || JIT_C_PL_FIELD_PTR(tmps_floor) != (const void *)&PL_tmps_floor
         || JIT_C_PL_FIELD_PTR(curstack) != (const void *)&PL_curstack
         || JIT_C_PL_FIELD_PTR(curstackinfo) != (const void *)&PL_curstackinfo
+        || JIT_C_PL_FIELD_PTR(sv_no) != (const void *)&PL_sv_no
 #ifndef NO_TAINT_SUPPORT
         || JIT_C_PL_FIELD_PTR(tainting) != (const void *)&PL_tainting
 #endif
@@ -412,6 +416,7 @@ jit_verify_perl_abi_fast(pTHX_ const char **err_out)
         || JIT_C_PL_FIELD_PTR(tmps_floor) != (const void *)&PL_tmps_floor
         || JIT_C_PL_FIELD_PTR(curstack) != (const void *)&PL_curstack
         || JIT_C_PL_FIELD_PTR(curstackinfo) != (const void *)&PL_curstackinfo
+        || JIT_C_PL_FIELD_PTR(sv_no) != (const void *)&PL_sv_no
 #ifndef NO_TAINT_SUPPORT
         || JIT_C_PL_FIELD_PTR(tainting) != (const void *)&PL_tainting
 #endif

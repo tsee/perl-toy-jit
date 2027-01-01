@@ -1619,12 +1619,24 @@ fe_lower_callee_span(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
             if (v_idx >= fe->fn->num_vars) { callee_ok = FALSE; break; }
             vt = fe->fn->vars[v_idx].loop_type;
             if (vt == JT_SV) {
+                bool can_fuse_sub = FALSE;
                 if (rhs.type != JT_SV || cur_vals[v_idx] < 0) { callee_ok = FALSE; break; }
                 if (rhs.val_id >= 0
+                    && rhs.val_id == (I32)fe->fn->num_insns - 1
                     && fe->fn->insns[rhs.val_id].op == JIR_SV_SUBSTR
                     && fe->fn->insns[rhs.val_id].imm_u8 == 1
                     && fe->fn->insns[rhs.val_id].bb_id == bb_id
                     && !(fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL)) {
+                    int ci;
+                    can_fuse_sub = TRUE;
+                    for (ci = 0; ci < csp - 2; ci++) {
+                        if (cstk[ci].val_id == rhs.val_id) {
+                            can_fuse_sub = FALSE;
+                            break;
+                        }
+                    }
+                }
+                if (can_fuse_sub) {
                     JitIns *sub_ins = &fe->fn->insns[rhs.val_id];
                     sub_ins->imm_u8  = 2;
                     sub_ins->imm_ptr = (fe->fn->vars[v_idx].flags & JIT_VAR_EXTERNAL_SV)

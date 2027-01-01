@@ -448,8 +448,8 @@ jit_runtime_lookup_sub_region(pTHX_ CV *cv)
             res = e->region;
         }
         else if (!e->region->sub_self_gv
-                 || (isGV(e->region->sub_self_gv) && GvGP(e->region->sub_self_gv)
-                     && GvCV(e->region->sub_self_gv) == cv)) {
+                 || (isGV_with_GP(e->region->sub_self_gv) && GvGP(e->region->sub_self_gv)
+                     && GvCVu(e->region->sub_self_gv) == cv)) {
             e->region->sub_gen = PL_sub_generation;
             res = e->region;
         }
@@ -1402,7 +1402,7 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
         if (SvREFCNT(sv) == 1 && !SvROK(sv) && !SvMAGICAL(sv)) {
             if (!SvOBJECT(sv) && !SvREADONLY(sv) && !(SvFLAGS(sv) & SVf_PROTECT)
                 && SvTYPE(sv) <= SVt_PVMG
-                && !SvIsCOW(sv) && !SvOOK(sv)
+                && !SvIsCOW(sv) && !SvFAKE(sv) && !SvOOK(sv)
                 && (SvTYPE(sv) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096)) {
                 SvOK_off(sv);
                 SvPADSTALE_on(sv);
@@ -1853,10 +1853,10 @@ jit_check_direct_cv(pTHX_ JitCallGuard *cg)
         return FALSE;
     }
     if (cg->gv) {
-        if (!isGV(cg->gv) || !GvGP(cg->gv)) {
+        if (!isGV_with_GP(cg->gv) || !GvGP(cg->gv)) {
             return FALSE;
         }
-        if (GvGP(cg->gv)->gp_cv != cg->cv || CvROOT(cg->cv) != cg->cv_root) {
+        if (GvCVu(cg->gv) != cg->cv || CvROOT(cg->cv) != cg->cv_root) {
             return FALSE;
         }
     }
@@ -1948,7 +1948,8 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
     if (reg->sub_flags & JIT_SUB_CLONED_OK) {
         CV *cur_cv = cx->blk_sub.cv;
         if (!cur_cv || SvTYPE((SV *)cur_cv) != SVt_PVCV
-            || CvISXSUB(cur_cv) || CvLVALUE(cur_cv)
+            || CvISXSUB(cur_cv) || CvCLONE(cur_cv)
+            || CvLVALUE(cur_cv) || CvCONST(cur_cv)
             || CvROOT(cur_cv) != reg->sub_cv_root) {
             return FALSE;
         }
@@ -1959,7 +1960,7 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
             return FALSE;
         }
         if (reg->sub_self_gv) {
-            if (!isGV(reg->sub_self_gv) || !GvGP(reg->sub_self_gv)
+            if (!isGV_with_GP(reg->sub_self_gv) || !GvGP(reg->sub_self_gv)
                 || GvCVu(reg->sub_self_gv) != reg->sub_cv) {
                 return FALSE;
             }
@@ -2592,8 +2593,13 @@ jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
 
     if (LIKELY(lreg != NULL)) {
         if (UNLIKELY(!lreg->sub_alive || !lreg->code_fn
-                     || lreg->deopt_count >= JIT_MAX_ENTRY_DEOPTS
-                     || !jit_runtime_is_enabled())) {
+                     || lreg->deopt_count >= JIT_MAX_ENTRY_DEOPTS)) {
+            JitRegion *dead_reg = lreg;
+            site->cached_reg = NULL;
+            lreg = NULL;
+            jit_region_release_fast(aTHX_ dead_reg, TRUE);
+        }
+        else if (UNLIKELY(!jit_runtime_is_enabled())) {
             lreg = NULL;
         }
     }
@@ -2716,8 +2722,8 @@ jit_slot_check_site_gen(pTHX_ JitPerlCallRuntime *site, const JitSubSlot *slot)
     SV *dsv = site->dispatch_sv;
     CV *cur_cv;
     PERL_UNUSED_CONTEXT;
-    if (LIKELY(dsv && isGV(dsv) && GvGP((GV *)dsv))) {
-        cur_cv = GvGP((GV *)dsv)->gp_cv;
+    if (LIKELY(dsv && isGV_with_GP(dsv) && GvGP((GV *)dsv))) {
+        cur_cv = GvCVu((GV *)dsv);
         return (cur_cv && cur_cv == slot->callee_cv
                 && CvROOT(cur_cv) == slot->cv_root) ? TRUE : FALSE;
     }

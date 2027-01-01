@@ -2058,12 +2058,11 @@ fe_init_var_types(pTHX_ FeCtx *fe)
             }
             vi->loop_type = JT_SV;
         }
-        else if ((SvFLAGS(sv) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT
-            && !(SvFLAGS(sv) & SVf_NOK)) {
+        else if ((SvFLAGS(sv) & (JIT_SV_READ_IV_MASK | SVf_NOK | SVf_POK)) == JIT_SV_READ_IV_EXPECT) {
             vi->entry_type = JT_I64;
             vi->loop_type  = JT_I64;
         }
-        else if ((SvFLAGS(sv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
+        else if ((SvFLAGS(sv) & (JIT_SV_READ_NV_MASK | SVf_POK)) == JIT_SV_READ_NV_EXPECT) {
             vi->entry_type = JT_F64;
             vi->loop_type  = JT_F64;
         }
