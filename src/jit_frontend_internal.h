@@ -30,6 +30,14 @@ typedef struct {
     JitMethField fields[JIT_MAX_VARS];
     OP          *ops[JIT_MAX_CALLEE_OPS];
     U16          num_ops;
+    bool         is_branching;
+    bool         invert_cond;
+    OP          *cond_ops[JIT_MAX_CALLEE_OPS];
+    U16          num_cond_ops;
+    OP          *then_ops[JIT_MAX_CALLEE_OPS];
+    U16          num_then_ops;
+    OP          *else_ops[JIT_MAX_CALLEE_OPS];
+    U16          num_else_ops;
     bool         wants_f64;
     bool         returns_val;
     JitType      ret_type;
@@ -199,7 +207,7 @@ bool        fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt);
 FeInlineCall *fe_find_inline_call_by_pushmark(FeCtx *fe, const OP *op);
 FeInlineCall *fe_find_inline_call_by_entersub(FeCtx *fe, const OP *op);
 bool          fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op);
-bool          fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
+bool          fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
                                      const OpStackEntry *args, I32 cur_call_snap,
                                      OpStackEntry *out_res, bool *out_has_res);
 

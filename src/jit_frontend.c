@@ -171,6 +171,7 @@ fe_build_snap(FeCtx *fe, OP *resume_op, COP *resume_cop, U8 block_depth,
 static bool
 fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 {
+    U16 orig_bb_id = bb_id;
     OP *op = start_op;
     I32 cur_vals[JIT_MAX_VARS];
     OpStackEntry stk[JIT_MAX_STACK_LIVE];
@@ -386,7 +387,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 args[a_i] = stk[sp - ic->argc + a_i];
             }
             sp -= ic->argc;
-            if (!fe_lower_inline_callee(aTHX_ fe, bb_id, ic, args, mf.snap_id,
+            if (!fe_lower_inline_callee(aTHX_ fe, &bb_id, ic, args, mf.snap_id,
                                         &call_res, &has_res)) {
                 return FALSE;
             }
@@ -2135,7 +2136,11 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
     for (v = 0; v < JIT_MAX_VARS; v++) {
         fe->out_vals[bb_id][v] = cur_vals[v];
+        if (orig_bb_id != bb_id) {
+            fe->out_vals[orig_bb_id][v] = cur_vals[v];
+        }
     }
+    fe->block_done[orig_bb_id] = TRUE;
     fe->block_done[bb_id] = TRUE;
     return TRUE;
 }

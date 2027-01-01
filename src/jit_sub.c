@@ -1123,6 +1123,36 @@ sub_emit_rv_to_container(ir_ctx *ctx, ir_ref sv, bool is_hv)
     ir_IF_TRUE_cold(if_bad);
     ir_RETURN(ir_CONST_BOOL(0));
     ir_IF_FALSE(if_bad);
+
+    {
+        ir_ref if_obj = ir_IF(ir_NE(ir_AND_U32(rvf, ir_CONST_U32(SVs_OBJECT)), ir_CONST_U32(0)));
+        ir_ref end_obj_ok, end_not_obj;
+        ir_IF_TRUE_cold(if_obj);
+        {
+            ir_ref stash = ir_LOAD_A(ir_ADD_OFFSET(
+                ir_LOAD_A(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_ANY)),
+                (intptr_t)JIT_OFF_XPVMG_STASH));
+            ir_ref if_st = ir_IF(ir_NE(stash, ir_CONST_ADDR(NULL)));
+            ir_ref end_st_ok, end_no_st;
+            ir_IF_TRUE(if_st);
+            {
+                ir_ref stf = ir_LOAD_U32(ir_ADD_OFFSET(stash, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref if_amg = ir_IF(ir_NE(ir_AND_U32(stf, ir_CONST_U32(SVf_AMAGIC)),
+                                            ir_CONST_U32(0)));
+                ir_IF_TRUE_cold(if_amg);
+                ir_RETURN(ir_CONST_BOOL(0));
+                ir_IF_FALSE(if_amg);
+                end_st_ok = ir_END();
+            }
+            ir_IF_FALSE(if_st);
+            end_no_st = ir_END();
+            ir_MERGE_2(end_st_ok, end_no_st);
+            end_obj_ok = ir_END();
+        }
+        ir_IF_FALSE(if_obj);
+        end_not_obj = ir_END();
+        ir_MERGE_2(end_obj_ok, end_not_obj);
+    }
     return rv;
 }
 
@@ -1291,10 +1321,36 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
     ir_ref depth_ref, out_ret_ref;
     ir_ref scratch_slot, rec_ret_slot = IR_UNUSED;
     ir_ref sig_v, if_stop;
+    uint32_t dom[JIT_SUB_MAX_BLOCKS];
+    struct {
+        U16    bb_id;
+        U8     kind; /* 1=rv_hv, 2=rv_av, 3=hv_const */
+        ir_ref op1;
+        void  *key_sv;
+        ir_ref res;
+    } rcache[32];
+    U16 n_rcache = 0;
     int p_num = 1;
     I32 r_i;
     U8 a_i;
     void *inner_fn;
+
+    /* Compute dominator bitmasks over the acyclic RPO DAG */
+    memset(dom, 0, sizeof(dom));
+    dom[0] = 1U;
+    for (r_i = (I32)rpo_cnt - 1; r_i >= 0; r_i--) {
+        U16 b = rpo_rev[r_i];
+        if (b == 0) continue;
+        {
+            const SubBlock *bb = &sc->blocks[b];
+            uint32_t d = 0xFFFFFFFFU;
+            U16 p_i;
+            for (p_i = 0; p_i < bb->num_preds; p_i++) {
+                d &= dom[bb->preds[p_i]];
+            }
+            dom[b] = d | (1U << b);
+        }
+    }
 
     ir_init(ctx, JIT_SUB_IR_FLAGS, 128, 512);
     ctx->mflags   = jit_codegen_cpu_mflags();
@@ -1556,10 +1612,58 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     else {
                         rv_in = cur_sv;
                     }
-                    cont = sub_emit_rv_to_container(ctx, rv_in, is_hv);
+                    {
+                        U8 ck = is_hv ? 1 : 2;
+                        U16 ci;
+                        cont = IR_UNUSED;
+                        for (ci = 0; ci < n_rcache; ci++) {
+                            if (rcache[ci].kind == ck && rcache[ci].op1 == rv_in
+                                && (dom[b_idx] & (1U << rcache[ci].bb_id)) != 0) {
+                                cont = rcache[ci].res;
+                                break;
+                            }
+                        }
+                        if (cont == IR_UNUSED) {
+                            cont = sub_emit_rv_to_container(ctx, rv_in, is_hv);
+                            if (n_rcache < 32) {
+                                rcache[n_rcache].bb_id  = b_idx;
+                                rcache[n_rcache].kind   = ck;
+                                rcache[n_rcache].op1    = rv_in;
+                                rcache[n_rcache].key_sv = NULL;
+                                rcache[n_rcache].res    = cont;
+                                n_rcache++;
+                            }
+                        }
+                    }
                     if (is_hv) {
-                        cur_sv = sub_emit_hv_fetch_const(ctx, thx_ref, cont, st->key_sv,
-                                                         scratch_slot, is_last_exists);
+                        if (!is_last_exists) {
+                            U16 ci;
+                            cur_sv = IR_UNUSED;
+                            for (ci = 0; ci < n_rcache; ci++) {
+                                if (rcache[ci].kind == 3 && rcache[ci].op1 == cont
+                                    && rcache[ci].key_sv == (void *)st->key_sv
+                                    && (dom[b_idx] & (1U << rcache[ci].bb_id)) != 0) {
+                                    cur_sv = rcache[ci].res;
+                                    break;
+                                }
+                            }
+                            if (cur_sv == IR_UNUSED) {
+                                cur_sv = sub_emit_hv_fetch_const(ctx, thx_ref, cont, st->key_sv,
+                                                                 scratch_slot, FALSE);
+                                if (n_rcache < 32) {
+                                    rcache[n_rcache].bb_id  = b_idx;
+                                    rcache[n_rcache].kind   = 3;
+                                    rcache[n_rcache].op1    = cont;
+                                    rcache[n_rcache].key_sv = (void *)st->key_sv;
+                                    rcache[n_rcache].res    = cur_sv;
+                                    n_rcache++;
+                                }
+                            }
+                        }
+                        else {
+                            cur_sv = sub_emit_hv_fetch_const(ctx, thx_ref, cont, st->key_sv,
+                                                             scratch_slot, TRUE);
+                        }
                     }
                     else {
                         ir_ref idx_r;
