@@ -119,3 +119,9 @@ Revision history for Perl::JIT
       in both loops and sub-JIT; fix OP_UNSTACK/OP_NEXTSTATE stack reset in
       jit_frontend.c; add t/22-m10-trans-and-subst.t and
       bench/kernels/c_string_transforms.pl.
+    - M11: add direct loop-to-sub-JIT calls (JIR_CALL_SUB_JIT) bypassing
+      pp_entersub/CXt_SUB/@_/sv_mortalcopy with JitRegion refcounting,
+      inline IV/NV arg boxing, scratch-SV multi-call copy isolation, $_
+      invocant support, and OP_PADRANGE call-argument fusion; speeds up
+      c_oo_accessors 1.58x -> 10.24x and c_string_transforms 1.90x -> 6.44x;
+      add t/23-m11-direct-sub-jit-calls.t.

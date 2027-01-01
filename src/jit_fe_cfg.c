@@ -1018,19 +1018,20 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
 
     case OP_PADRANGE: {
         U8 cnt = (U8)(op->op_private & OPpPADRANGE_COUNTMASK);
-        I32 v0;
-        if ((op->op_private & OPpLVAL_INTRO) || cnt != 2 || op->op_targ == 0
-            || !op->op_next || op->op_next->op_type != OP_PUSH) {
+        if ((op->op_private & OPpLVAL_INTRO) || op->op_targ == 0) {
             return FALSE;
         }
-        v0 = fe_find_or_add_var(fe, op->op_targ, JIT_VAR_READ | JIT_VAR_INVARIANT_SV);
-        if (v0 < 0) return FALSE;
-        if (fe->fn->vars[v0].entry_type != JT_VOID && fe->fn->vars[v0].entry_type != JT_AV) {
-            return FALSE;
+        if (cnt == 2 && op->op_next && op->op_next->op_type == OP_PUSH) {
+            I32 v0 = fe_find_or_add_var(fe, op->op_targ, JIT_VAR_READ | JIT_VAR_INVARIANT_SV);
+            if (v0 < 0) return FALSE;
+            if (fe->fn->vars[v0].entry_type != JT_VOID && fe->fn->vars[v0].entry_type != JT_AV) {
+                return FALSE;
+            }
+            fe->fn->vars[v0].entry_type = JT_AV;
+            fe->fn->vars[v0].loop_type  = JT_AV;
+            return fe_find_or_add_var(fe, op->op_targ + 1, JIT_VAR_READ) >= 0;
         }
-        fe->fn->vars[v0].entry_type = JT_AV;
-        fe->fn->vars[v0].loop_type  = JT_AV;
-        return fe_find_or_add_var(fe, op->op_targ + 1, JIT_VAR_READ) >= 0;
+        return FALSE;
     }
 
     case OP_PUSH:
@@ -1431,7 +1432,8 @@ fe_find_mark_consumer(OP *pushmark_op)
     OP *scan;
     int depth = 0;
     U16 steps = 0;
-    if (!pushmark_op || pushmark_op->op_type != OP_PUSHMARK) {
+    if (!pushmark_op
+        || (pushmark_op->op_type != OP_PUSHMARK && pushmark_op->op_type != OP_PADRANGE)) {
         return NULL;
     }
     scan = pushmark_op->op_next;
@@ -1440,7 +1442,7 @@ fe_find_mark_consumer(OP *pushmark_op)
         if (t == OP_PUSHMARK) {
             depth++;
         }
-        else if (t == OP_PADRANGE && scan->op_next && scan->op_next->op_type == OP_PUSH) {
+        else if (t == OP_PADRANGE && !(scan->op_private & OPpLVAL_INTRO)) {
             depth++;
         }
         else if (t == OP_PUSH || t == OP_ENTERSUB || t == OP_RETURN) {
@@ -1502,6 +1504,31 @@ fe_try_recognize_push_av(pTHX_ FeCtx *fe, OP *pushmark_op, OP *push_op)
 }
 
 static bool
+fe_validate_padrange_call_args(FeCtx *fe, OP *op)
+{
+    U8 cnt = (U8)(op->op_private & OPpPADRANGE_COUNTMASK);
+    OP *sib;
+    U8 k;
+    if ((op->op_private & OPpLVAL_INTRO) || (op->op_flags & OPf_MOD)
+        || op->op_targ == 0 || cnt < 1 || cnt > JIT_MAX_INLINE_ARGS) {
+        return FALSE;
+    }
+    sib = OpSIBLING(op);
+    for (k = 0; k < cnt; k++) {
+        if (!sib || sib->op_type != OP_PADSV
+            || (sib->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+            || sib->op_targ != op->op_targ + k) {
+            return FALSE;
+        }
+        if (fe_find_or_add_var(fe, op->op_targ + k, JIT_VAR_READ) < 0) {
+            return FALSE;
+        }
+        sib = OpSIBLING(sib);
+    }
+    return TRUE;
+}
+
+static bool
 fe_discover_call_span(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op, int depth)
 {
     OP *c = pushmark_op;
@@ -1521,9 +1548,11 @@ fe_discover_call_span(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op, int dep
             fe->ops[fe->num_ops++] = c;
             return TRUE;
         }
-        if (c->op_type == OP_PUSHMARK) {
+        if (c->op_type == OP_PUSHMARK
+            || (c->op_type == OP_PADRANGE && !(c->op_next && c->op_next->op_type == OP_PUSH))) {
             OP *sub_cons = fe_find_mark_consumer(c);
-            if (!sub_cons || sub_cons->op_type != OP_ENTERSUB
+            if ((c->op_type == OP_PADRANGE && !fe_validate_padrange_call_args(fe, c))
+                || !sub_cons || sub_cons->op_type != OP_ENTERSUB
                 || !fe_try_recognize_inline_call(aTHX_ fe, c, sub_cons)) {
                 return fe_reject(fe, "discover", "unsupported_op", c);
             }
@@ -1669,6 +1698,19 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
         }
         if (fe->num_ops >= JIT_FE_MAX_OPS) {
             return fe_reject(fe, "discover", "max_ops", op);
+        }
+        if (op->op_type == OP_PADRANGE
+            && !(op->op_next && op->op_next->op_type == OP_PUSH)) {
+            OP *cons = fe_find_mark_consumer(op);
+            if (cons && cons->op_type == OP_ENTERSUB
+                && fe_validate_padrange_call_args(fe, op)
+                && fe_try_recognize_inline_call(aTHX_ fe, op, cons)) {
+                if (!fe_discover_call_span(aTHX_ fe, op, cons, 0)) {
+                    return FALSE;
+                }
+                op = cons->op_next;
+                continue;
+            }
         }
         if (op->op_type == OP_PUSHMARK) {
             OP *cons = fe_find_mark_consumer(op);
@@ -2140,14 +2182,28 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                 break;
 
             case OP_PADRANGE: {
-                I32 v1 = fe_find_var(fe, op->op_targ + 1);
-                if (tsp + 2 <= JIT_MAX_STACK_LIVE && v1 >= 0) {
-                    JitType vt = fe->fn->vars[v1].loop_type;
-                    tstk[tsp]     = JT_AV;
-                    lval_pad[tsp] = 0;
-                    tstk[tsp + 1]     = (vt == JT_VOID) ? JT_I64 : vt;
-                    lval_pad[tsp + 1] = 0;
-                    tsp += 2;
+                U8 cnt = (U8)(op->op_private & OPpPADRANGE_COUNTMASK);
+                if (cnt == 2 && op->op_next && op->op_next->op_type == OP_PUSH) {
+                    I32 v1 = fe_find_var(fe, op->op_targ + 1);
+                    if (tsp + 2 <= JIT_MAX_STACK_LIVE && v1 >= 0) {
+                        JitType vt = fe->fn->vars[v1].loop_type;
+                        tstk[tsp]         = JT_AV;
+                        lval_pad[tsp]     = 0;
+                        tstk[tsp + 1]     = (vt == JT_VOID) ? JT_I64 : vt;
+                        lval_pad[tsp + 1] = 0;
+                        tsp += 2;
+                    }
+                }
+                else if (tsp + (int)cnt <= JIT_MAX_STACK_LIVE) {
+                    U8 k;
+                    for (k = 0; k < cnt; k++) {
+                        I32 vk = fe_find_var(fe, op->op_targ + k);
+                        JitType vt = (vk >= 0 && fe->fn->vars[vk].loop_type != JT_VOID)
+                                     ? fe->fn->vars[vk].loop_type : JT_I64;
+                        tstk[tsp]     = vt;
+                        lval_pad[tsp] = 0;
+                        tsp++;
+                    }
                 }
                 break;
             }

@@ -694,17 +694,21 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
         return FALSE;
     }
     if (dispatch_op->op_type == OP_METHOD_NAMED) {
-        if (arg_cnt < 1 || !arg0) {
+        OP *a0 = arg0;
+        while (a0 && a0->op_type == OP_NULL && (a0->op_flags & OPf_KIDS)) {
+            a0 = cUNOPx(a0)->op_first;
+        }
+        if (arg_cnt < 1 || !a0) {
             return FALSE;
         }
-        if (arg0->op_type == OP_PADSV
-            && !(arg0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
-            && arg0->op_targ != 0) {
-            invocant_padix = arg0->op_targ;
+        if (a0->op_type == OP_PADSV
+            && !(a0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+            && a0->op_targ != 0) {
+            invocant_padix = a0->op_targ;
         }
-        else if (arg0->op_type == OP_GVSV
+        else if (a0->op_type == OP_GVSV
                  && fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
-                 && cGVOPx_gv(arg0) == PL_defgv) {
+                 && cGVOPx_gv(a0) == PL_defgv) {
             invocant_padix = 0;
         }
         else {

@@ -2011,37 +2011,73 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         }
 
         case OP_PADRANGE: {
-            I32 v0 = fe_find_var(fe, op->op_targ);
-            I32 v1 = fe_find_var(fe, op->op_targ + 1);
+            FeInlineCall *ic = fe_find_inline_call_by_pushmark(fe, op);
+            U8 cnt = (U8)(op->op_private & OPpPADRANGE_COUNTMASK);
             I32 psnap;
-            if (sp + 2 > JIT_MAX_STACK_LIVE || v0 < 0 || v1 < 0
-                || cur_vals[v0] < 0 || cur_vals[v1] < 0
-                || mark_sp >= JIT_MAX_MARK_DEPTH) {
+            if (mark_sp >= JIT_MAX_MARK_DEPTH) {
                 return FALSE;
             }
-            psnap = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
-                                  cur_vals, stk, sp, -1);
-            if (psnap < 0) return FALSE;
-            marks[mark_sp].snap_id   = psnap;
-            marks[mark_sp].stk_base  = sp;
-            marks[mark_sp].ic        = NULL;
-            marks[mark_sp].push_op   = op->op_next;
-            marks[mark_sp].return_op = NULL;
-            mark_sp++;
-            fe->open_mark_snap = marks[0].snap_id;
-            stk[sp].val_id      = cur_vals[v0];
-            stk[sp].type        = JT_AV;
-            stk[sp].is_pad_lval = FALSE;
-            stk[sp].is_sv_lval  = FALSE;
-            stk[sp].padix       = 0;
-            stk[sp + 1].val_id      = cur_vals[v1];
-            stk[sp + 1].type        = fe->fn->insns[cur_vals[v1]].type;
-            stk[sp + 1].is_pad_lval = FALSE;
-            stk[sp + 1].is_sv_lval  = FALSE;
-            stk[sp + 1].padix       = 0;
-            sp += 2;
-            op = op->op_next;
-            break;
+            if (ic) {
+                U8 k;
+                if (sp + (int)cnt > JIT_MAX_STACK_LIVE) {
+                    return FALSE;
+                }
+                psnap = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                      cur_vals, stk, sp, -1);
+                if (psnap < 0) return FALSE;
+                marks[mark_sp].snap_id   = psnap;
+                marks[mark_sp].stk_base  = sp;
+                marks[mark_sp].ic        = ic;
+                marks[mark_sp].push_op   = NULL;
+                marks[mark_sp].return_op = NULL;
+                mark_sp++;
+                fe->open_mark_snap = marks[0].snap_id;
+                for (k = 0; k < cnt; k++) {
+                    I32 vk = fe_find_var(fe, op->op_targ + k);
+                    if (vk < 0 || cur_vals[vk] < 0) {
+                        return FALSE;
+                    }
+                    stk[sp].val_id      = cur_vals[vk];
+                    stk[sp].type        = fe->fn->insns[cur_vals[vk]].type;
+                    stk[sp].is_pad_lval = FALSE;
+                    stk[sp].is_sv_lval  = FALSE;
+                    stk[sp].padix       = op->op_targ + k;
+                    sp++;
+                }
+                op = op->op_next;
+                break;
+            }
+            {
+                I32 v0 = fe_find_var(fe, op->op_targ);
+                I32 v1 = fe_find_var(fe, op->op_targ + 1);
+                if (sp + 2 > JIT_MAX_STACK_LIVE || v0 < 0 || v1 < 0
+                    || cur_vals[v0] < 0 || cur_vals[v1] < 0) {
+                    return FALSE;
+                }
+                psnap = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                      cur_vals, stk, sp, -1);
+                if (psnap < 0) return FALSE;
+                marks[mark_sp].snap_id   = psnap;
+                marks[mark_sp].stk_base  = sp;
+                marks[mark_sp].ic        = NULL;
+                marks[mark_sp].push_op   = op->op_next;
+                marks[mark_sp].return_op = NULL;
+                mark_sp++;
+                fe->open_mark_snap = marks[0].snap_id;
+                stk[sp].val_id      = cur_vals[v0];
+                stk[sp].type        = JT_AV;
+                stk[sp].is_pad_lval = FALSE;
+                stk[sp].is_sv_lval  = FALSE;
+                stk[sp].padix       = 0;
+                stk[sp + 1].val_id      = cur_vals[v1];
+                stk[sp + 1].type        = fe->fn->insns[cur_vals[v1]].type;
+                stk[sp + 1].is_pad_lval = FALSE;
+                stk[sp + 1].is_sv_lval  = FALSE;
+                stk[sp + 1].padix       = 0;
+                sp += 2;
+                op = op->op_next;
+                break;
+            }
         }
 
         case OP_PUSH: {
