@@ -100,6 +100,7 @@ typedef struct {
     U16            header_bb;
     U16            body_bb;
     U16            continue_bb;
+    U16            latch_bb;
     U16            exit_bb;
     U16            empty_exit_bb;
 
@@ -2629,6 +2630,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         cur_vals[fe->ary_ix_var] = ix_next;
                     }
                     fe->backedge_preds[fe->num_backedges++] = bb_id;
+                    tgt = fe->latch_bb;
                 }
                 else {
                     if (sp != 0) {
@@ -4525,6 +4527,16 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     fe->in_stack_bool_val[nxt_bb] = bval_out;
                 }
             }
+            if (t_bb == fe->header_bb || f_bb == fe->header_bb) {
+                if (fe->fn->kind != JIT_LOOP_PATTERN_C
+                    || (t_bb == fe->header_bb && f_bb == fe->header_bb)
+                    || fe->num_backedges >= JIT_MAX_PREDS) {
+                    return FALSE;
+                }
+                fe->backedge_preds[fe->num_backedges++] = bb_id;
+                if (t_bb == fe->header_bb) t_bb = fe->latch_bb;
+                else                       f_bb = fe->latch_bb;
+            }
             if (t_bb == fe->exit_bb || f_bb == fe->exit_bb) {
                 if (fe->num_exit_preds >= JIT_MAX_PREDS) return FALSE;
                 fe->exit_preds[fe->num_exit_preds++] = bb_id;
@@ -4571,6 +4583,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     cur_vals[fe->ary_ix_var] = ix_next;
                 }
                 fe->backedge_preds[fe->num_backedges++] = bb_id;
+                tgt = fe->latch_bb;
             }
             else {
                 fe->in_cop[tgt]    = cur_cop;
@@ -4909,12 +4922,14 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
         }
     }
 
-    /* Pre-count backedges to header_bb from reachable blocks */
+    /* Pre-count backedges to header_bb from reachable blocks; allocate latch_bb if > 1 */
     {
         U16 b;
         U16 n_back = 0;
         for (b = 0; b < fe.num_bmap; b++) {
-            OP *op = fe.bmap[b].leader_op;
+            OP *op;
+            if (!vis[fe.bmap[b].bb_id]) continue;
+            op = fe.bmap[b].leader_op;
             while (op) {
                 if (op != fe.bmap[b].leader_op && fe_find_bmap(&fe, op) >= 0) {
                     if (op == fe.cond_start) n_back++;
@@ -4927,12 +4942,24 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
                     if (fe.continue_op == fe.cond_start) n_back++;
                     break;
                 }
-                if (op->op_type == OP_ITER || op->op_type == OP_AND
-                    || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
+                if (op->op_type == OP_ITER) {
+                    break;
+                }
+                if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
+                    if (cLOGOPx(op)->op_other == fe.cond_start) n_back++;
+                    if (op->op_next == fe.cond_start) n_back++;
                     break;
                 }
                 op = op->op_next;
             }
+        }
+        if (n_back > 1) {
+            I32 lbb = jit_ir_new_block(fn, FALSE);
+            if (lbb < 0) return fe_reject(&fe, "cfg", "cfg_limit", entry_op);
+            fe.latch_bb = (U16)lbb;
+        }
+        else {
+            fe.latch_bb = fe.header_bb;
         }
         for (v = 0; v < fn->num_vars; v++) {
             JitVarInfo *vi = &fn->vars[v];
@@ -4940,7 +4967,7 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
             if ((fn->kind == JIT_LOOP_PATTERN_B || fn->kind == JIT_LOOP_PATTERN_LIST)
                 && (I32)v == fe.iter_elem_var) continue;
             if (vi->flags & (JIT_VAR_WRITTEN | JIT_VAR_LOOP_ITER)) {
-                I32 phi = jit_ir_emit_phi(fn, fe.header_bb, vi->loop_type, (U16)(1 + n_back));
+                I32 phi = jit_ir_emit_phi(fn, fe.header_bb, vi->loop_type, 2);
                 if (phi < 0) return FALSE;
                 jit_ir_phi_set_arg(fn, phi, 0, fe.preheader_bb, fe.out_vals[fe.preheader_bb][v]);
                 fe.header_phis[v] = phi;
@@ -5030,18 +5057,50 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
         }
     }
 
-    /* Patch header_bb backedge PHI inputs */
-    for (v = 0; v < fn->num_vars; v++) {
-        if (fe.header_phis[v] >= 0) {
-            U16 be;
-            I32 phi = fe.header_phis[v];
-            if (fn->insns[phi].phi_count != (U16)(1 + fe.num_backedges)) {
-                return FALSE;
+    /* Patch header_bb backedge PHI inputs (via latch_bb when multi-backedge) */
+    if (fe.num_backedges == 0) {
+        return fe_reject(&fe, "lower", "no_backedge", entry_op);
+    }
+    if (fe.latch_bb != fe.header_bb) {
+        for (v = 0; v < fn->num_vars; v++) {
+            if (fe.header_phis[v] >= 0) {
+                I32 first = fe.out_vals[fe.backedge_preds[0]][v];
+                bool same = TRUE;
+                U16 be;
+                I32 latch_val;
+                for (be = 1; be < fe.num_backedges; be++) {
+                    if (fe.out_vals[fe.backedge_preds[be]][v] != first) {
+                        same = FALSE;
+                        break;
+                    }
+                }
+                if (same) {
+                    latch_val = first;
+                }
+                else {
+                    latch_val = jit_ir_emit_phi(fn, fe.latch_bb, fn->vars[v].loop_type,
+                                                fe.num_backedges);
+                    if (latch_val < 0) return FALSE;
+                    for (be = 0; be < fe.num_backedges; be++) {
+                        U16 pbb = fe.backedge_preds[be];
+                        jit_ir_phi_set_arg(fn, latch_val, be, pbb, fe.out_vals[pbb][v]);
+                    }
+                }
+                jit_ir_phi_set_arg(fn, fe.header_phis[v], 1, fe.latch_bb, latch_val);
             }
-            for (be = 0; be < fe.num_backedges; be++) {
-                U16 pbb = fe.backedge_preds[be];
-                I32 val = fe.out_vals[pbb][v];
-                jit_ir_phi_set_arg(fn, phi, (U16)(1 + be), pbb, val);
+        }
+        if (!jit_ir_emit_jmp(fn, fe.latch_bb, fe.header_bb)) {
+            return fe_reject(&fe, "lower", "latch_jmp_failed", entry_op);
+        }
+    }
+    else {
+        if (fe.num_backedges != 1) {
+            return fe_reject(&fe, "lower", "backedge_count_mismatch", entry_op);
+        }
+        for (v = 0; v < fn->num_vars; v++) {
+            if (fe.header_phis[v] >= 0) {
+                U16 pbb = fe.backedge_preds[0];
+                jit_ir_phi_set_arg(fn, fe.header_phis[v], 1, pbb, fe.out_vals[pbb][v]);
             }
         }
     }
