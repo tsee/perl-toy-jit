@@ -105,6 +105,13 @@ struct JitRegion {
     DeoptSlot     *slots_buf;
     JitCallGuard  *call_guards;
     U16            num_call_guards;
+    CV            *sub_cv;
+    GV            *sub_self_gv;
+    U32            sub_gen;
+    U8             sub_argc;
+    U8             sub_param_types[4];
+    U8             sub_ret_type;
+    void          *sub_inner_fn;
 };
 
 typedef enum {
@@ -228,6 +235,10 @@ bool jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists);
 bool jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av);
 bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);
 bool jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av);
+bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args, IV *out_depth_rem);
+OP  *jit_sub_return_iv(pTHX_ IV val);
+OP  *jit_sub_return_nv(pTHX_ NV val);
+OP  *jit_sub_return_sv(pTHX_ SV *val);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 

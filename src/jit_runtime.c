@@ -410,6 +410,17 @@ jit_rpeep_cb(pTHX_ OP *o)
             if (cur->op_type == OP_ENTERITER || cur->op_type == OP_ENTERLOOP) {
                 jit_table_register_candidate(aTHX_ cur);
             }
+            else if (cur == o || (o->op_type == OP_NEXTSTATE && cur == o->op_next)) {
+                if (cur->op_type == OP_MULTIPARAM) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
+                else if (cur->op_type == OP_PADRANGE
+                         && (cur->op_flags & OPf_SPECIAL)
+                         && (cur->op_private & OPpLVAL_INTRO)
+                         && cur->op_next && cur->op_next->op_type == OP_AASSIGN) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
+            }
         }
     }
 
@@ -423,6 +434,7 @@ jit_opfree_cb(pTHX_ OP *o)
 {
     if (g_abi_ok
         && (o->op_type == OP_ENTERITER || o->op_type == OP_ENTERLOOP
+            || o->op_type == OP_MULTIPARAM || o->op_type == OP_PADRANGE
             || o->op_type == OP_NULL)) {
         jit_table_evict_op(aTHX_ o);
     }
@@ -1776,4 +1788,139 @@ jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av)
     }
     av_push(av, newSVsv(val));
     return TRUE;
+}
+
+bool
+jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args, IV *out_depth_rem)
+{
+    PERL_CONTEXT *cx;
+    AV *av;
+    U8 i;
+    I32 depth;
+
+    if (!reg || !out_args || !out_depth_rem || cxstack_ix < 0) {
+        return FALSE;
+    }
+    cx = CX_CUR();
+    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || CxLVAL(cx) || !CxHASARGS(cx)
+        || cx->blk_sub.cv != reg->sub_cv) {
+        return FALSE;
+    }
+    if (reg->sub_self_gv) {
+        if (PL_sub_generation != reg->sub_gen
+            || GvCV(reg->sub_self_gv) != reg->sub_cv) {
+            return FALSE;
+        }
+    }
+    depth = CvDEPTH(reg->sub_cv);
+    if (depth < 1 || depth >= 95) {
+        return FALSE;
+    }
+    *out_depth_rem = (IV)(95 - depth);
+
+    av = GvAV(PL_defgv);
+    if (!av
+        || (SvFLAGS(av) & (SVTYPEMASK | SVs_GMG | SVs_SMG | SVs_RMG | SVf_AMAGIC)) != SVt_PVAV
+        || AvFILLp(av) + 1 != (SSize_t)reg->sub_argc || !AvARRAY(av)) {
+        return FALSE;
+    }
+    for (i = 0; i < reg->sub_argc; i++) {
+        SV *arg = AvARRAY(av)[i];
+        U8 pt = reg->sub_param_types[i];
+        if (!arg || SvGMAGICAL(arg)) {
+            return FALSE;
+        }
+        if (pt == 1) { /* JT_I64 */
+            if ((SvFLAGS(arg) & JIT_SV_READ_IV_MASK) != JIT_SV_READ_IV_EXPECT
+                || (SvFLAGS(arg) & SVf_NOK)) {
+                return FALSE;
+            }
+            out_args[i].iv = SvIVX(arg);
+        }
+        else if (pt == 2) { /* JT_F64 */
+            if ((SvFLAGS(arg) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
+                out_args[i].nv = SvNVX(arg);
+            }
+            else if ((SvFLAGS(arg) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT) {
+                out_args[i].nv = (NV)SvIVX(arg);
+            }
+            else {
+                return FALSE;
+            }
+        }
+        else { /* JT_SV */
+            out_args[i].sv = arg;
+        }
+    }
+    return TRUE;
+}
+
+OP *
+jit_sub_return_iv(pTHX_ IV val)
+{
+    PERL_CONTEXT *cx = CX_CUR();
+    U8 gimme = cx->blk_gimme;
+    OP *retop = cx->blk_sub.retop;
+    SV **newsp = PL_stack_base + cx->blk_oldsp;
+
+    if (PL_savestack_ix > cx->blk_oldsaveix) {
+        LEAVE_SCOPE(cx->blk_oldsaveix);
+    }
+    cx_popsub(cx);
+    cx_popblock(cx);
+    cxstack_ix--;
+    rpp_popfree_to(newsp);
+    if (gimme != G_VOID) {
+        rpp_extend(1);
+        rpp_push_1(sv_2mortal(newSViv(val)));
+    }
+    return retop;
+}
+
+OP *
+jit_sub_return_nv(pTHX_ NV val)
+{
+    PERL_CONTEXT *cx = CX_CUR();
+    U8 gimme = cx->blk_gimme;
+    OP *retop = cx->blk_sub.retop;
+    SV **newsp = PL_stack_base + cx->blk_oldsp;
+
+    if (PL_savestack_ix > cx->blk_oldsaveix) {
+        LEAVE_SCOPE(cx->blk_oldsaveix);
+    }
+    cx_popsub(cx);
+    cx_popblock(cx);
+    cxstack_ix--;
+    rpp_popfree_to(newsp);
+    if (gimme != G_VOID) {
+        rpp_extend(1);
+        rpp_push_1(sv_2mortal(newSVnv(val)));
+    }
+    return retop;
+}
+
+OP *
+jit_sub_return_sv(pTHX_ SV *val)
+{
+    PERL_CONTEXT *cx = CX_CUR();
+    U8 gimme = cx->blk_gimme;
+    OP *retop = cx->blk_sub.retop;
+    SV **newsp = PL_stack_base + cx->blk_oldsp;
+    SV *copy = NULL;
+
+    if (gimme != G_VOID) {
+        copy = newSVsv(val ? val : &PL_sv_undef);
+    }
+    if (PL_savestack_ix > cx->blk_oldsaveix) {
+        LEAVE_SCOPE(cx->blk_oldsaveix);
+    }
+    cx_popsub(cx);
+    cx_popblock(cx);
+    cxstack_ix--;
+    rpp_popfree_to(newsp);
+    if (gimme != G_VOID) {
+        rpp_extend(1);
+        rpp_push_1(sv_2mortal(copy));
+    }
+    return retop;
 }

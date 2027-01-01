@@ -5,6 +5,8 @@
 #include "perl.h"
 #include "jit_runtime.h"
 
+struct _ir_ctx;
+
 typedef void (*JitKernel0AFn)(
 #ifdef MULTIPLICITY
     pTHX_
@@ -13,5 +15,7 @@ typedef void (*JitKernel0AFn)(
 );
 
 JitKernel0AFn jit_get_kernel_0a(void);
+void         *jit_codegen_emit_ir(struct _ir_ctx *ctx);
+uint32_t      jit_codegen_cpu_mflags(void);
 
 #endif /* PERL_JIT_CODEGEN_IR_H */

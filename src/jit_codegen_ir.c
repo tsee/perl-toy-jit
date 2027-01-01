@@ -11,6 +11,7 @@
 #include "jit_ir.h"
 #include "jit_frontend.h"
 #include "jit_codegen_ir.h"
+#include "jit_sub.h"
 
 #include "ir.h"
 #include "ir_builder.h"
@@ -145,6 +146,22 @@ jit_ir_compile_and_emit(ir_ctx *ctx)
         jit_runtime_record_arena_alloc(0, code_size);
     }
     return entry;
+}
+
+void *
+jit_codegen_emit_ir(struct _ir_ctx *ctx)
+{
+    return jit_ir_compile_and_emit(ctx);
+}
+
+uint32_t
+jit_codegen_cpu_mflags(void)
+{
+    if (!g_cpu_inited) {
+        g_cpu_mflags = ir_cpuinfo();
+        g_cpu_inited = TRUE;
+    }
+    return g_cpu_mflags;
 }
 
 void
@@ -676,6 +693,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     JitRejectInfo rej;
 
     memset(&rej, 0, sizeof(rej));
+    if (entry->entry_op->op_type == OP_MULTIPARAM
+        || entry->entry_op->op_type == OP_PADRANGE) {
+        return jit_compile_sub_entry(aTHX_ entry);
+    }
     if (!jit_frontend_build_ir(aTHX_ entry->entry_op, &fn, &rej)) {
         jit_runtime_record_reject(aTHX_ &rej);
         jit_ir_free(&fn);
