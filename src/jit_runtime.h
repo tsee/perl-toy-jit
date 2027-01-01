@@ -372,12 +372,23 @@ U32  jit_runtime_get_rejects(JitRejectBucket *out, U32 max_out);
 void jit_runtime_on_rpeep(pTHX_ OP *o);
 void jit_runtime_on_opfree(pTHX_ OP *o);
 
+#define JIT_TRACE_COMPILE  0x01U
+#define JIT_TRACE_REJECT   0x02U
+#define JIT_TRACE_DEOPT    0x04U
+#define JIT_TRACE_BAILOUT  0x08U
+#define JIT_TRACE_IR       0x10U
+#define JIT_TRACE_IR_LOW   0x20U
+#define JIT_TRACE_ASM      0x40U
+#define JIT_TRACE_PERF     0x80U
+
 /* Shared atomic / telemetry accessors for codegen */
 U32  jit_runtime_disabled_threads(void);
 U32 *jit_runtime_disabled_threads_addr(void);
 JitStatefulFrame **jit_runtime_stateful_frame_addr(void);
 UV   jit_runtime_max_code_bytes(void);
 void jit_runtime_record_arena_alloc(size_t mapped_delta, size_t used_delta);
+U32  jit_runtime_trace_flags(void);
+bool jit_runtime_trace_match(const char *label);
 
 typedef struct {
     HEK *shared_hek;

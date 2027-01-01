@@ -1439,7 +1439,20 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         bool loop_sub_ok    = jit_check_loop_sub_eligible(&fn);
         bool has_perl_calls = (fn.num_perl_call_sites > 0) ? TRUE : FALSE;
         OP  *loop_exit      = fn.exit_op;
-        code_fn = jit_codegen_emit_ir(ctx);
+        char lbl[224];
+        snprintf(lbl, sizeof(lbl), "loop@%s:%ld",
+                 (PL_curcop && CopFILE(PL_curcop)) ? CopFILE(PL_curcop) : "?",
+                 PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
+        if (UNLIKELY((jit_runtime_trace_flags() & JIT_TRACE_IR)
+                     && jit_runtime_trace_match(lbl))) {
+            char *irbuf = (char *)malloc(65536);
+            if (irbuf) {
+                jit_ir_dump(&fn, irbuf, 65536);
+                fprintf(stderr, "=== [jit:ir] %s ===\n%s", lbl, irbuf);
+                free(irbuf);
+            }
+        }
+        code_fn = jit_codegen_emit_ir(ctx, lbl);
         ir_free(ctx);
         jit_ir_free(&fn);
 

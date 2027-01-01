@@ -43,6 +43,8 @@ static bool   g_enabled           = FALSE;
 static bool   g_hooks_installed   = FALSE;
 static U32    g_threshold         = 50;
 static UV     g_max_code_bytes    = (UV)32 * 1024 * 1024;
+static U32    g_trace_flags       = 0;
+static char   g_trace_filter[160] = "";
 
 static peep_t        g_orig_rpeepp     = NULL;
 static Perl_ophook_t g_orig_opfreehook = NULL;
@@ -928,7 +930,10 @@ jit_dump_profile_json(pTHX)
     fprintf(fp, "    \"regions_rejected\": %lu,\n", (unsigned long)g_regions_rejected);
     fprintf(fp, "    \"regions_disabled\": %lu,\n", (unsigned long)g_regions_disabled);
     fprintf(fp, "    \"entry_bailouts\": %lu,\n", (unsigned long)g_entry_bailouts);
-    fprintf(fp, "    \"mid_deopts\": %lu\n", (unsigned long)g_mid_deopts);
+    fprintf(fp, "    \"mid_deopts\": %lu,\n", (unsigned long)g_mid_deopts);
+    fprintf(fp, "    \"cold_exits\": %lu,\n", (unsigned long)g_cold_exits);
+    fprintf(fp, "    \"arena_bytes_mapped\": %lu,\n", (unsigned long)g_arena_bytes_mapped);
+    fprintf(fp, "    \"code_bytes_used\": %lu\n", (unsigned long)g_code_bytes_used);
     fprintf(fp, "  },\n  \"rejections\": [\n");
     JIT_LOCK();
     for (i = 0; i < g_num_rejects; i++) {
@@ -1042,6 +1047,8 @@ jit_runtime_boot(pTHX)
     const char *disable_env = getenv("PERL_JIT_DISABLE");
     const char *thresh_env  = getenv("PERL_JIT_THRESHOLD");
     const char *max_mb_env  = getenv("PERL_JIT_MAX_CODE_MB");
+    const char *trace_env   = getenv("PERL_JIT_TRACE");
+    const char *filter_env  = getenv("PERL_JIT_FILTER");
 
 #ifdef USE_ITHREADS
     if (!g_mutex_inited) {
@@ -1069,6 +1076,32 @@ jit_runtime_boot(pTHX)
         long mb = strtol(max_mb_env, NULL, 10);
         if (mb >= 1 && mb <= 1024L) {
             g_max_code_bytes = (UV)mb * 1024 * 1024;
+        }
+    }
+    if (filter_env && *filter_env) {
+        snprintf(g_trace_filter, sizeof(g_trace_filter), "%s", filter_env);
+    }
+    if (trace_env && *trace_env) {
+        const char *p = trace_env;
+        g_trace_flags = 0;
+        while (*p) {
+            const char *end;
+            size_t len;
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            end = p;
+            while (*end && *end != ',' && *end != ' ' && *end != '\t') end++;
+            len = (size_t)(end - p);
+            if (len == 3 && memcmp(p, "all", 3) == 0)          g_trace_flags |= 0xFFU;
+            else if (len == 7 && memcmp(p, "compile", 7) == 0) g_trace_flags |= JIT_TRACE_COMPILE;
+            else if (len == 6 && memcmp(p, "reject", 6) == 0)  g_trace_flags |= JIT_TRACE_REJECT;
+            else if (len == 5 && memcmp(p, "deopt", 5) == 0)   g_trace_flags |= JIT_TRACE_DEOPT;
+            else if (len == 7 && memcmp(p, "bailout", 7) == 0) g_trace_flags |= JIT_TRACE_BAILOUT;
+            else if (len == 2 && memcmp(p, "ir", 2) == 0)      g_trace_flags |= JIT_TRACE_IR;
+            else if (len == 6 && memcmp(p, "ir_low", 6) == 0)  g_trace_flags |= JIT_TRACE_IR_LOW;
+            else if (len == 3 && memcmp(p, "asm", 3) == 0)     g_trace_flags |= JIT_TRACE_ASM;
+            else if (len == 4 && memcmp(p, "perf", 4) == 0)    g_trace_flags |= JIT_TRACE_PERF;
+            p = end;
         }
     }
 
@@ -1203,6 +1236,30 @@ jit_runtime_record_reject(pTHX_ const JitRejectInfo *rej)
         }
     }
     JIT_UNLOCK();
+    if (UNLIKELY((g_trace_flags & JIT_TRACE_REJECT) && jit_runtime_trace_match(file_str))) {
+        const char *opname = (bad_op != OP_NULL && bad_op < OP_max)
+                             ? PL_op_name[bad_op] : "null";
+        fprintf(stderr, "[jit:reject] stage=%s reason=%s op=%s at %s:%ld\n",
+                stage, reason, opname, *file_str ? file_str : "?", (long)rej->line);
+    }
+}
+
+U32
+jit_runtime_trace_flags(void)
+{
+    return g_trace_flags;
+}
+
+bool
+jit_runtime_trace_match(const char *label)
+{
+    if (!g_trace_filter[0]) {
+        return TRUE;
+    }
+    if (!label || !*label) {
+        return FALSE;
+    }
+    return strstr(label, g_trace_filter) != NULL ? TRUE : FALSE;
 }
 
 U32
@@ -1468,6 +1525,16 @@ jit_entry_bailout(pTHX_ JitRegion *reg)
         jit_stateful_push_sub_cx(aTHX_ g_stateful_frame, reg->entry_op);
     }
     g_entry_bailouts++;
+    if (UNLIKELY(g_trace_flags & JIT_TRACE_BAILOUT)) {
+        const char *f = PL_curcop ? CopFILE(PL_curcop) : "?";
+        if (jit_runtime_trace_match(f)) {
+            const char *opname = (reg->entry_op && reg->entry_op->op_type < OP_max)
+                                 ? PL_op_name[reg->entry_op->op_type] : "?";
+            fprintf(stderr, "[jit:bailout] op=%s count=%u at %s:%ld\n",
+                    opname, (unsigned)(reg->deopt_count + 1),
+                    f ? f : "?", PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
+        }
+    }
     if (!jit_atomic_load_u32(&g_disabled_threads)) {
         if (++reg->deopt_count >= JIT_MAX_ENTRY_DEOPTS) {
             reg->sub_alive = 0;
@@ -1825,6 +1892,18 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                     g_regions_disabled++;
                 }
             }
+        }
+    }
+    if (UNLIKELY(g_trace_flags & JIT_TRACE_DEOPT)) {
+        const char *f = snap->resume_cop ? CopFILE(snap->resume_cop)
+                      : (PL_curcop ? CopFILE(PL_curcop) : "?");
+        if (jit_runtime_trace_match(f)) {
+            const char *opname = (snap->resume_op && snap->resume_op->op_type < OP_max)
+                                 ? PL_op_name[snap->resume_op->op_type] : "?";
+            fprintf(stderr, "[jit:deopt] reason=%u op=%s at %s:%ld\n",
+                    (unsigned)snap->deopt_reason, opname, f ? f : "?",
+                    snap->resume_cop ? (long)CopLINE(snap->resume_cop)
+                                     : (PL_curcop ? (long)CopLINE(PL_curcop) : 0L));
         }
     }
 
@@ -2507,6 +2586,24 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
     U8 mi = 0;
 
     memset(&f, 0, sizeof(f));
+    if (n_stk > 0) {
+        g_mid_deopts++;
+    }
+    else {
+        g_cold_exits++;
+    }
+    if (UNLIKELY(g_trace_flags & JIT_TRACE_DEOPT)) {
+        const char *file = deopt_cop ? CopFILE(deopt_cop)
+                         : (PL_curcop ? CopFILE(PL_curcop) : "?");
+        if (jit_runtime_trace_match(file)) {
+            const char *opname = (deopt_op && deopt_op->op_type < OP_max)
+                                 ? PL_op_name[deopt_op->op_type] : "?";
+            fprintf(stderr, "[jit:deopt] stateful n_stk=%u op=%s at %s:%ld\n",
+                    (unsigned)n_stk, opname, file ? file : "?",
+                    deopt_cop ? (long)CopLINE(deopt_cop)
+                              : (PL_curcop ? (long)CopLINE(PL_curcop) : 0L));
+        }
+    }
     f.cv                   = cv;
     f.saved_comppad        = saved_comppad;
     f.saved_curpad         = saved_curpad;
@@ -2975,6 +3072,11 @@ jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret)
                         jit_region_free(aTHX_ drop_sreg, TRUE);
                     }
                 }
+                else {
+                    JIT_LOCK();
+                    g_regions_rejected++;
+                    JIT_UNLOCK();
+                }
             }
         }
         if (slot->in_table && !slot->in_call && slot->region
@@ -3052,6 +3154,11 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                     if (drop_sreg) {
                         jit_region_free(aTHX_ drop_sreg, TRUE);
                     }
+                }
+                else {
+                    JIT_LOCK();
+                    g_regions_rejected++;
+                    JIT_UNLOCK();
                 }
             }
         }

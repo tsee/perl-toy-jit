@@ -70,10 +70,12 @@ jit_arena_ensure_chunk(size_t min_free)
 }
 
 static void *
-jit_ir_compile_and_emit(ir_ctx *ctx)
+jit_ir_compile_and_emit(ir_ctx *ctx, const char *label)
 {
     size_t code_size = 0;
     void *entry = NULL;
+    U32 tflags = jit_runtime_trace_flags();
+    const char *lbl = (label && *label) ? label : "perl_jit";
 
     if (!ir_check(ctx)) {
         return NULL;
@@ -95,6 +97,11 @@ jit_ir_compile_and_emit(ir_ctx *ctx)
         || !ir_reg_alloc(ctx)
         || !ir_schedule_blocks(ctx)) {
         return NULL;
+    }
+
+    if (UNLIKELY((tflags & JIT_TRACE_IR_LOW) && jit_runtime_trace_match(lbl))) {
+        fprintf(stderr, "=== [jit:ir_low] %s ===\n", lbl);
+        ir_save(ctx, IR_SAVE_CFG | IR_SAVE_RULES | IR_SAVE_REGS, stderr);
     }
 
     if (!jit_arena_ensure_chunk(32768)) {
@@ -126,14 +133,30 @@ jit_ir_compile_and_emit(ir_ctx *ctx)
 
     if (entry && code_size > 0) {
         jit_runtime_record_arena_alloc(0, code_size);
+        if (UNLIKELY(tflags & JIT_TRACE_PERF)) {
+            ir_perf_map_register(lbl, entry, code_size);
+        }
+        if (UNLIKELY((tflags & JIT_TRACE_COMPILE) && jit_runtime_trace_match(lbl))) {
+            fprintf(stderr, "[jit:compile] %s addr=%p size=%zu\n", lbl, entry, code_size);
+        }
+        if (UNLIKELY((tflags & JIT_TRACE_ASM) && jit_runtime_trace_match(lbl))) {
+            const unsigned char *bytes = (const unsigned char *)entry;
+            size_t bi;
+            fprintf(stderr, "[jit:asm] %s addr=0x%lx size=%zu bytes=",
+                    lbl, (unsigned long)(uintptr_t)entry, code_size);
+            for (bi = 0; bi < code_size; bi++) {
+                fprintf(stderr, "%02x", (unsigned)bytes[bi]);
+            }
+            fputc('\n', stderr);
+        }
     }
     return entry;
 }
 
 void *
-jit_codegen_emit_ir(struct _ir_ctx *ctx)
+jit_codegen_emit_ir(struct _ir_ctx *ctx, const char *label)
 {
-    return jit_ir_compile_and_emit(ctx);
+    return jit_ir_compile_and_emit(ctx, label);
 }
 
 uint32_t
@@ -213,7 +236,7 @@ jit_get_kernel_0a(void)
 #endif
     ir_RETURN(IR_UNUSED);
 
-    fn = jit_ir_compile_and_emit(ctx);
+    fn = jit_ir_compile_and_emit(ctx, "kernel_0a");
     ir_free(ctx);
 
     if (fn) {

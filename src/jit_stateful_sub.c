@@ -1149,11 +1149,35 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
     PL_curpad    = sc.pad1;
 
     if (!ssub_discover_from(aTHX_ &sc, sc.first_op, NULL, 0, cold_targets, &num_cold)) {
+        JitRejectInfo rej;
+        const COP *c0 = (CvSTART(cv) && CvSTART(cv)->op_type == OP_NEXTSTATE)
+                        ? (const COP *)CvSTART(cv) : PL_curcop;
+        memset(&rej, 0, sizeof(rej));
+        rej.stage  = "ssub";
+        rej.reason = "ssub_discover";
+        rej.bad_op = sc.first_op ? sc.first_op->op_type : OP_NULL;
+        if (c0) {
+            rej.file = CopFILE(c0);
+            rej.line = (I32)CopLINE(c0);
+        }
+        jit_runtime_record_reject(aTHX_ &rej);
         PL_curpad = saved_curpad;
         return NULL;
     }
     /* Require at least 2 ops so trivial stubs aren't compiled needlessly */
     if (sc.num_ops < 2 || !ssub_build_cfg(&sc, cold_targets, num_cold)) {
+        JitRejectInfo rej;
+        const COP *c0 = (CvSTART(cv) && CvSTART(cv)->op_type == OP_NEXTSTATE)
+                        ? (const COP *)CvSTART(cv) : PL_curcop;
+        memset(&rej, 0, sizeof(rej));
+        rej.stage  = "ssub";
+        rej.reason = (sc.num_ops < 2) ? "ssub_trivial" : "ssub_cfg";
+        rej.bad_op = sc.first_op ? sc.first_op->op_type : OP_NULL;
+        if (c0) {
+            rej.file = CopFILE(c0);
+            rej.line = (I32)CopLINE(c0);
+        }
+        jit_runtime_record_reject(aTHX_ &rej);
         PL_curpad = saved_curpad;
         return NULL;
     }
@@ -2888,7 +2912,20 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
         }
     }
 
-    code_fn = jit_codegen_emit_ir(ctx);
+    {
+        char lbl[224];
+        GV *cgv = (cv && !CvNAMED(cv)) ? CvGV(cv) : NULL;
+        const char *sname = (cgv && isGV_with_GP(cgv)) ? GvNAME(cgv) : "__ANON__";
+        HV *gst = (cgv && isGV_with_GP(cgv)) ? GvSTASH(cgv) : NULL;
+        const char *pname = (gst && HvNAME_HEK(gst)) ? HvNAME_get(gst) : "";
+        const COP *c0 = (CvSTART(cv) && CvSTART(cv)->op_type == OP_NEXTSTATE)
+                        ? (const COP *)CvSTART(cv) : PL_curcop;
+        snprintf(lbl, sizeof(lbl), "ssub:%s%s%s@%s:%ld",
+                 pname, *pname ? "::" : "", sname ? sname : "__ANON__",
+                 (c0 && CopFILE(c0)) ? CopFILE(c0) : "?",
+                 c0 ? (long)CopLINE(c0) : 0L);
+        code_fn = jit_codegen_emit_ir(ctx, lbl);
+    }
     ir_free(ctx);
     PL_curpad = saved_curpad;
 
