@@ -2215,6 +2215,8 @@ sub_compile_wrapper(pTHX_ const SubCtx *sc, JitRegion *reg, void *inner_fn)
     ir_START();
 #ifdef MULTIPLICITY
     thx_ref = ir_PARAM(IR_ADDR, "thx", 1);
+#else
+    (void)thx_ref;
 #endif
     arg_buf    = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_SUB_MAX_ARGS * sizeof(JitValue))));
     ret_slot   = ir_ALLOCA(ir_CONST_I32(8));
