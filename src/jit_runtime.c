@@ -2183,30 +2183,39 @@ jit_push_stack_items_to_av_unsafe(pTHX_ AV *av, I32 cnt)
 }
 
 static I32
+jit_push_1sv_to_av_slow(pTHX_ AV *av, SV *val)
+{
+    dJMPENV;
+    int jr = 0;
+    AV * volatile vav = av;
+    SV * volatile vv  = val ? val : &PL_sv_undef;
+    ENTER;
+    SAVETMPS;
+    {
+        SV *pav = (SV *)vav;
+        SvREFCNT_inc_simple_void_NN(pav);
+        SAVEFREESV(pav);
+    }
+    JMPENV_PUSH(jr);
+    if (jr == 0) {
+        rpp_extend(1);
+        rpp_push_1(vv);
+        jit_push_stack_items_to_av_unsafe(aTHX_ vav, 1);
+        FREETMPS;
+        LEAVE;
+    }
+    JMPENV_POP;
+    return (I32)jr;
+}
+
+static I32
 jit_push_1sv_to_av(pTHX_ AV *av, SV *val)
 {
     SV *v = val ? val : &PL_sv_undef;
     if (jit_av_push_sv(aTHX_ av, v, NULL)) {
         return 0;
     }
-    {
-        dJMPENV;
-        int jr = 0;
-        ENTER;
-        SAVETMPS;
-        SvREFCNT_inc_simple_void_NN((SV *)av);
-        SAVEFREESV((SV *)av);
-        JMPENV_PUSH(jr);
-        if (jr == 0) {
-            rpp_extend(1);
-            rpp_push_1(v);
-            jit_push_stack_items_to_av_unsafe(aTHX_ av, 1);
-            FREETMPS;
-            LEAVE;
-        }
-        JMPENV_POP;
-        return (I32)jr;
-    }
+    return jit_push_1sv_to_av_slow(aTHX_ av, v);
 }
 
 static I32
@@ -2238,16 +2247,18 @@ jit_stateful_collect_return(pTHX_ SSize_t base_sp, JitStatefulRet *ret)
     {
         dJMPENV;
         int jr = 0;
-        AV *push_av = ret->push_av;
+        AV * volatile push_av = ret->push_av;
+        volatile I32 cnt = (I32)n;
         ENTER;
         SAVETMPS;
         if (push_av) {
-            SvREFCNT_inc_simple_void_NN((SV *)push_av);
-            SAVEFREESV((SV *)push_av);
+            SV *pav = (SV *)push_av;
+            SvREFCNT_inc_simple_void_NN(pav);
+            SAVEFREESV(pav);
         }
         JMPENV_PUSH(jr);
         if (jr == 0) {
-            jit_push_stack_items_to_av_unsafe(aTHX_ push_av, (I32)n);
+            jit_push_stack_items_to_av_unsafe(aTHX_ push_av, cnt);
             FREETMPS;
             LEAVE;
         }
