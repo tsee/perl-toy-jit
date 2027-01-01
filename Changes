@@ -65,3 +65,10 @@ Revision history for Perl::JIT
       PL_curpad restore and classic/direct inlining guards, preserve
       64-bit IV precision via strict-NV JIR_UNBOX_NV, tighten GVN/aliasing
       guards, and add t/15-soundness-hardening.t.
+    - Architecture refactor (P1-7 / P2): canonicalize multi-backedge while
+      loops through a single latch_bb, replace linear op_next push/call
+      scanners with structural LISTOP mark-stack matching (enabling compound
+      expressions and nested inlined calls inside push/entersub), decompose
+      jit_frontend.c into jit_frontend_internal.h + jit_fe_cfg.c +
+      jit_fe_inline.c + jit_frontend.c, run fe_infer_types in RPO CFG order,
+      and add t/16-m6-arch-refactor.t.
