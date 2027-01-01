@@ -872,9 +872,26 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
 
     case OP_REF:
         return (op->op_flags & OPf_WANT) == OPf_WANT_SCALAR
-            && (op->op_private & OPpTRUEBOOL)
             && (op->op_flags & OPf_KIDS)
-            && !(op->op_flags & OPf_MOD);
+            && !(op->op_flags & OPf_MOD)
+            && ((op->op_private & OPpTRUEBOOL) || op->op_targ != 0);
+
+    case OP_DOR: {
+        OP *rhs = cLOGOPx(op)->op_other;
+        if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+            || (op->op_flags & OPf_MOD)
+            || !rhs || rhs->op_next != op->op_next) {
+            return FALSE;
+        }
+        if (rhs->op_type != OP_CONST && rhs->op_type != OP_PADSV
+            && rhs->op_type != OP_GVSV) {
+            return FALSE;
+        }
+        if (rhs->op_flags & OPf_MOD) {
+            return FALSE;
+        }
+        return fe_is_whitelisted_op(aTHX_ fe, rhs);
+    }
 
     case OP_PADRANGE: {
         U8 cnt = (U8)(op->op_private & OPpPADRANGE_COUNTMASK);
@@ -951,24 +968,38 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_MULTICONCAT: {
         UNOP_AUX_item *aux;
         SSize_t nargs;
-        if (!(op->op_private & OPpTARGET_MY)
-            || (op->op_private & (OPpMULTICONCAT_FAKE | OPpLVAL_INTRO))
+        if ((op->op_private & OPpMULTICONCAT_FAKE)
             || (op->op_flags & OPf_STACKED)
             || (op->op_flags & OPf_WANT) == OPf_WANT_LIST
             || op->op_targ == 0) {
             return FALSE;
         }
-        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
-             || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
-            && !fe->fn->iter_is_defgv
-            && op->op_targ == fe->fn->iter_padix) {
-            return FALSE;
-        }
         aux = cUNOP_AUXx(op)->op_aux;
         if (!aux) return FALSE;
         nargs = aux[PERL_MULTICONCAT_IX_NARGS].ssize;
-        if (nargs < 1 || nargs > 2) return FALSE;
-        return fe_find_or_add_var(fe, op->op_targ, JIT_VAR_READ | JIT_VAR_WRITTEN) >= 0;
+        if (nargs < 1 || nargs > JIT_MC_MAX_ARGS) return FALSE;
+        if (op->op_private & OPpTARGET_MY) {
+            U8 vflags;
+            if ((op->op_private & OPpLVAL_INTRO) && (op->op_private & OPpMULTICONCAT_APPEND)) {
+                return FALSE;
+            }
+            if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+                 || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+                && !fe->fn->iter_is_defgv
+                && op->op_targ == fe->fn->iter_padix) {
+                return FALSE;
+            }
+            vflags = (op->op_private & OPpLVAL_INTRO)
+                     ? (JIT_VAR_WRITTEN | JIT_VAR_LOOP_LOCAL)
+                     : (JIT_VAR_READ | JIT_VAR_WRITTEN);
+            return fe_find_or_add_var(fe, op->op_targ, vflags) >= 0;
+        }
+        /* Expression-result multiconcat writing into its PADTMP */
+        if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+            || (op->op_private & (OPpLVAL_INTRO | OPpMULTICONCAT_APPEND))) {
+            return FALSE;
+        }
+        return TRUE;
     }
 
     case OP_SASSIGN:
@@ -1195,7 +1226,9 @@ fe_discover_call_span(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op, int dep
         }
         if (c->op_type == OP_DEFINED || c->op_type == OP_REF) {
             if ((c->op_flags & OPf_WANT) != OPf_WANT_SCALAR
-                || (c->op_type == OP_REF && (!(c->op_private & OPpTRUEBOOL) || !(c->op_flags & OPf_KIDS)))) {
+                || (c->op_type == OP_REF
+                    && (!(c->op_flags & OPf_KIDS)
+                        || (!(c->op_private & OPpTRUEBOOL) && c->op_targ == 0)))) {
                 return fe_reject(fe, "discover", "whitelist_failed", c);
             }
             fe->ops[fe->num_ops++] = c;
@@ -1375,6 +1408,7 @@ fe_op_propagates_f64(U16 t)
     case OP_PADSV_STORE:
     case OP_AELEMFASTLEX_STORE:
     case OP_COND_EXPR:
+    case OP_DOR:
         return TRUE;
     default:
         return FALSE;
@@ -1401,6 +1435,19 @@ fe_compute_expr_f64(pTHX_ FeCtx *fe)
             I32 v_idx = fe_find_var(fe, op->op_targ);
             if (v_idx >= 0 && fe->fn->vars[v_idx].loop_type == JT_F64) {
                 fe->op_wants_f64[i] = TRUE;
+            }
+        }
+        else if (op->op_type == OP_DOR) {
+            OP *rhs = cLOGOPx(op)->op_other;
+            if (rhs && rhs->op_type == OP_CONST
+                && fe_const_type(aTHX_ rhs, &ct, NULL, NULL) && ct == JT_F64) {
+                fe->op_wants_f64[i] = TRUE;
+            }
+            else if (rhs && rhs->op_type == OP_PADSV) {
+                I32 v_idx = fe_find_var(fe, rhs->op_targ);
+                if (v_idx >= 0 && fe->fn->vars[v_idx].loop_type == JT_F64) {
+                    fe->op_wants_f64[i] = TRUE;
+                }
             }
         }
     }
@@ -1550,7 +1597,23 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
 
             case OP_REF:
                 if (tsp >= 1) {
-                    tstk[tsp - 1] = JT_BOOL;
+                    tstk[tsp - 1] = (op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_SV;
+                    lval_pad[tsp - 1] = 0;
+                }
+                break;
+
+            case OP_DOR:
+                if (tsp >= 1) {
+                    OP *rhs = cLOGOPx(op)->op_other;
+                    if (tstk[tsp - 1] == JT_SV && rhs && rhs->op_type == OP_PADSV) {
+                        I32 rv = fe_find_var(fe, rhs->op_targ);
+                        if (rv >= 0) {
+                            JitType rt = fe->fn->vars[rv].loop_type;
+                            if (rt == JT_I64 || rt == JT_F64) {
+                                tstk[tsp - 1] = rt;
+                            }
+                        }
+                    }
                     lval_pad[tsp - 1] = 0;
                 }
                 break;
@@ -1618,6 +1681,13 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_MULTICONCAT: {
                 UNOP_AUX_item *aux = cUNOP_AUXx(op)->op_aux;
                 int nargs = aux ? (int)aux[PERL_MULTICONCAT_IX_NARGS].ssize : 0;
+                if (op->op_private & OPpTARGET_MY) {
+                    I32 v = fe_find_var(fe, op->op_targ);
+                    if (v >= 0 && fe->fn->vars[v].loop_type == JT_VOID) {
+                        fe->fn->vars[v].loop_type = JT_SV;
+                        changed = TRUE;
+                    }
+                }
                 if (tsp >= nargs) {
                     tsp -= nargs;
                     if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {

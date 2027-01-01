@@ -143,6 +143,12 @@ typedef enum {
     JIR_HV_DELETE_CONST,
     JIR_HV_DELETE_DYN,
 
+    /* M6 string ref & defined-or */
+    JIR_SV_REF_STR,
+    JIR_SV_SELECT_DEFINED,
+    JIR_SELECT_DEFINED_IV,
+    JIR_SELECT_DEFINED_NV,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -222,6 +228,17 @@ typedef struct {
     I32 last_ins;
 } JitBlock;
 
+#define JIT_MC_MAX_ARGS  6
+#define JIT_MAX_MC_SITES 16
+
+typedef struct {
+    I32       arg_vals[JIT_MC_MAX_ARGS];
+    U8        arg_types[JIT_MC_MAX_ARGS];
+    U8        nargs;
+    U8        is_padtmp;
+    PADOFFSET targ_padix;
+} JitMcSite;
+
 typedef struct {
     JitLoopKind  kind;
     LOOP        *loop_op;
@@ -255,6 +272,8 @@ typedef struct {
     U16          cap_snaps;
     U16          num_call_guards;
     JitCallGuard call_guards[JIT_MAX_CALL_GUARDS];
+    U16          num_mc_sites;
+    JitMcSite    mc_sites[JIT_MAX_MC_SITES];
 } JitFunc;
 
 #define JIT_DYN_KEY_RUNTIME ((U32)0xFFFFFFFFu)

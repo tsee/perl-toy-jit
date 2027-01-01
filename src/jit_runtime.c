@@ -1627,32 +1627,38 @@ jit_sv_append_sv(pTHX_ SV *dst, SV *src)
 }
 
 bool
-jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
+jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
+                     U32 type_mask, U8 nargs)
 {
     UNOP_AUX_item *aux;
     const char *plain_pv;
     SSize_t *lengths;
     STRLEN pos = 0;
-    SV *args[2];
+    bool is_append;
     U8 i;
 
-    if (!dst || !op || dst == &PL_sv_undef || SvREADONLY(dst)
+    if (!dst || !op || !args || dst == &PL_sv_undef || SvREADONLY(dst)
         || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
-        || SvTYPE(dst) > SVt_PVMG || SvROK(dst) || SvUTF8(dst) || nargs > 2) {
+        || SvTYPE(dst) > SVt_PVMG || SvROK(dst) || nargs < 1 || nargs > 6) {
         return FALSE;
     }
-    if ((op->op_private & OPpMULTICONCAT_APPEND) && !SvOK(dst)) {
+    is_append = (op->op_private & OPpMULTICONCAT_APPEND) ? TRUE : FALSE;
+    if (is_append && (!SvOK(dst) || SvUTF8(dst))) {
         return FALSE;
     }
     aux = cUNOP_AUXx((OP *)op)->op_aux;
     if (!aux) {
         return FALSE;
     }
-    args[0] = arg0;
-    args[1] = arg1;
     for (i = 0; i < nargs; i++) {
-        SV *a = args[i];
-        if (!a || a == dst || SvGMAGICAL(a) || SvROK(a) || !SvOK(a) || SvUTF8(a)) {
+        U32 kind = (type_mask >> (i * 2)) & 3U;
+        if (kind == 0) {
+            SV *a = args[i].sv;
+            if (!a || a == dst || SvGMAGICAL(a) || SvROK(a) || !SvOK(a) || SvUTF8(a)) {
+                return FALSE;
+            }
+        }
+        else if (kind != 1) {
             return FALSE;
         }
     }
@@ -1665,7 +1671,8 @@ jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
         }
     }
 
-    if (!(op->op_private & OPpMULTICONCAT_APPEND)) {
+    if (!is_append) {
+        SvPADSTALE_off(dst);
         sv_setpvn(dst, "", 0);
     }
     for (i = 0; i <= nargs; i++) {
@@ -1675,12 +1682,54 @@ jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
             pos += (STRLEN)seglen;
         }
         if (i < nargs) {
-            STRLEN alen = 0;
-            const char *apv = SvPV_nomg_const(args[i], alen);
-            sv_catpvn_nomg(dst, apv, alen);
+            U32 kind = (type_mask >> (i * 2)) & 3U;
+            if (kind == 0) {
+                STRLEN alen = 0;
+                const char *apv = SvPV_nomg_const(args[i].sv, alen);
+                sv_catpvn_nomg(dst, apv, alen);
+            }
+            else {
+                char numbuf[32];
+                int nlen = my_snprintf(numbuf, sizeof(numbuf), "%" IVdf, args[i].iv);
+                if (nlen > 0 && (size_t)nlen < sizeof(numbuf)) {
+                    sv_catpvn_nomg(dst, numbuf, (STRLEN)nlen);
+                }
+            }
         }
     }
     return TRUE;
+}
+
+bool
+jit_sv_ref_str(pTHX_ SV *sv, SV *targ, SV **out_sv)
+{
+    if (!sv || !targ || !out_sv || SvGMAGICAL(sv)) {
+        return FALSE;
+    }
+    if (!SvROK(sv)) {
+        *out_sv = &PL_sv_no;
+        return TRUE;
+    }
+    if (SvREADONLY(targ) || (SvFLAGS(targ) & SVf_PROTECT)
+        || SvMAGICAL(targ) || SvROK(targ) || SvTYPE(targ) > SVt_PVMG) {
+        return FALSE;
+    }
+    {
+        SV *rv = SvRV(sv);
+        if (SvOBJECT(rv)) {
+            HV *stash = SvSTASH(rv);
+            HEK *namehek = stash ? HvNAME_HEK(stash) : NULL;
+            if (!namehek || HEK_UTF8(namehek)) {
+                return FALSE;
+            }
+            sv_setpvn(targ, HEK_KEY(namehek), HEK_LEN(namehek));
+            *out_sv = targ;
+            return TRUE;
+        }
+        sv_setpv(targ, sv_reftype(rv, FALSE));
+        *out_sv = targ;
+        return TRUE;
+    }
 }
 
 bool

@@ -642,18 +642,57 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
-            case JIR_SV_MULTICONCAT:
+            case JIR_SV_MULTICONCAT: {
+                U8 a;
+                const JitMcSite *ms;
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
-                    || !ins->imm_ptr || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    || !ins->imm_ptr || ins->imm_u32 >= fn->num_mc_sites) {
                     return FALSE;
                 }
-                if (ins->imm_u8 >= 1 && !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                ms = &fn->mc_sites[ins->imm_u32];
+                if (ms->nargs < 1 || ms->nargs > JIT_MC_MAX_ARGS) {
                     return FALSE;
                 }
-                if (ins->imm_u8 >= 2 && !jit_ir_valid_val(fn, ins->op3, JT_SV)) {
+                if (!ms->is_padtmp && !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
                     return FALSE;
                 }
-                if (ins->imm_u8 > 2) {
+                if (ms->is_padtmp && ms->targ_padix == 0) {
+                    return FALSE;
+                }
+                for (a = 0; a < ms->nargs; a++) {
+                    JitType at = (JitType)ms->arg_types[a];
+                    if ((at != JT_SV && at != JT_I64)
+                        || !jit_ir_valid_val(fn, ms->arg_vals[a], at)) {
+                        return FALSE;
+                    }
+                }
+                break;
+            }
+            case JIR_SV_REF_STR:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 == 0
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_SELECT_DEFINED:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SELECT_DEFINED_IV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SELECT_DEFINED_NV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_F64)) {
                     return FALSE;
                 }
                 break;
@@ -766,6 +805,10 @@ jit_ir_op_name(JitIrOp op)
     case JIR_HV_STORE_DYN_SV:    return "hv_store_dyn_sv";
     case JIR_HV_DELETE_CONST:    return "hv_delete_const";
     case JIR_HV_DELETE_DYN:      return "hv_delete_dyn";
+    case JIR_SV_REF_STR:         return "sv_ref_str";
+    case JIR_SV_SELECT_DEFINED:  return "sv_select_defined";
+    case JIR_SELECT_DEFINED_IV:  return "select_defined_iv";
+    case JIR_SELECT_DEFINED_NV:  return "select_defined_nv";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
@@ -976,6 +1019,14 @@ jit_ir_gvn(JitFunc *fn)
             for (p = 0; p < fn->insns[u].phi_count; p++) {
                 JitPhiArg *arg = &fn->phi_args[fn->insns[u].phi_start + p];
                 arg->val_id = jit_ir_resolve_repl(repl, arg->val_id);
+            }
+        }
+        else if (fn->insns[u].op == JIR_SV_MULTICONCAT
+                 && fn->insns[u].imm_u32 < fn->num_mc_sites) {
+            JitMcSite *ms = &fn->mc_sites[fn->insns[u].imm_u32];
+            U8 a;
+            for (a = 0; a < ms->nargs; a++) {
+                ms->arg_vals[a] = jit_ir_resolve_repl(repl, ms->arg_vals[a]);
             }
         }
     }
