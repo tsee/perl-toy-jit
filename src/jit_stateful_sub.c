@@ -730,6 +730,25 @@ ssub_discover_from(pTHX_ SsubCtx *sc, OP *op, COP *cur_cop, U16 depth,
 }
 
 static bool
+ssub_op_consumes_in_val(const OP *op)
+{
+    if (!op) return FALSE;
+    switch (op->op_type) {
+    case OP_AND:
+    case OP_OR:
+    case OP_COND_EXPR:
+    case OP_NOT:
+    case OP_DEFINED:
+    case OP_PADSV_STORE:
+    case OP_SASSIGN:
+    case OP_LEAVESUB:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static bool
 ssub_build_cfg(SsubCtx *sc, OP *const *cold_targets, U16 num_cold)
 {
     U16 i, j;
@@ -1264,7 +1283,8 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                     SsubBlock *tbb = &sc.blocks[tb];
                     tbb->in_cop    = cur_cop;
                     tbb->in_bdepth = bdepth;
-                    if (sp == 1 && (stk[0].type == JT_BOOL || stk[0].type == JT_SV)) {
+                    if (sp == 1 && (stk[0].type == JT_BOOL || stk[0].type == JT_SV)
+                        && ssub_op_consumes_in_val(tbb->leader_op)) {
                         tbb->has_in_val  = TRUE;
                         tbb->in_val_type = stk[0].type;
                         bb->out_val      = stk[0].ref;
@@ -2093,7 +2113,8 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                 U16 bo = bb->succ[0];
                 U16 bn = bb->succ[1];
                 bool keep_sc_val = ((t == OP_AND || t == OP_OR)
-                                    && (op->op_flags & OPf_WANT) != OPf_WANT_VOID);
+                                    && (op->op_flags & OPf_WANT) != OPf_WANT_VOID
+                                    && ssub_op_consumes_in_val(sc.blocks[bn].leader_op));
                 if (sp < 1 || bb->num_succs != 2) goto compile_fail;
                 cond_v = stk[--sp];
                 if (cond_v.type == JT_BOOL) {
