@@ -482,4 +482,35 @@ sub test_dor_variants {
     is($tot, 77, 'magical SV in OP_DOR deopts cleanly');
 }
 
+# =====================================================================
+# 6. OP_INDEX OPpTRUEBOOL / OPpINDEX_BOOLNEG & OP_LENGTH OPpTRUEBOOL
+#    (Text::CSV_PP regression test)
+# =====================================================================
+sub test_index_bool_flags {
+    my ($hdr, $seps) = @_;
+    my %found;
+    my $missing = 0;
+    my $nonempty = 0;
+    for my $sep (@$seps) {
+        index($hdr, $sep) >= 0 and $found{$sep}++;
+        $missing++ if index($hdr, $sep) < 0;
+        $missing += 10 if index($hdr, $sep) == -1;
+        $nonempty++ if length($sep);
+    }
+    return (\%found, $missing, $nonempty);
+}
+
+{
+    my $s0 = Perl::JIT::stats();
+    my ($f, $m, $ne);
+    for (1 .. 5) {
+        ($f, $m, $ne) = test_index_bool_flags('col1;col2;col3', [',', ';', '|', '']);
+    }
+    my $s1 = Perl::JIT::stats();
+    is_deeply($f, { ';' => 1, '' => 1 }, 'OP_INDEX OPpTRUEBOOL (>= 0) matches Perl');
+    is($m, 22, 'OP_INDEX OPpINDEX_BOOLNEG (< 0 and == -1) matches Perl');
+    is($ne, 3, 'OP_LENGTH OPpTRUEBOOL matches Perl');
+    cmp_ok($s1->{regions_compiled}, '>', $s0->{regions_compiled}, 'index/length BOOL loop compiled');
+}
+
 done_testing;

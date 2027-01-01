@@ -916,13 +916,15 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_LENGTH:
     case OP_ORD:
         return (op->op_flags & OPf_WANT) == OPf_WANT_SCALAR
-            && (op->op_flags & OPf_KIDS) && !(op->op_flags & OPf_MOD);
+            && (op->op_flags & OPf_KIDS) && !(op->op_flags & OPf_MOD)
+            && !(op->op_private & OPpTARGET_MY);
 
     case OP_INDEX: {
         int argc = 0;
         OP *kid;
         if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
-            || !(op->op_flags & OPf_KIDS) || (op->op_flags & OPf_MOD)) {
+            || !(op->op_flags & OPf_KIDS) || (op->op_flags & OPf_MOD)
+            || (op->op_private & OPpTARGET_MY)) {
             return FALSE;
         }
         for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
@@ -1654,7 +1656,8 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_LENGTH:
             case OP_ORD:
                 if (tsp >= 1) {
-                    tstk[tsp - 1] = JT_I64;
+                    tstk[tsp - 1] = (t == OP_LENGTH && (op->op_private & OPpTRUEBOOL))
+                                    ? JT_BOOL : JT_I64;
                     lval_pad[tsp - 1] = 0;
                 }
                 break;
@@ -1667,7 +1670,7 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                 }
                 if (tsp >= argc && argc >= 2) {
                     tsp -= argc;
-                    tstk[tsp] = JT_I64;
+                    tstk[tsp] = (op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_I64;
                     lval_pad[tsp] = 0;
                     tsp++;
                 }

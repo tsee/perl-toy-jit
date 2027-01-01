@@ -1019,8 +1019,18 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                                  JT_I64, stk[sp - 1].val_id, JIT_VAL_NONE);
             if (res_id < 0) return FALSE;
             fe->fn->insns[res_id].snap_id = snap_id;
-            stk[sp - 1].val_id      = res_id;
-            stk[sp - 1].type        = JT_I64;
+            if (t == OP_LENGTH && (op->op_private & OPpTRUEBOOL)) {
+                I32 z = jit_ir_emit_const_i64(fe->fn, bb_id, 0);
+                if (z < 0) return FALSE;
+                res_id = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, JCMP_NE, res_id, z);
+                if (res_id < 0) return FALSE;
+                stk[sp - 1].val_id = res_id;
+                stk[sp - 1].type   = JT_BOOL;
+            }
+            else {
+                stk[sp - 1].val_id = res_id;
+                stk[sp - 1].type   = JT_I64;
+            }
             stk[sp - 1].is_pad_lval = FALSE;
             stk[sp - 1].is_sv_lval  = FALSE;
             stk[sp - 1].padix       = 0;
@@ -1062,8 +1072,19 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             fe->fn->insns[res_id].op3     = off_id;
             fe->fn->insns[res_id].snap_id = snap_id;
             sp -= argc;
-            stk[sp].val_id      = res_id;
-            stk[sp].type        = JT_I64;
+            if (op->op_private & OPpTRUEBOOL) {
+                I32 z = jit_ir_emit_const_i64(fe->fn, bb_id, 0);
+                JitCmpOp cmp = (op->op_private & OPpINDEX_BOOLNEG) ? JCMP_LT : JCMP_GE;
+                if (z < 0) return FALSE;
+                res_id = jit_ir_emit_cmp(fe->fn, bb_id, JIR_CMP_I64, cmp, res_id, z);
+                if (res_id < 0) return FALSE;
+                stk[sp].val_id = res_id;
+                stk[sp].type   = JT_BOOL;
+            }
+            else {
+                stk[sp].val_id = res_id;
+                stk[sp].type   = JT_I64;
+            }
             stk[sp].is_pad_lval = FALSE;
             stk[sp].is_sv_lval  = FALSE;
             stk[sp].padix       = 0;
