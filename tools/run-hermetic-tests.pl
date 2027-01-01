@@ -3,45 +3,78 @@ use v5.36;
 use strict;
 use warnings;
 
+use Cwd qw(abs_path);
 use Digest::SHA ();
 use File::Basename qw(dirname);
 use File::Copy qw(copy);
 use File::Find qw(find);
-use File::Path qw(make_path);
+use File::Path qw(make_path remove_tree);
 use File::Spec;
 use File::Temp qw(tempdir);
 use Getopt::Long qw(GetOptions);
 use JSON::PP ();
 use POSIX qw(setpgid _exit);
 
-my $repo_root   = File::Spec->rel2abs('.');
-my $timeout_sec = 300;
-my $threshold   = 1;
-my $run_parity  = 0;
-my $json_out    = '';
-my $jobs        = 8;
-my $parallel    = 4;
+my $repo_root       = File::Spec->rel2abs('.');
+my $timeout_sec     = 300;
+my $threshold       = 1;
+my $both_thresholds = 0;
+my $run_parity      = 0;
+my $json_out        = '';
+my $jobs            = 8;
+my $parallel        = 4;
+my $cache_dir       = ($ENV{XDG_CACHE_HOME} // "$ENV{HOME}/.cache") . '/perljit-hermetic';
+my $use_cache       = 1;
+my $clean           = 0;
+my $cc              = '';
 my @targets;
+my @test_specs;
 
 GetOptions(
-    'root=s'      => \$repo_root,
-    'target=s@'   => \@targets,
-    'timeout=i'   => \$timeout_sec,
-    'threshold=i' => \$threshold,
-    'jobs=i'      => \$jobs,
-    'parallel=i'  => \$parallel,
-    'parity!'     => \$run_parity,
-    'json-out=s'  => \$json_out,
-) or die "Usage: $0 [--root DIR] [--target /path/to/perl ...] [--timeout SEC] [--threshold N] [--jobs N] [--parallel N] [--parity] [--json-out FILE]\n";
+    'root=s'           => \$repo_root,
+    'target=s@'        => \@targets,
+    'timeout=i'        => \$timeout_sec,
+    'threshold=i'      => \$threshold,
+    'both-thresholds!' => \$both_thresholds,
+    'tests=s@'         => \@test_specs,
+    'jobs=i'           => \$jobs,
+    'parallel=i'       => \$parallel,
+    'parity!'          => \$run_parity,
+    'cache-dir=s'      => \$cache_dir,
+    'cache!'           => \$use_cache,
+    'clean!'           => \$clean,
+    'cc=s'             => \$cc,
+    'json-out=s'       => \$json_out,
+) or die join(' ',
+    "Usage: $0 [--root DIR] [--target /path/to/perl ...] [--cc COMPILER]",
+    "[--timeout SEC] [--threshold N | --both-thresholds] [--tests FILE[,FILE]]",
+    "[--jobs N] [--parallel N] [--cache-dir DIR] [--no-cache] [--clean]",
+    "[--parity] [--json-out FILE]\n"
+);
 
-$parallel = 1 if $parallel < 1;
-$jobs     = 1 if $jobs < 1;
+$parallel  = 1 if $parallel < 1;
+$jobs      = 1 if $jobs < 1;
+$repo_root = File::Spec->rel2abs($repo_root);
+
+my @test_files;
+for my $spec (@test_specs) {
+    for my $part (split /[\s,]+/, $spec) {
+        next if $part eq '';
+        push @test_files, $part;
+    }
+}
 
 @targets = default_targets() unless @targets;
 
 verify_vendor_checksums(File::Spec->catdir($repo_root, 'vendor', 'cpan'));
 
-my $base_tmp    = tempdir('perljit-hermetic-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+my $base_tmp;
+if ($use_cache) {
+    make_path($cache_dir);
+} else {
+    $base_tmp = tempdir('perljit-hermetic-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+}
+
 my @results;
 my $overall_ok  = 1;
 my $ran_targets = 0;
@@ -55,7 +88,7 @@ my @work_items;
 my %running;
 
 for my $idx (0 .. $#targets) {
-    my $perl_bin = $targets[$idx];
+    my $perl_bin = (-e $targets[$idx] ? (abs_path($targets[$idx]) // $targets[$idx]) : $targets[$idx]);
     if (! -x $perl_bin) {
         $work_items[$idx] = { skipped => 1, result => { perl => $perl_bin, status => 'SKIPPED', reason => 'not executable' } };
         next;
@@ -68,10 +101,15 @@ for my $idx (0 .. $#targets) {
         delete $running{$done_pid};
     }
 
-    my $label       = sanitize_label($perl_bin);
-    my $work        = File::Spec->catdir($base_tmp, sprintf('%02d-%s', $idx, $label));
-    my $result_file = File::Spec->catfile($work, 'result.json');
+    my $label = sanitize_label($perl_bin . ($cc ne '' ? "_cc_$cc" : ''));
+    my $work  = $use_cache
+        ? File::Spec->catdir($cache_dir, $label)
+        : File::Spec->catdir($base_tmp, sprintf('%02d-%s', $idx, $label));
+    if ($clean && -d $work) {
+        remove_tree($work);
+    }
     make_path($work);
+    my $result_file = File::Spec->catfile($work, 'result.json');
     $work_items[$idx] = { skipped => 0, perl => $perl_bin, work => $work, result_file => $result_file };
 
     my $pid = fork();
@@ -84,61 +122,118 @@ for my $idx (0 .. $#targets) {
         my $log_dir   = File::Spec->catdir($work, 'logs');
         make_path($home, $src, $local_lib, $log_dir);
 
-        stage_repo_tree($repo_root, $src);
+        sync_repo_tree($repo_root, $src);
 
-        my %clean_env       = build_clean_env($perl_bin, $home, $threshold);
+        my %clean_env       = build_clean_env($perl_bin, $home, $threshold, $make_jobs);
         my $vendor_cpan_dir = File::Spec->catdir($src, 'vendor', 'cpan');
-        my $cache_dir       = File::Spec->catdir($vendor_cpan_dir, 'cache');
+        my $cpan_cache_dir  = File::Spec->catdir($vendor_cpan_dir, 'cache');
         my $cpanm_bin       = File::Spec->catfile($vendor_cpan_dir, 'bin', 'cpanm');
         my $cpanfile        = File::Spec->catfile($vendor_cpan_dir, 'cpanfile');
-        my $ll_lib          = File::Spec->catdir($local_lib, 'lib', 'perl5');
 
         my $strict_ccflags = query_strict_ccflags($perl_bin);
+        my @cc_args = $cc ne '' ? ("CC=$cc", "LD=$cc") : ();
 
-        my @commands = (
-            [ 'configure', $perl_bin, 'Makefile.PL', "CCFLAGS=$strict_ccflags", 'OPTIMIZE=-O2 -g' ],
-            [ 'build',     'make', "-j$make_jobs" ],
-            [ 'core_test', 'make', 'test' ],
+        my $cfg_sig_file = File::Spec->catfile($src, '.configure.sig');
+        my $want_cfg_sig = compute_configure_sig($perl_bin, $cc, $strict_ccflags, $src);
+        my $have_cfg_sig = read_text_file($cfg_sig_file);
+        my $need_cfg     = (! -f File::Spec->catfile($src, 'Makefile') || $have_cfg_sig ne $want_cfg_sig);
+
+        my @commands;
+        if ($need_cfg) {
+            push @commands, [
+                'configure', undef,
+                $perl_bin, 'Makefile.PL', @cc_args, "CCFLAGS=$strict_ccflags", 'OPTIMIZE=-O2 -g',
+            ];
+        }
+        push @commands, [
+            'build', undef,
+            'make', "-j$make_jobs", @cc_args, "CCFLAGS=$strict_ccflags", 'OPTIMIZE=-O2 -g',
+        ];
+        push @commands, [
+            'load_check', undef,
+            $perl_bin, '-w', '-Mblib', '-e', 'require Perl::JIT',
+        ];
+
+        my @prove_base = (
+            $perl_bin, '-MApp::Prove', '-e',
+            'my $a = App::Prove->new; $a->process_args(@ARGV); exit($a->run ? 0 : 1);',
+            '--', "-j$make_jobs", '--exec', "$perl_bin -Mblib",
+            (@test_files ? @test_files : ('t/')),
         );
 
-        if (-d $cache_dir && -f $cpanm_bin && -f $cpanfile) {
-            push @commands, [
-                'cpan_offline_install',
-                $perl_bin, $cpanm_bin,
-                '--offline', '--notest', '--no-man-pages',
-                '--mirror', "file://$cache_dir", '--mirror-only',
-                '--local-lib-contained', $local_lib,
-                '--installdeps', $vendor_cpan_dir,
-            ];
+        if ($both_thresholds) {
+            push @commands, [ 'core_test_default', { PERL_JIT_THRESHOLD => undef }, @prove_base ];
+            push @commands, [ 'core_test_t1',      { PERL_JIT_THRESHOLD => '1' },   @prove_base ];
+        } else {
+            push @commands, [ 'core_test', { PERL_JIT_THRESHOLD => "$threshold" }, @prove_base ];
+        }
+
+        if (-d $cpan_cache_dir && -f $cpanm_bin && -f $cpanfile) {
+            my $cpan_sig_file = File::Spec->catfile($local_lib, '.cpan-installed.sig');
+            my $want_cpan_sig = compute_cpan_sig($perl_bin, $vendor_cpan_dir);
+            if (read_text_file($cpan_sig_file) ne $want_cpan_sig) {
+                push @commands, [
+                    'cpan_offline_install', undef,
+                    $perl_bin, $cpanm_bin,
+                    '--offline', '--notest', '--no-man-pages',
+                    '--mirror', "file://$cpan_cache_dir", '--mirror-only',
+                    '--local-lib-contained', $local_lib,
+                    '--installdeps', $vendor_cpan_dir,
+                ];
+            }
         }
 
         if ($run_parity && -f File::Spec->catfile($src, 'tools', 'run-cpan-corpus.pl')) {
-            push @commands, [
-                'parity_corpus',
-                $perl_bin, '-Mblib',
-                File::Spec->catfile('tools', 'run-cpan-corpus.pl'),
-                '--perl',      $perl_bin,
-                '--local-lib', $local_lib,
-                '--cache-dir', $cache_dir,
-                '--threshold', $threshold,
-                '--timeout',   $timeout_sec,
-                '--json-out',  File::Spec->catfile($log_dir, 'corpus-parity.json'),
-            ];
+            my $manifest = File::Spec->catfile($src, 'tools', 'cpan-corpus.json');
+            if (-f $manifest) {
+                push @commands, [
+                    'parity_corpus', undef,
+                    $perl_bin,
+                    File::Spec->catfile('tools', 'run-cpan-corpus.pl'),
+                    '--perl',      $perl_bin,
+                    '--jit-root',  $src,
+                    '--manifest',  $manifest,
+                    '--threshold', $threshold,
+                    '--timeout',   $timeout_sec,
+                    '--json-out',  File::Spec->catfile($log_dir, 'corpus-parity.json'),
+                ];
+            }
         }
 
-        my $res = { perl => $perl_bin, steps => [], log_dir => $log_dir };
+        my $res = { perl => $perl_bin, cc => ($cc || 'default'), steps => [], log_dir => $log_dir };
         my $ok  = 1;
 
         for my $cmd (@commands) {
-            my ($step, @argv) = @$cmd;
-            if ($step eq 'parity_corpus' && -d $ll_lib) {
-                splice(@argv, 1, 0, "-I$ll_lib");
+            my ($step, $env_override, @argv) = @$cmd;
+            my %step_env = %clean_env;
+            if ($env_override) {
+                for my $k (keys %$env_override) {
+                    if (defined $env_override->{$k}) {
+                        $step_env{$k} = $env_override->{$k};
+                    } else {
+                        delete $step_env{$k};
+                    }
+                }
             }
-            my $step_res = run_in_pgrp($src, \%clean_env, $timeout_sec, $log_dir, $step, @argv);
+            my $step_res = run_in_pgrp($src, \%step_env, $timeout_sec, $log_dir, $step, @argv);
+            if ($step eq 'load_check' && $step_res->{ok}) {
+                my $err_log = File::Spec->catfile($log_dir, "$step.stderr.log");
+                my $out_log = File::Spec->catfile($log_dir, "$step.stdout.log");
+                if ((-s $err_log // 0) > 0 || (-s $out_log // 0) > 0) {
+                    $step_res->{ok} = JSON::PP::false;
+                    push @{ $step_res->{diagnostics} }, 'Unexpected output/warnings during require Perl::JIT';
+                }
+            }
             push @{ $res->{steps} }, { step => $step, %$step_res };
             if (!$step_res->{ok}) {
                 $ok = 0;
                 last;
+            }
+            if ($step eq 'configure') {
+                write_text_file($cfg_sig_file, $want_cfg_sig);
+            } elsif ($step eq 'cpan_offline_install') {
+                my $cpan_sig_file = File::Spec->catfile($local_lib, '.cpan-installed.sig');
+                write_text_file($cpan_sig_file, compute_cpan_sig($perl_bin, $vendor_cpan_dir));
             }
         }
 
@@ -175,12 +270,14 @@ for my $item (@work_items) {
     }
     $overall_ok = 0 if ($res->{status} // '') ne 'PASS';
     push @results, $res;
+    my $cc_tag = ($res->{cc} && $res->{cc} ne 'default') ? " [cc=$res->{cc}]" : '';
     if (($res->{status} // '') eq 'PASS') {
-        say sprintf("[PASS] %s (%ds)", $res->{perl}, $res->{elapsed_s} // 0);
+        say sprintf("[PASS] %s%s (%ds)", $res->{perl}, $cc_tag, $res->{elapsed_s} // 0);
     } else {
         my $fail_step = ($res->{steps} && @{ $res->{steps} }) ? $res->{steps}[-1] : {};
-        say sprintf("[FAIL] %s (step=%s, rc=%s, sig=%s)",
+        say sprintf("[FAIL] %s%s (step=%s, rc=%s, sig=%s)",
             $res->{perl},
+            $cc_tag,
             $fail_step->{step} // 'unknown',
             $fail_step->{exit_code} // '?',
             $fail_step->{signal} // '?');
@@ -191,7 +288,7 @@ for my $item (@work_items) {
                     my @lines = <$lfh>;
                     close $lfh;
                     if (@lines) {
-                        my $start = @lines > 30 ? @lines - 30 : 0;
+                        my $start = @lines > 40 ? @lines - 40 : 0;
                         say "--- $fail_step->{step}.$ext (tail) ---";
                         print @lines[$start .. $#lines];
                     }
@@ -240,7 +337,7 @@ sub sanitize_label {
 }
 
 sub build_clean_env {
-    my ($perl_bin, $home, $jit_threshold) = @_;
+    my ($perl_bin, $home, $jit_threshold, $j) = @_;
     my @path_dirs = (dirname($perl_bin), '/usr/bin', '/bin');
     for my $extra ('/usr/local/bin', '/opt/homebrew/bin') {
         push @path_dirs, $extra if -d $extra;
@@ -251,7 +348,7 @@ sub build_clean_env {
         TMPDIR               => $home,
         LC_ALL               => 'C',
         NO_COLOR             => '1',
-        HARNESS_OPTIONS      => 'j4',
+        HARNESS_OPTIONS      => "j$j",
         PERL_JIT_THRESHOLD   => "$jit_threshold",
         PERL_JIT_MAX_CODE_MB => '32',
         ASAN_OPTIONS         => 'detect_leaks=0',
@@ -259,10 +356,35 @@ sub build_clean_env {
     );
 }
 
-sub stage_repo_tree {
+sub is_generated_rel {
+    my ($rel) = @_;
+    return 1 if $rel =~ m{\A(?:blib|_build)(?:/|\z)};
+    return 1 if $rel =~ m{\A(?:Makefile|Makefile\.old|MYMETA\.json|MYMETA\.yml|pm_to_blib|JIT\.c|JIT\.bs|JIT\.xsc|minilua|gen_ir_fold_hash|\.configure\.sig)\z};
+    return 1 if $rel =~ m{\.(?:o|so|bundle|dll)\z};
+    return 1 if $rel =~ m{\Avendor/ir/(?:ir_emit_[^/]+\.h|ir_fold_hash\.h)\z};
+    return 0;
+}
+
+sub files_identical {
+    my ($a, $b) = @_;
+    return 0 unless -f $a && -f $b;
+    return 0 if (-s $a) != (-s $b);
+    open my $fa, '<:raw', $a or return 0;
+    open my $fb, '<:raw', $b or return 0;
+    my ($ba, $bb);
+    while (1) {
+        my $na = read($fa, $ba, 65536);
+        my $nb = read($fb, $bb, 65536);
+        return 0 if !defined($na) || !defined($nb) || $na != $nb || $ba ne $bb;
+        last if $na == 0;
+    }
+    return 1;
+}
+
+sub sync_repo_tree {
     my ($from_root, $to_root) = @_;
     my %skip_dirs = map { $_ => 1 } ('.git', 'blib', '_build');
-    my %skip_file = map { $_ => 1 } ('Makefile', 'Makefile.old', 'MYMETA.json', 'MYMETA.yml', 'pm_to_blib', 'JIT.c', 'JIT.bs', 'JIT.xsc', 'minilua', 'gen_ir_fold_hash');
+    my %wanted_src;
 
     find(
         {
@@ -271,27 +393,95 @@ sub stage_repo_tree {
                 return grep {
                     !$skip_dirs{$_}
                     && $_ !~ /\Alocal-/
-                    && $_ !~ /\.(?:o|so|bundle|dll)\z/
-                    && !$skip_file{$_}
                 } @_;
             },
             wanted => sub {
                 my $src_path = $File::Find::name;
                 my $rel      = File::Spec->abs2rel($src_path, $from_root);
                 return if $rel eq '.';
+                if (is_generated_rel($rel)) {
+                    $File::Find::prune = 1 if -d $src_path;
+                    return;
+                }
                 my $dst_path = File::Spec->catfile($to_root, $rel);
                 if (-d $src_path) {
-                    make_path($dst_path);
+                    $wanted_src{$rel} = 'd';
+                    make_path($dst_path) unless -d $dst_path;
                 } elsif (-f $src_path) {
-                    make_path(dirname($dst_path));
-                    copy($src_path, $dst_path) or die "copy($src_path -> $dst_path) failed: $!";
-                    my $mode = (stat($src_path))[2];
-                    chmod($mode & 07777, $dst_path) if defined $mode;
+                    $wanted_src{$rel} = 'f';
+                    if (!files_identical($src_path, $dst_path)) {
+                        make_path(dirname($dst_path));
+                        copy($src_path, $dst_path) or die "copy($src_path -> $dst_path) failed: $!";
+                        my $mode = (stat($src_path))[2];
+                        chmod($mode & 07777, $dst_path) if defined $mode;
+                    }
                 }
             },
         },
         $from_root
     );
+
+    # Remove stale non-generated files in $to_root that disappeared from $from_root
+    my @stale_files;
+    find(
+        {
+            no_chdir => 1,
+            wanted   => sub {
+                my $dst_path = $File::Find::name;
+                my $rel      = File::Spec->abs2rel($dst_path, $to_root);
+                return if $rel eq '.';
+                if (is_generated_rel($rel)) {
+                    $File::Find::prune = 1 if -d $dst_path;
+                    return;
+                }
+                if (-f $dst_path && !$wanted_src{$rel}) {
+                    push @stale_files, $dst_path;
+                }
+            },
+        },
+        $to_root
+    );
+    unlink $_ for @stale_files;
+}
+
+sub compute_configure_sig {
+    my ($perl_bin, $cc_name, $ccflags, $src) = @_;
+    my $sha = Digest::SHA->new(256);
+    $sha->add("perl=$perl_bin\ncc=$cc_name\nccflags=$ccflags\n");
+    for my $f ('Makefile.PL', 'typemap') {
+        my $p = File::Spec->catfile($src, $f);
+        $sha->addfile($p, 'b') if -f $p;
+    }
+    return $sha->hexdigest;
+}
+
+sub compute_cpan_sig {
+    my ($perl_bin, $vendor_cpan_dir) = @_;
+    my $sha = Digest::SHA->new(256);
+    $sha->add("perl=$perl_bin\n");
+    for my $f ('cpanfile', 'SHA256SUMS') {
+        my $p = File::Spec->catfile($vendor_cpan_dir, $f);
+        $sha->addfile($p, 'b') if -f $p;
+    }
+    return $sha->hexdigest;
+}
+
+sub read_text_file {
+    my ($path) = @_;
+    return '' unless -f $path;
+    open my $fh, '<', $path or return '';
+    local $/;
+    my $s = <$fh> // '';
+    close $fh;
+    return $s;
+}
+
+sub write_text_file {
+    my ($path, $content) = @_;
+    make_path(dirname($path));
+    open my $fh, '>', $path or die "Cannot write $path: $!";
+    print {$fh} $content;
+    close $fh;
 }
 
 sub verify_vendor_checksums {

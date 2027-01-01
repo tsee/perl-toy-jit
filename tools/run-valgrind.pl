@@ -1,15 +1,16 @@
 #!/usr/bin/env perl
 use strict;
 use warnings;
+use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use File::Spec;
 use File::Temp qw(tempdir);
 use Getopt::Long qw(GetOptions);
 use POSIX ();
 
-my $repo_root = File::Spec->rel2abs(File::Spec->catdir(dirname(__FILE__), '..'));
-my $default_thr = '../perl5-builds/5.44-thr/bin/perl';
-my $default_rc  = '../perl5-builds/5.44-rc-dbg/bin/perl';
+my $repo_root = abs_path(File::Spec->catdir(dirname(__FILE__), '..'));
+my $default_thr = File::Spec->catfile(dirname($repo_root), 'perl5-builds', '5.44-thr', 'bin', 'perl');
+my $default_rc  = File::Spec->catfile(dirname($repo_root), 'perl5-builds', '5.44-rc-dbg', 'bin', 'perl');
 
 my $perl_bin = (-x $default_thr) ? $default_thr : (-x $default_rc ? $default_rc : $^X);
 my $supp_file = File::Spec->catfile($repo_root, 'tools', 'perl-valgrind.supp');
@@ -17,6 +18,7 @@ my $do_build = 0;
 my $leak_check = 1;
 my $verbose = 0;
 my $jobs = 4;
+my $threshold;
 
 GetOptions(
     'perl=s'         => \$perl_bin,
@@ -25,14 +27,17 @@ GetOptions(
     'leaks!'         => \$leak_check,
     'verbose!'       => \$verbose,
     'jobs=i'         => \$jobs,
-) or die "Usage: $0 [--perl PATH] [--build] [--no-leaks] [--suppressions FILE] [--jobs N] [--verbose] [t/*.t ...]\n";
+    'threshold=i'    => \$threshold,
+) or die "Usage: $0 [--perl PATH] [--build] [--no-leaks] [--suppressions FILE] [--jobs N] [--threshold N] [--verbose] [t/*.t ...]\n";
 
 $jobs = 1 if $jobs < 1;
 
 die "Perl binary not executable: $perl_bin\n" unless -x $perl_bin;
 die "Suppressions file not found: $supp_file\n" unless -f $supp_file;
 
-my @tests = @ARGV ? @ARGV : sort glob(File::Spec->catfile($repo_root, 't', '*.t'));
+my @tests = @ARGV
+    ? map { File::Spec->file_name_is_absolute($_) ? $_ : File::Spec->rel2abs($_) } @ARGV
+    : sort glob(File::Spec->catfile($repo_root, 't', '*.t'));
 die "No test files found\n" unless @tests;
 
 # Query target perl Config via list-form open
@@ -84,6 +89,7 @@ if ($leak_check) {
 
 local $ENV{PERL_DESTRUCT_LEVEL} = '2';
 local $ENV{PERL_VALGRIND}       = '1';
+local $ENV{PERL_JIT_THRESHOLD}  = "$threshold" if defined $threshold;
 
 my $log_dir = tempdir('perljit-vg-XXXXXX', TMPDIR => 1, CLEANUP => 1);
 my $failed  = 0;
