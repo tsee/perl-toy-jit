@@ -443,10 +443,18 @@ typedef struct {
 } CgBlockInfo;
 
 static void
-jit_cg_free_region(JitRegion *reg)
+jit_cg_free_region(pTHX_ JitRegion *reg)
 {
     if (!reg) {
         return;
+    }
+    if (!PL_dirty && reg->call_guards) {
+        U16 i;
+        for (i = 0; i < reg->num_call_guards; i++) {
+            if (reg->call_guards[i].cv) {
+                SvREFCNT_dec((SV *)reg->call_guards[i].cv);
+            }
+        }
     }
     free(reg->snapshots);
     free(reg->slots_buf);
@@ -684,7 +692,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         rej.stage  = "codegen";
         rej.reason = "header_preds_ne_2";
         jit_runtime_record_reject(aTHX_ &rej);
-        jit_cg_free_region(reg);
+        jit_cg_free_region(aTHX_ reg);
         jit_ir_free(&fn);
         return NULL;
     }
@@ -693,21 +701,27 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         rej.stage  = "codegen";
         rej.reason = "snapshot_alloc_failed";
         jit_runtime_record_reject(aTHX_ &rej);
-        jit_cg_free_region(reg);
+        jit_cg_free_region(aTHX_ reg);
         jit_ir_free(&fn);
         return NULL;
     }
 
     if (fn.num_call_guards > 0) {
+        U16 cg_i;
         reg->call_guards = (JitCallGuard *)calloc(fn.num_call_guards, sizeof(JitCallGuard));
         if (!reg->call_guards) {
-            jit_cg_free_region(reg);
+            jit_cg_free_region(aTHX_ reg);
             jit_ir_free(&fn);
             return NULL;
         }
         memcpy(reg->call_guards, fn.call_guards,
                (size_t)fn.num_call_guards * sizeof(JitCallGuard));
         reg->num_call_guards = fn.num_call_guards;
+        for (cg_i = 0; cg_i < reg->num_call_guards; cg_i++) {
+            if (reg->call_guards[cg_i].cv) {
+                SvREFCNT_inc_simple_void_NN((SV *)reg->call_guards[cg_i].cv);
+            }
+        }
     }
 
     if (!g_cpu_inited) {
@@ -1579,31 +1593,41 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_ref f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
                 ir_ref if_nv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_NV_MASK)),
                                            ir_CONST_U32(JIT_SV_READ_NV_EXPECT)));
-                ir_ref ok_ends[2], ok_vals[2];
-                ir_IF_TRUE(if_nv);
-                {
-                    ir_ref d = ir_LOAD_D(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                       (intptr_t)JIT_OFF_XPVNV_NV));
-                    ok_ends[0] = ir_END();
-                    ok_vals[0] = d;
-                }
-                ir_IF_FALSE(if_nv);
-                {
-                    ir_ref if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
-                                               ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
-                    ir_IF_TRUE(if_iv);
-                    {
-                        ir_ref iv = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                               (intptr_t)JIT_OFF_XPVIV_IV));
-                        ok_ends[1] = ir_END();
-                        ok_vals[1] = ir_INT2D(iv);
-                    }
-                    ir_IF_FALSE(if_iv);
+                if (ins->imm_u8 & 1) {
+                    ir_IF_FALSE_cold(if_nv);
                     jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                             &fn.snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_TRUE(if_nv);
+                    val_map[cur] = ir_LOAD_D(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
+                                                           (intptr_t)JIT_OFF_XPVNV_NV));
                 }
-                ir_MERGE_2(ok_ends[0], ok_ends[1]);
-                val_map[cur] = ir_PHI_2(IR_DOUBLE, ok_vals[0], ok_vals[1]);
+                else {
+                    ir_ref ok_ends[2], ok_vals[2];
+                    ir_IF_TRUE(if_nv);
+                    {
+                        ir_ref d = ir_LOAD_D(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
+                                                           (intptr_t)JIT_OFF_XPVNV_NV));
+                        ok_ends[0] = ir_END();
+                        ok_vals[0] = d;
+                    }
+                    ir_IF_FALSE(if_nv);
+                    {
+                        ir_ref if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
+                                                   ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
+                        ir_IF_TRUE(if_iv);
+                        {
+                            ir_ref iv = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
+                                                                  (intptr_t)JIT_OFF_XPVIV_IV));
+                            ok_ends[1] = ir_END();
+                            ok_vals[1] = ir_INT2D(iv);
+                        }
+                        ir_IF_FALSE(if_iv);
+                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                &fn.snaps[ins->snap_id], live_buf, val_map);
+                    }
+                    ir_MERGE_2(ok_ends[0], ok_ends[1]);
+                    val_map[cur] = ir_PHI_2(IR_DOUBLE, ok_vals[0], ok_vals[1]);
+                }
                 break;
             }
 
@@ -2490,7 +2514,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
         if (back_end == IR_UNUSED) {
             ir_free(ctx);
-            jit_cg_free_region(reg);
+            jit_cg_free_region(aTHX_ reg);
             jit_ir_free(&fn);
             return NULL;
         }
@@ -2529,7 +2553,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     jit_ir_free(&fn);
 
     if (!code_fn) {
-        jit_cg_free_region(reg);
+        jit_cg_free_region(aTHX_ reg);
         return NULL;
     }
 

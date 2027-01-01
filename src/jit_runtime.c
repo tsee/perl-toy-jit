@@ -139,10 +139,18 @@ jit_table_find_locked(const OP *op)
 }
 
 static void
-jit_region_free(JitRegion *reg)
+jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
 {
     if (!reg) {
         return;
+    }
+    if (release_svs && !PL_dirty && reg->call_guards) {
+        U16 i;
+        for (i = 0; i < reg->num_call_guards; i++) {
+            if (reg->call_guards[i].cv) {
+                SvREFCNT_dec((SV *)reg->call_guards[i].cv);
+            }
+        }
     }
     free(reg->snapshots);
     free(reg->slots_buf);
@@ -225,7 +233,7 @@ jit_table_evict_op(pTHX_ OP *op)
 
     if (victim) {
         if (!jit_atomic_load_u32(&g_disabled_threads)) {
-            jit_region_free(victim->region);
+            jit_region_free(aTHX_ victim->region, TRUE);
             free(victim);
         }
     }
@@ -519,7 +527,7 @@ jit_atexit_cb(pTHX_ void *ptr)
                 JitEntry *e = g_buckets[i];
                 while (e) {
                     JitEntry *next = e->next;
-                    jit_region_free(e->region);
+                    jit_region_free(aTHX_ e->region, FALSE);
                     free(e);
                     e = next;
                 }
@@ -802,7 +810,7 @@ jit_profile_trampoline(pTHX)
         }
         else {
             if (reg) {
-                jit_region_free(reg);
+                jit_region_free(aTHX_ reg, TRUE);
             }
             entry->state  = JIT_STATE_REJECTED;
             op->op_ppaddr = orig;
@@ -1330,7 +1338,7 @@ jit_helper_croak(pTHX_ const char *msg)
 bool
 jit_check_direct_cv(pTHX_ const JitCallGuard *cg)
 {
-    if (!cg || !cg->cv) {
+    if (!cg || !cg->cv || PL_sub_generation != cg->sub_gen) {
         return FALSE;
     }
     if (cg->gv) {
@@ -1340,8 +1348,7 @@ jit_check_direct_cv(pTHX_ const JitCallGuard *cg)
         return (GvGP(cg->gv)->gp_cv == cg->cv && CvROOT(cg->cv) == cg->cv_root)
                ? TRUE : FALSE;
     }
-    return (PL_sub_generation == cg->sub_gen && CvROOT(cg->cv) == cg->cv_root)
-           ? TRUE : FALSE;
+    return (CvROOT(cg->cv) == cg->cv_root) ? TRUE : FALSE;
 }
 
 bool
