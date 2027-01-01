@@ -1484,3 +1484,45 @@ jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
     }
     return TRUE;
 }
+
+bool
+jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash)
+{
+    if (!hv || !keysv) {
+        return FALSE;
+    }
+    return hv_exists_ent(hv, keysv, hash) ? TRUE : FALSE;
+}
+
+bool
+jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av)
+{
+    if (!av || av == iter_av
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT) {
+        return FALSE;
+    }
+    av_push(av, newSViv(val));
+    return TRUE;
+}
+
+bool
+jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av)
+{
+    if (!av || av == iter_av
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT) {
+        return FALSE;
+    }
+    av_push(av, newSVnv(val));
+    return TRUE;
+}
+
+bool
+jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av)
+{
+    if (!av || !val || av == iter_av || SvGMAGICAL(val)
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT) {
+        return FALSE;
+    }
+    av_push(av, newSVsv(val));
+    return TRUE;
+}

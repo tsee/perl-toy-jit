@@ -215,6 +215,10 @@ bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out
 bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs);
+bool jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash);
+bool jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av);
+bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);
+bool jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 

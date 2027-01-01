@@ -126,6 +126,16 @@ typedef enum {
     JIR_LIST_COUNT,
     JIR_LOAD_LIST_ELEM,
 
+    /* M5 array, hash-exists, and ref builtins */
+    JIR_AV_LEN,
+    JIR_AV_FILL,
+    JIR_HV_EXISTS_CONST,
+    JIR_HV_EXISTS_DYN,
+    JIR_SV_IS_REF,
+    JIR_AV_PUSH_IV,
+    JIR_AV_PUSH_NV,
+    JIR_AV_PUSH_SV,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -238,6 +248,8 @@ typedef struct {
     U16          num_call_guards;
     JitCallGuard call_guards[JIT_MAX_CALL_GUARDS];
 } JitFunc;
+
+#define JIT_DYN_KEY_RUNTIME ((U32)0xFFFFFFFFu)
 
 void jit_ir_init(JitFunc *fn);
 void jit_ir_free(JitFunc *fn);

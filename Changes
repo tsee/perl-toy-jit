@@ -53,3 +53,7 @@ Revision history for Perl::JIT
       for $x, OPpITER_DEF default $_ + $_->{k}, and JIT_LOOP_PATTERN_LIST for
       keys %h, list literals, and reverse @a / reverse lo..hi), plus
       t/13-m4-loop-shapes.t.
+    - M5: add classic Perl 5 pure-leaf inlining (my ($self, ...) = @_;,
+      my $self = shift;, OP_RETURN), scalar(@a)/scalar(@$r)/$#a,
+      exists $h{$k}/$href->{$k}, ref($x) boolean guard, and push @out, $x,
+      plus t/14-m5-builtins-and-classic-inline.t.
