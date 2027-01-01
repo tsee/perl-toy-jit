@@ -1476,11 +1476,15 @@ fe_is_pure_leaf_op(const FeCtx *fe, const OP *op)
 #ifdef MULTIPLICITY
     pTHX = fe ? fe->my_perl : NULL;
 #endif
-    if (!op || (op->op_flags & OPf_MOD)) {
+    if (!op) {
         return FALSE;
     }
     if (op->op_type == OP_CONST) {
+        /* Call arguments inherit OPf_MOD from OP_ENTERSUB even on immutable constants. */
         return TRUE;
+    }
+    if (op->op_flags & OPf_MOD) {
+        return FALSE;
     }
     if (op->op_type == OP_PADSV) {
         return !(op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))

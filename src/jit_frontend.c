@@ -3235,6 +3235,14 @@ fe_dfs_rpo(FeCtx *fe, U16 bb_id, U8 *vis, U16 *rpo, U16 *rpo_pos)
             if (b_t < 0 || !fe_dfs_rpo(fe, fe->bmap[b_t].bb_id, vis, rpo, rpo_pos)) return FALSE;
             break;
         }
+        if (op->op_type == OP_COND_EXPR) {
+            OP *join = NULL;
+            if (!fe_has_op(fe, cLOGOPx(op)->op_other)
+                && fe_is_leaf_select_cond(fe, op, &join)) {
+                op = join;
+                continue;
+            }
+        }
         if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
             I32 b_o = fe_find_bmap(fe, cLOGOPx(op)->op_other);
             I32 b_n = fe_find_bmap(fe, op->op_next);
@@ -3319,6 +3327,11 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
 
     for (i = 0; i < fe.num_ops; i++) {
         OP *op = fe.ops[i];
+        if (op->op_type == OP_COND_EXPR
+            && !fe_has_op(&fe, cLOGOPx(op)->op_other)
+            && fe_is_leaf_select_cond(&fe, op, NULL)) {
+            continue;
+        }
         if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
             OP *oth = cLOGOPx(op)->op_other;
             OP *nxt = op->op_next;
@@ -3344,9 +3357,17 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
                 t1 = fe.continue_op;
             }
             else {
-                t1 = op->op_next;
-                if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
-                    t2 = cLOGOPx(op)->op_other;
+                OP *join = NULL;
+                if (op->op_type == OP_COND_EXPR
+                    && !fe_has_op(&fe, cLOGOPx(op)->op_other)
+                    && fe_is_leaf_select_cond(&fe, op, &join)) {
+                    t1 = join;
+                }
+                else {
+                    t1 = op->op_next;
+                    if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
+                        t2 = cLOGOPx(op)->op_other;
+                    }
                 }
             }
             for (j = 0; j < fe.num_ops; j++) {
@@ -3538,6 +3559,14 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
                 }
                 if (op->op_type == OP_ITER) {
                     break;
+                }
+                if (op->op_type == OP_COND_EXPR) {
+                    OP *join = NULL;
+                    if (!fe_has_op(&fe, cLOGOPx(op)->op_other)
+                        && fe_is_leaf_select_cond(&fe, op, &join)) {
+                        op = join;
+                        continue;
+                    }
                 }
                 if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
                     if (cLOGOPx(op)->op_other == fe.cond_start) n_back++;

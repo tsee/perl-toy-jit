@@ -385,7 +385,8 @@ fe_callee_span_ret_type(pTHX_ const FeCalleePlan *plan, OP *const *ops, U16 num_
 }
 
 static bool
-fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan *plan)
+fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, bool is_class_method,
+                             FeCalleePlan *plan)
 {
     OP *op;
     OP *br_op = NULL;
@@ -518,7 +519,7 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
     }
 
 #ifdef ObjectFIELDS
-    if (is_method && op && op->op_type == OP_METHSTART) {
+    if (is_method && !is_class_method && op && op->op_type == OP_METHSTART) {
         U32 max_fix = 0;
         if (!jit_extract_methstart_fields(op, plan->fields, JIT_MAX_VARS,
                                           &plan->n_fields, &max_fix)) {
@@ -527,8 +528,13 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
         }
         op = op->op_next;
     }
+    else if (is_class_method && op && op->op_type == OP_METHSTART) {
+        PL_curpad = saved_curpad;
+        return FALSE;
+    }
 #else
     PERL_UNUSED_ARG(is_method);
+    PERL_UNUSED_ARG(is_class_method);
 #endif
 
     if (!fe_validate_callee_linear(aTHX_ cv, plan, op, plan->ops, &plan->num_ops, &csp, &br_op)) {
@@ -586,6 +592,374 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
                         ? fe_callee_span_ret_type(aTHX_ plan, plan->ops, plan->num_ops,
                                                   &plan->ret_is_arith, &plan->ret_param_idx)
                         : JT_SV;
+    return TRUE;
+}
+
+static bool
+fe_validate_ctor_callee(pTHX_ CV *cv, U8 argc, bool is_class_method,
+                        bool have_const_kv_args, SV *const *call_keys, U8 n_call_pairs,
+                        FeCtorPlan *ctor)
+{
+    OP *op;
+    SV **saved_curpad = PL_curpad;
+    PADOFFSET param_padix[JIT_PERL_CALL_MAX_ARGS];
+    U8 n_pos = 0;
+    PADOFFSET slurpy_hv_padix = 0;
+    bool has_prologue = FALSE;
+
+    memset(ctor, 0, sizeof(*ctor));
+    memset(param_padix, 0, sizeof(param_padix));
+
+    if (!cv || SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
+        || !CvSTART(cv) || !CvROOT(cv) || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv)) {
+        return FALSE;
+    }
+    if (CvPADLIST(cv) && PadlistMAX(CvPADLIST(cv)) >= 1) {
+        PL_curpad = PadARRAY(PadlistARRAY(CvPADLIST(cv))[1]);
+    }
+
+    op = CvSTART(cv);
+    while (op && (op->op_type == OP_NEXTSTATE || op->op_type == OP_NULL)) {
+        if (op->op_type == OP_NEXTSTATE
+            && (CopHINTS_get((const COP *)op) & (HINT_BYTES | HINT_LOCALE))) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        op = op->op_next;
+    }
+    if (!op) {
+        PL_curpad = saved_curpad;
+        return FALSE;
+    }
+
+    if (op->op_type == OP_MULTIPARAM) {
+        struct op_multiparam_aux *aux =
+            (struct op_multiparam_aux *)cUNOP_AUXx(op)->op_aux;
+        U8 i;
+        if (!aux || aux->n_named != 0 || aux->min_args != aux->n_positional
+            || aux->n_positional > JIT_PERL_CALL_MAX_ARGS) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        if (aux->slurpy == '%') {
+            if (!have_const_kv_args || aux->n_positional != 1
+                || aux->slurpy_padix == 0 || aux->param_padix[0] == 0
+                || argc != (U8)(1 + n_call_pairs * 2)) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            param_padix[0]  = aux->param_padix[0];
+            n_pos           = 1;
+            slurpy_hv_padix = aux->slurpy_padix;
+        }
+        else if (aux->slurpy == 0) {
+            if (aux->n_positional != (size_t)argc) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            for (i = 0; i < argc; i++) {
+                if (aux->param_padix[i] == 0) {
+                    PL_curpad = saved_curpad;
+                    return FALSE;
+                }
+                param_padix[i] = aux->param_padix[i];
+            }
+            n_pos = argc;
+        }
+        else {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        has_prologue = TRUE;
+        op = op->op_next;
+    }
+    else if (op->op_type == OP_PADRANGE) {
+        U8 cnt = (U8)(op->op_private & OPpPADRANGE_COUNTMASK);
+        U8 i;
+        OP *aassign = op->op_next;
+        PADNAMELIST *pnl = CvPADLIST(cv) ? PadlistNAMES(CvPADLIST(cv)) : NULL;
+        if (!(op->op_private & OPpLVAL_INTRO) || !(op->op_flags & OPf_SPECIAL)
+            || !pnl || cnt < 1 || cnt > JIT_PERL_CALL_MAX_ARGS || op->op_targ == 0
+            || !aassign || aassign->op_type != OP_AASSIGN
+            || (aassign->op_flags & OPf_MOD)
+            || (aassign->op_flags & OPf_WANT) != OPf_WANT_VOID) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        if (cnt == 2) {
+            PADNAME *pn0 = (op->op_targ <= (PADOFFSET)PadnamelistMAX(pnl))
+                           ? PadnamelistARRAY(pnl)[op->op_targ] : NULL;
+            PADNAME *pn1 = (op->op_targ + 1 <= (PADOFFSET)PadnamelistMAX(pnl))
+                           ? PadnamelistARRAY(pnl)[op->op_targ + 1] : NULL;
+            if (pn0 && PadnamePV(pn0) && PadnamePV(pn0)[0] == '$'
+                && pn1 && PadnamePV(pn1) && PadnamePV(pn1)[0] == '%') {
+                if (!have_const_kv_args || argc != (U8)(1 + n_call_pairs * 2)) {
+                    PL_curpad = saved_curpad;
+                    return FALSE;
+                }
+                param_padix[0]  = op->op_targ;
+                n_pos           = 1;
+                slurpy_hv_padix = op->op_targ + 1;
+                has_prologue    = TRUE;
+                op              = aassign->op_next;
+            }
+        }
+        if (!has_prologue) {
+            if (cnt > argc || (aassign->op_private & OPpASSIGN_COMMON_AGG)) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            for (i = 0; i < cnt; i++) {
+                PADOFFSET pix = op->op_targ + i;
+                PADNAME *pn = (pix <= (PADOFFSET)PadnamelistMAX(pnl))
+                              ? PadnamelistARRAY(pnl)[pix] : NULL;
+                if (!pn || !PadnamePV(pn) || PadnamePV(pn)[0] != '$') {
+                    PL_curpad = saved_curpad;
+                    return FALSE;
+                }
+                param_padix[i] = pix;
+            }
+            n_pos        = cnt;
+            has_prologue = TRUE;
+            op           = aassign->op_next;
+        }
+    }
+    else if (op->op_type == OP_SHIFT) {
+        U8 next_p = 0;
+        while (op && op->op_type == OP_SHIFT) {
+            OP *st = op->op_next;
+            if ((op->op_flags & OPf_KIDS) || !st || st->op_type != OP_PADSV_STORE
+                || !(st->op_private & OPpLVAL_INTRO) || st->op_targ == 0
+                || next_p >= argc || next_p >= JIT_PERL_CALL_MAX_ARGS) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            param_padix[next_p++] = st->op_targ;
+            op = st->op_next;
+            while (op && (op->op_type == OP_NEXTSTATE || op->op_type == OP_NULL)) {
+                if (op->op_type == OP_NEXTSTATE
+                    && (CopHINTS_get((const COP *)op) & (HINT_BYTES | HINT_LOCALE))) {
+                    PL_curpad = saved_curpad;
+                    return FALSE;
+                }
+                op = op->op_next;
+            }
+        }
+        if (next_p == 0) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        n_pos        = next_p;
+        has_prologue = TRUE;
+    }
+
+    if (!has_prologue) {
+        PL_curpad = saved_curpad;
+        return FALSE;
+    }
+
+    while (op && (op->op_type == OP_NEXTSTATE || op->op_type == OP_NULL
+                  || op->op_type == OP_ENTER || op->op_type == OP_LEAVE
+                  || op->op_type == OP_UNSTACK)) {
+        if (op->op_type == OP_NEXTSTATE
+            && (CopHINTS_get((const COP *)op) & (HINT_BYTES | HINT_LOCALE))) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        op = op->op_next;
+    }
+    /* Optional pushmark for explicit `return bless { ... }, $class;` */
+    if (op && op->op_type == OP_PUSHMARK && op->op_next
+        && op->op_next->op_type == OP_PUSHMARK) {
+        op = op->op_next;
+    }
+    if (!op || op->op_type != OP_PUSHMARK) {
+        PL_curpad = saved_curpad;
+        return FALSE;
+    }
+    op = op->op_next;
+
+    /* Parse key => val pairs until OP_ANONHASH */
+    while (op && op->op_type != OP_ANONHASH) {
+        FeCtorField *f;
+        SV *out_ksv;
+        U8 pi;
+        if (ctor->nfields >= (JIT_ANON_MAX_ITEMS / 2)) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        /* Key must be a plain PV constant */
+        if (op->op_type != OP_CONST) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        out_ksv = cSVOPx_sv(op);
+        if (!out_ksv || !SvPOK(out_ksv) || SvGMAGICAL(out_ksv)) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        f = &ctor->fields[ctor->nfields++];
+        memset(f, 0, sizeof(*f));
+        f->out_key       = out_ksv;
+        f->arg_idx       = -1;
+        f->dor_param_idx = -1;
+        op = op->op_next;
+        if (!op) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+
+        /* Value: $args{const_key}, positional $param, or OP_CONST */
+        if (op->op_type == OP_MULTIDEREF && slurpy_hv_padix != 0) {
+            MderefPlan mp;
+            I32 match_arg = -1;
+            int p_i;
+            if (!fe_decode_multideref(aTHX_ op, &mp)
+                || mp.num_steps != 1 || mp.is_mod || mp.is_defer
+                || mp.is_exists || mp.is_delete
+                || mp.steps[0].kind != MSTEP_PAD_HV
+                || mp.steps[0].root_padix != slurpy_hv_padix
+                || !mp.steps[0].is_const_idx
+                || !mp.steps[0].key_sv || !SvPOK(mp.steps[0].key_sv)
+                || SvGMAGICAL(mp.steps[0].key_sv)) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            /* Scan last-to-first for Perl's last-wins hash assignment semantics */
+            for (p_i = (int)n_call_pairs - 1; p_i >= 0; p_i--) {
+                if (sv_eq(call_keys[p_i], mp.steps[0].key_sv)) {
+                    match_arg = 1 + p_i * 2 + 1;
+                    break;
+                }
+            }
+            f->kind    = CTOR_VAL_ARG_HASH;
+            f->arg_idx = (I8)match_arg;
+            op = op->op_next;
+        }
+        else if (op->op_type == OP_PADSV) {
+            I8 pidx = -1;
+            if ((op->op_flags & OPf_MOD)
+                || (op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                || op->op_targ == 0) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            for (pi = 0; pi < n_pos; pi++) {
+                if (param_padix[pi] == op->op_targ) {
+                    pidx = (I8)pi;
+                    break;
+                }
+            }
+            if (pidx < 0) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            f->kind    = CTOR_VAL_PARAM;
+            f->arg_idx = pidx;
+            op = op->op_next;
+        }
+        else if (op->op_type == OP_CONST) {
+            JitType ct = JT_VOID;
+            if (!fe_const_type(aTHX_ op, &ct, NULL, NULL)) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            f->kind     = CTOR_VAL_CONST;
+            f->const_op = op;
+            op = op->op_next;
+        }
+        else {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+
+        /* Optional // default */
+        if (op && op->op_type == OP_DOR && f->kind != CTOR_VAL_CONST) {
+            OP *rhs = cLOGOPx(op)->op_other;
+            U8 want = (op->op_flags & OPf_WANT);
+            if ((want != OPf_WANT_SCALAR && want != OPf_WANT_LIST)
+                || (op->op_flags & OPf_MOD)
+                || !rhs || rhs->op_next != op->op_next) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            if (rhs->op_type == OP_CONST) {
+                JitType ct = JT_VOID;
+                if (!fe_const_type(aTHX_ rhs, &ct, NULL, NULL)) {
+                    PL_curpad = saved_curpad;
+                    return FALSE;
+                }
+                f->has_dor    = TRUE;
+                f->dor_rhs_op = rhs;
+            }
+            else if (rhs->op_type == OP_PADSV) {
+                I8 dpidx = -1;
+                if ((rhs->op_flags & OPf_MOD)
+                    || (rhs->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                    || rhs->op_targ == 0) {
+                    PL_curpad = saved_curpad;
+                    return FALSE;
+                }
+                for (pi = 0; pi < n_pos; pi++) {
+                    if (param_padix[pi] == rhs->op_targ) {
+                        dpidx = (I8)pi;
+                        break;
+                    }
+                }
+                if (dpidx < 0) {
+                    PL_curpad = saved_curpad;
+                    return FALSE;
+                }
+                f->has_dor       = TRUE;
+                f->dor_rhs_op    = rhs;
+                f->dor_param_idx = dpidx;
+            }
+            else {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            op = op->op_next;
+        }
+    }
+
+    if (!op || op->op_type != OP_ANONHASH
+        || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+        || (op->op_flags & OPf_MOD)) {
+        PL_curpad = saved_curpad;
+        return FALSE;
+    }
+    op = op->op_next;
+
+    /* Optional `bless { ... }, $class` */
+    if (op && op->op_type == OP_PADSV
+        && !(op->op_flags & OPf_MOD)
+        && !(op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+        && n_pos >= 1 && op->op_targ == param_padix[0]
+        && op->op_next && op->op_next->op_type == OP_BLESS) {
+        OP *bless_op = op->op_next;
+        if (!is_class_method
+            || (bless_op->op_flags & OPf_MOD)
+            || !(bless_op->op_flags & OPf_KIDS)
+            || fe_listop_argc(bless_op) != 2) {
+            PL_curpad = saved_curpad;
+            return FALSE;
+        }
+        ctor->bless_with_class = TRUE;
+        op = bless_op->op_next;
+    }
+
+    while (op && (op->op_type == OP_NULL || op->op_type == OP_LEAVE)) {
+        op = op->op_next;
+    }
+    if (!op || (op->op_type != OP_LEAVESUB
+                && !(op->op_type == OP_RETURN
+                     && (op->op_flags & OPf_WANT) != OPf_WANT_LIST))) {
+        PL_curpad = saved_curpad;
+        return FALSE;
+    }
+
+    PL_curpad = saved_curpad;
+    ctor->is_ctor = TRUE;
     return TRUE;
 }
 
@@ -648,6 +1022,11 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
     int arg_cnt = 0;
     PADOFFSET invocant_padix = 0;
     bool is_method = FALSE;
+    bool is_class_method = FALSE;
+    bool have_cv = FALSE;
+    bool have_const_kv_args = FALSE;
+    SV *call_keys[JIT_ANON_MAX_ITEMS / 2];
+    U8 n_call_pairs = 0;
     CV *cv = NULL;
     HV *stash = NULL;
     JitCallGuard cg;
@@ -696,86 +1075,154 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
 
     memset(&cg, 0, sizeof(cg));
     memset(&ic, 0, sizeof(ic));
+    memset(call_keys, 0, sizeof(call_keys));
 
-    /* Try Tier 1 (inline leaf) and Tier 2 (direct sub-JIT) when arg_cnt <= JIT_MAX_INLINE_ARGS */
-    if (arg_cnt <= JIT_MAX_INLINE_ARGS) {
-        bool have_cv = FALSE;
-        if (dispatch_op->op_type == OP_GV) {
-            SV *gv_sv = (SV *)cGVOPx_gv(dispatch_op);
-            if (gv_sv) {
-                if (isGV(gv_sv)) {
-                    if (GvGP((GV *)gv_sv)) {
-                        cv = GvCVu((GV *)gv_sv);
-                        cg.gv = (GV *)gv_sv;
-                    }
+    /* Resolve direct sub or method target CV (including class-method OP_CONST invocant) */
+    if (dispatch_op->op_type == OP_GV) {
+        SV *gv_sv = (SV *)cGVOPx_gv(dispatch_op);
+        if (gv_sv) {
+            if (isGV(gv_sv)) {
+                if (GvGP((GV *)gv_sv)) {
+                    cv = GvCVu((GV *)gv_sv);
+                    cg.gv = (GV *)gv_sv;
                 }
-                else if (SvROK(gv_sv) && SvTYPE(SvRV(gv_sv)) == SVt_PVCV) {
-                    cv = (CV *)SvRV(gv_sv);
-                    cg.gv = NULL;
-                }
-                if (cv) {
-                    cg.kind    = JIT_CGUARD_DIRECT;
-                    cg.cv      = cv;
-                    cg.cv_root = CvROOT(cv);
-                    cg.sub_gen = PL_sub_generation;
-                    have_cv    = TRUE;
-                }
+            }
+            else if (SvROK(gv_sv) && SvTYPE(SvRV(gv_sv)) == SVt_PVCV) {
+                cv = (CV *)SvRV(gv_sv);
+                cg.gv = NULL;
+            }
+            if (cv) {
+                cg.kind    = JIT_CGUARD_DIRECT;
+                cg.cv      = cv;
+                cg.cv_root = CvROOT(cv);
+                cg.sub_gen = PL_sub_generation;
+                have_cv    = TRUE;
             }
         }
-        else {
-            OP *a0 = arg0;
-            bool ok_inv = FALSE;
-            while (a0 && a0->op_type == OP_NULL && (a0->op_flags & OPf_KIDS)) {
-                a0 = cUNOPx(a0)->op_first;
-            }
-            if (arg_cnt >= 1 && a0) {
-                if (a0->op_type == OP_PADSV
-                    && !(a0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
-                    && a0->op_targ != 0) {
-                    invocant_padix = a0->op_targ;
-                    ok_inv = TRUE;
-                }
-                else if (a0->op_type == OP_GVSV
-                         && fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
-                         && cGVOPx_gv(a0) == PL_defgv) {
-                    invocant_padix = 0;
-                    ok_inv = TRUE;
+    }
+    else {
+        OP *a0 = arg0;
+        bool ok_inv = FALSE;
+        SV *class_sv = NULL;
+        while (a0 && a0->op_type == OP_NULL && (a0->op_flags & OPf_KIDS)) {
+            a0 = cUNOPx(a0)->op_first;
+        }
+        if (arg_cnt >= 1 && a0) {
+            if (a0->op_type == OP_CONST) {
+                SV *csv = cSVOPx_sv(a0);
+                if (csv && SvPOK(csv) && !SvGMAGICAL(csv) && SvCUR(csv) > 0) {
+                    class_sv        = csv;
+                    is_class_method = TRUE;
+                    ok_inv          = TRUE;
                 }
             }
-            if (ok_inv) {
-                SV *meth_sv = cMETHOPx_meth(dispatch_op);
+            else if (a0->op_type == OP_PADSV
+                     && !(a0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                     && a0->op_targ != 0) {
+                invocant_padix = a0->op_targ;
+                ok_inv = TRUE;
+            }
+            else if (a0->op_type == OP_GVSV
+                     && fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
+                     && cGVOPx_gv(a0) == PL_defgv) {
+                invocant_padix = 0;
+                ok_inv = TRUE;
+            }
+        }
+        if (ok_inv) {
+            SV *meth_sv = cMETHOPx_meth(dispatch_op);
+            if (is_class_method) {
+                stash = meth_sv ? gv_stashsv(class_sv, 0) : NULL;
+            }
+            else {
                 SV *sample = meth_sv ? fe_sample_pad_sv(aTHX_ fe, invocant_padix) : NULL;
                 if (sample && SvROK(sample) && SvOBJECT(SvRV(sample))) {
                     stash = SvSTASH(SvRV(sample));
-                    if (stash) {
-                        const char *pname = HvNAME(stash);
-                        STRLEN plen       = pname ? HvNAMELEN(stash) : 0;
-                        struct mro_meta *meta = HvMROMETA(stash);
-                        if (pname && plen > 0 && plen < sizeof(cg.pkg_name) && meta) {
-                            GV *mgv = gv_fetchmethod_sv_flags(stash, meth_sv, 0);
-                            if (mgv && isGV(mgv) && GvCV(mgv)) {
-                                cv = GvCV(mgv);
-                                is_method = TRUE;
-                                cg.kind      = JIT_CGUARD_METHOD;
-                                cg.cv        = cv;
-                                cg.cv_root   = CvROOT(cv);
-                                cg.stash     = stash;
-                                memcpy(cg.pkg_name, pname, plen);
-                                cg.pkg_name[plen] = '\0';
-                                cg.pkg_len   = plen;
-                                cg.pkg_utf8  = HvNAMEUTF8(stash) ? 1 : 0;
-                                cg.pkg_gen   = meta->pkg_gen;
-                                cg.cache_gen = meta->cache_gen;
-                                cg.sub_gen   = PL_sub_generation;
-                                have_cv      = TRUE;
-                            }
-                        }
+                }
+            }
+            if (stash && meth_sv) {
+                const char *pname = HvNAME(stash);
+                STRLEN plen       = pname ? HvNAMELEN(stash) : 0;
+                struct mro_meta *meta = HvMROMETA(stash);
+                if (pname && plen > 0 && plen < sizeof(cg.pkg_name) && meta) {
+                    GV *mgv = gv_fetchmethod_sv_flags(stash, meth_sv, 0);
+                    if (mgv && isGV(mgv) && GvCV(mgv)) {
+                        cv = GvCV(mgv);
+                        is_method = TRUE;
+                        cg.kind      = JIT_CGUARD_METHOD;
+                        cg.cv        = cv;
+                        cg.cv_root   = CvROOT(cv);
+                        cg.stash     = stash;
+                        memcpy(cg.pkg_name, pname, plen);
+                        cg.pkg_name[plen] = '\0';
+                        cg.pkg_len   = plen;
+                        cg.pkg_utf8  = HvNAMEUTF8(stash) ? 1 : 0;
+                        cg.pkg_gen   = meta->pkg_gen;
+                        cg.cache_gen = meta->cache_gen;
+                        cg.sub_gen   = PL_sub_generation;
+                        have_cv      = TRUE;
                     }
                 }
             }
         }
+    }
 
-        if (have_cv && fe_validate_pure_leaf_callee(aTHX_ cv, (U8)arg_cnt, is_method, &ic.plan)) {
+    /* Extract compile-time const PV keys for `%args`-style calls: Class->new(k1 => v1, ...) */
+    if (have_cv && arg_cnt >= 1 && ((arg_cnt - 1) & 1) == 0
+        && (arg_cnt - 1) <= JIT_ANON_MAX_ITEMS) {
+        int idx = 0;
+        bool all_const_keys = TRUE;
+        for (k = OpSIBLING(arg0); k && k != last_k; k = OpSIBLING(k), idx++) {
+            if ((idx & 1) == 0) {
+                OP *kop = k;
+                SV *ksv;
+                while (kop && kop->op_type == OP_NULL && (kop->op_flags & OPf_KIDS)) {
+                    kop = cUNOPx(kop)->op_first;
+                }
+                if (!kop || kop->op_type != OP_CONST) {
+                    all_const_keys = FALSE;
+                    break;
+                }
+                ksv = cSVOPx_sv(kop);
+                if (!ksv || !SvPOK(ksv) || SvGMAGICAL(ksv)) {
+                    all_const_keys = FALSE;
+                    break;
+                }
+                call_keys[idx / 2] = ksv;
+            }
+        }
+        if (all_const_keys) {
+            have_const_kv_args = TRUE;
+            n_call_pairs       = (U8)((arg_cnt - 1) / 2);
+        }
+    }
+
+    /* Tier 1a: pure hash-object constructor inlining (elides %args HV + call frame) */
+    if (have_cv && !(entersub_op->op_flags & OPf_MOD)
+        && fe_validate_ctor_callee(aTHX_ cv, (U8)arg_cnt, is_class_method,
+                                   have_const_kv_args, call_keys, n_call_pairs, &ic.ctor)) {
+        gidx = fe_add_call_guard(fe, &cg);
+        if (gidx >= 0) {
+            ic.pushmark_op           = pushmark_op;
+            ic.dispatch_op           = dispatch_op;
+            ic.entersub_op           = entersub_op;
+            ic.is_method             = is_method;
+            ic.is_class_method       = is_class_method;
+            ic.argc                  = (U8)arg_cnt;
+            ic.callee_cv             = cv;
+            ic.expected_stash        = stash;
+            ic.guard_idx             = (U16)gidx;
+            ic.plan.returns_val      = TRUE;
+            ic.plan.ret_type         = JT_SV;
+            ic.plan.ret_param_idx    = -1;
+            fe->inline_calls[fe->num_inline_calls++] = ic;
+            return TRUE;
+        }
+    }
+
+    /* Tier 1b (inline leaf) and Tier 2 (direct sub-JIT) when arg_cnt <= JIT_MAX_INLINE_ARGS */
+    if (have_cv && arg_cnt <= JIT_MAX_INLINE_ARGS) {
+        if (fe_validate_pure_leaf_callee(aTHX_ cv, (U8)arg_cnt, is_method, is_class_method, &ic.plan)) {
             if ((entersub_op->op_flags & OPf_WANT) == OPf_WANT_VOID || ic.plan.returns_val) {
                 U16 li;
                 bool lex_ok = TRUE;
@@ -792,14 +1239,15 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
                 if (lex_ok) {
                     gidx = fe_add_call_guard(fe, &cg);
                     if (gidx >= 0) {
-                        ic.pushmark_op    = pushmark_op;
-                        ic.dispatch_op    = dispatch_op;
-                        ic.entersub_op    = entersub_op;
-                        ic.is_method      = is_method;
-                        ic.argc           = (U8)arg_cnt;
-                        ic.callee_cv      = cv;
-                        ic.expected_stash = stash;
-                        ic.guard_idx      = (U16)gidx;
+                        ic.pushmark_op     = pushmark_op;
+                        ic.dispatch_op     = dispatch_op;
+                        ic.entersub_op     = entersub_op;
+                        ic.is_method       = is_method;
+                        ic.is_class_method = is_class_method;
+                        ic.argc            = (U8)arg_cnt;
+                        ic.callee_cv       = cv;
+                        ic.expected_stash  = stash;
+                        ic.guard_idx       = (U16)gidx;
                         fe->inline_calls[fe->num_inline_calls++] = ic;
                         return TRUE;
                     }
@@ -807,7 +1255,7 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
             }
         }
 
-        if (have_cv) {
+        if (!is_class_method) {
             /* Tier 2: direct loop-to-sub-JIT call if callee is already sub-JIT compiled */
             JitRegion *sub_reg = jit_runtime_lookup_sub_region(aTHX_ cv);
             if (sub_reg && sub_reg->sub_inner_fn && sub_reg->sub_alive
@@ -1587,6 +2035,157 @@ fe_lower_callee_span(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
     return TRUE;
 }
 
+static bool
+fe_lower_inline_ctor(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
+                     const OpStackEntry *args, I32 cur_call_snap,
+                     OpStackEntry *out_res, bool *out_has_res)
+{
+    const FeCtorPlan *ctor = &ic->ctor;
+    U16 site_idx;
+    JitAnonSite *as;
+    U8 fi;
+    I32 aid;
+
+    if (fe->fn->num_anon_sites >= JIT_MAX_ANON_SITES
+        || ctor->nfields > (JIT_ANON_MAX_ITEMS / 2)) {
+        return FALSE;
+    }
+    site_idx = fe->fn->num_anon_sites++;
+    as = &fe->fn->anon_sites[site_idx];
+    memset(as, 0, sizeof(*as));
+    as->is_hash     = 1;
+    as->nitems      = (U8)(ctor->nfields * 2);
+    as->bless_stash = ctor->bless_with_class ? ic->expected_stash : NULL;
+
+    for (fi = 0; fi < ctor->nfields; fi++) {
+        const FeCtorField *f = &ctor->fields[fi];
+        I32 val_id = JIT_VAL_NONE;
+        JitType vt = JT_VOID;
+
+        if (f->kind == CTOR_VAL_CONST) {
+            I64 iv = 0;
+            double nv = 0.0;
+            if (!fe_const_type(aTHX_ f->const_op, &vt, &iv, &nv)) {
+                return FALSE;
+            }
+            if (vt == JT_I64)      val_id = jit_ir_emit_const_i64(fe->fn, bb_id, iv);
+            else if (vt == JT_F64) val_id = jit_ir_emit_const_f64(fe->fn, bb_id, nv);
+            else {
+                val_id = jit_ir_emit(fe->fn, bb_id, JIR_CONST_SV, JT_SV, JIT_VAL_NONE, JIT_VAL_NONE);
+                if (val_id >= 0) fe->fn->insns[val_id].imm_ptr = (void *)cSVOPx_sv(f->const_op);
+            }
+            if (val_id < 0) return FALSE;
+        }
+        else if (f->kind == CTOR_VAL_ARG_HASH && f->arg_idx < 0) {
+            /* Key omitted at call site -> $args{k} is guaranteed undef */
+            if (f->has_dor && f->dor_rhs_op) {
+                if (f->dor_rhs_op->op_type == OP_CONST) {
+                    I64 iv = 0;
+                    double nv = 0.0;
+                    if (!fe_const_type(aTHX_ f->dor_rhs_op, &vt, &iv, &nv)) {
+                        return FALSE;
+                    }
+                    if (vt == JT_I64)      val_id = jit_ir_emit_const_i64(fe->fn, bb_id, iv);
+                    else if (vt == JT_F64) val_id = jit_ir_emit_const_f64(fe->fn, bb_id, nv);
+                    else {
+                        val_id = jit_ir_emit(fe->fn, bb_id, JIR_CONST_SV, JT_SV, JIT_VAL_NONE, JIT_VAL_NONE);
+                        if (val_id >= 0) fe->fn->insns[val_id].imm_ptr = (void *)cSVOPx_sv(f->dor_rhs_op);
+                    }
+                    if (val_id < 0) return FALSE;
+                }
+                else if (f->dor_param_idx >= 0 && f->dor_param_idx < (I8)ic->argc) {
+                    val_id = args[f->dor_param_idx].val_id;
+                    vt     = args[f->dor_param_idx].type;
+                }
+                else {
+                    return FALSE;
+                }
+            }
+            else {
+                val_id = jit_ir_emit(fe->fn, bb_id, JIR_CONST_SV, JT_SV, JIT_VAL_NONE, JIT_VAL_NONE);
+                if (val_id < 0) return FALSE;
+                fe->fn->insns[val_id].imm_ptr = (void *)&PL_sv_undef;
+                vt = JT_SV;
+            }
+        }
+        else {
+            if (f->arg_idx < 0 || f->arg_idx >= (I8)ic->argc) {
+                return FALSE;
+            }
+            val_id = args[f->arg_idx].val_id;
+            vt     = args[f->arg_idx].type;
+            if (f->has_dor && f->dor_rhs_op && vt == JT_SV) {
+                I32 sel_id = JIT_VAL_NONE;
+                JitType sel_t = JT_SV;
+                if (f->dor_rhs_op->op_type == OP_CONST) {
+                    SV *dsv = cSVOPx_sv(f->dor_rhs_op);
+                    I32 dsv_id = jit_ir_emit(fe->fn, bb_id, JIR_CONST_SV, JT_SV,
+                                             JIT_VAL_NONE, JIT_VAL_NONE);
+                    if (!dsv || dsv_id < 0) return FALSE;
+                    fe->fn->insns[dsv_id].imm_ptr = (void *)dsv;
+                    sel_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_SELECT_DEFINED, JT_SV,
+                                         val_id, dsv_id);
+                    sel_t = JT_SV;
+                }
+                else if (f->dor_param_idx >= 0 && f->dor_param_idx < (I8)ic->argc) {
+                    OpStackEntry darg = args[f->dor_param_idx];
+                    if (darg.type == JT_SV) {
+                        sel_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_SELECT_DEFINED, JT_SV,
+                                             val_id, darg.val_id);
+                        sel_t = JT_SV;
+                    }
+                    else if (darg.type == JT_I64) {
+                        sel_id = jit_ir_emit(fe->fn, bb_id, JIR_SELECT_DEFINED_IV, JT_I64,
+                                             val_id, darg.val_id);
+                        sel_t = JT_I64;
+                    }
+                    else if (darg.type == JT_F64) {
+                        sel_id = jit_ir_emit(fe->fn, bb_id, JIR_SELECT_DEFINED_NV, JT_F64,
+                                             val_id, darg.val_id);
+                        sel_t = JT_F64;
+                    }
+                    else {
+                        return FALSE;
+                    }
+                }
+                else {
+                    return FALSE;
+                }
+                if (sel_id < 0) return FALSE;
+                fe->fn->insns[sel_id].snap_id = cur_call_snap;
+                val_id = sel_id;
+                vt     = sel_t;
+            }
+            /* Note: if vt is JT_I64 / JT_F64 / JT_BOOL, it is always defined,
+             * so `// default` folds statically to `val_id`. */
+        }
+
+        if (vt != JT_I64 && vt != JT_F64 && vt != JT_BOOL && vt != JT_SV) {
+            return FALSE;
+        }
+        as->const_keys[fi]       = f->out_key;
+        as->item_vals[fi * 2]    = JIT_VAL_NONE;
+        as->item_types[fi * 2]   = JT_SV;
+        as->item_vals[fi * 2 + 1]  = val_id;
+        as->item_types[fi * 2 + 1] = (U8)vt;
+    }
+
+    aid = jit_ir_emit(fe->fn, bb_id, JIR_ANONHASH, JT_SV, JIT_VAL_NONE, JIT_VAL_NONE);
+    if (aid < 0) return FALSE;
+    fe->fn->insns[aid].imm_u32 = site_idx;
+    fe->fn->insns[aid].snap_id = cur_call_snap;
+
+    if (out_has_res) *out_has_res = TRUE;
+    if (out_res) {
+        out_res->val_id      = aid;
+        out_res->type        = JT_SV;
+        out_res->is_pad_lval = FALSE;
+        out_res->is_sv_lval  = FALSE;
+        out_res->padix       = 0;
+    }
+    return TRUE;
+}
+
 bool
 fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
                        const OpStackEntry *args, I32 *cur_vals,
@@ -1599,7 +2198,18 @@ fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
     SV **saved_curpad;
     bool ok;
 
-    if (ic->is_method) {
+    if (ic->ctor.is_ctor) {
+        saved_curpad = PL_curpad;
+        if (CvPADLIST(ic->callee_cv) && PadlistMAX(CvPADLIST(ic->callee_cv)) >= 1) {
+            PL_curpad = PadARRAY(PadlistARRAY(CvPADLIST(ic->callee_cv))[1]);
+        }
+        ok = fe_lower_inline_ctor(aTHX_ fe, bb_id, ic, args, cur_call_snap,
+                                  out_res, out_has_res);
+        PL_curpad = saved_curpad;
+        return ok;
+    }
+
+    if (ic->is_method && !ic->is_class_method) {
         I32 g_id;
         if (args[0].type != JT_SV) return FALSE;
         g_id = jit_ir_emit(fe->fn, bb_id, JIR_GUARD_OBJ_STASH, JT_VOID,

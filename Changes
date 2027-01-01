@@ -142,3 +142,12 @@ Revision history for Perl::JIT
       memcpy overlap, GVN rewriting of call-site val_ids & shared-HEK equality,
       Pattern A iterator $_[0] mutation deopt, and PL_sub_generation refresh on
       unrelated sub definitions; add t/25-m9-m12-soundness-audit.t.
+    - Modularize jit_runtime.c (split into jit_runtime.c, jit_rt_ops.c,
+      jit_rt_text.c) and jit_codegen_ir.c (split into jit_codegen_ir.c,
+      jit_cg_arena.c, jit_cg_ops.c, jit_codegen_internal.h).
+    - M13a: add floored non-integer OP_MODULO (JIR_MOD_PERL_I64), leaf-select
+      OP_COND_EXPR inside argument spans (JIR_SELECT_I64/F64/SV), OP_ANONHASH,
+      OP_ANONLIST, OP_BLESS, and class-method %args/positional constructor
+      inlining (eliding %args HV allocation + call frame via fused JIR_ANONHASH
+      + bless_stash); speeds up d_hash_oo_pipeline 1.31x -> 4.44x; add
+      t/26-m13a-modulo-anon-constructors.t.

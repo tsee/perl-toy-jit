@@ -58,11 +58,35 @@ typedef struct {
     JitType      ret_type;
 } FeCalleePlan;
 
+typedef enum {
+    CTOR_VAL_ARG_HASH = 1,
+    CTOR_VAL_PARAM,
+    CTOR_VAL_CONST
+} FeCtorValKind;
+
+typedef struct {
+    SV           *out_key;
+    FeCtorValKind kind;
+    I8            arg_idx;
+    OP           *const_op;
+    bool          has_dor;
+    OP           *dor_rhs_op;
+    I8            dor_param_idx;
+} FeCtorField;
+
+typedef struct {
+    bool        is_ctor;
+    bool        bless_with_class;
+    U8          nfields;
+    FeCtorField fields[JIT_ANON_MAX_ITEMS / 2];
+} FeCtorPlan;
+
 typedef struct {
     OP          *pushmark_op;
     OP          *dispatch_op;
     OP          *entersub_op;
     bool         is_method;
+    bool         is_class_method;
     bool         is_sub_jit;
     bool         is_perl_call;
     U8           argc;
@@ -72,6 +96,7 @@ typedef struct {
     JitRegion   *sub_reg;
     SV          *perl_dispatch_sv;
     FeCalleePlan plan;
+    FeCtorPlan   ctor;
 } FeInlineCall;
 
 typedef struct {
