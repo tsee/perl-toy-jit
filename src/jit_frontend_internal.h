@@ -126,6 +126,7 @@ typedef struct {
     I32            const_false_val;
     I32            iter_elem_var;
     I32            ary_ix_var;
+    I32            open_mark_snap;
     bool           op_wants_f64[JIT_FE_MAX_OPS];
 
     /* Discovered ops inside loop */
