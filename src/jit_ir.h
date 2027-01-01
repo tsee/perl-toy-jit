@@ -302,6 +302,8 @@ typedef struct {
 
 typedef struct {
     SV        *dispatch_sv;
+    OP        *callee_first_op;
+    CV        *callee_cv;
     COP       *call_cop;
     U8         is_method;
     U8         want_val;

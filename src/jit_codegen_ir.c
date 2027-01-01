@@ -11,6 +11,60 @@
 #include "jit_codegen_internal.h"
 
 static bool
+jit_op_subtree_forbids_loop_sub(const OP *op, U16 depth)
+{
+    const OP *k;
+    if (!op || depth > 64) {
+        return TRUE;
+    }
+    if (op->op_type == OP_RETURN || op->op_type == OP_GOTO || op->op_type == OP_CALLER) {
+        return TRUE;
+    }
+    if ((op->op_type == OP_LAST || op->op_type == OP_NEXT || op->op_type == OP_REDO)
+        && !(op->op_flags & OPf_SPECIAL)) {
+        /* Labeled loop control (e.g. last OUTER) could target an outer loop */
+        return TRUE;
+    }
+    if (op->op_flags & OPf_KIDS) {
+        for (k = cUNOPx((OP *)op)->op_first; k; k = OpSIBLING(k)) {
+            if (jit_op_subtree_forbids_loop_sub(k, (U16)(depth + 1))) {
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static bool
+jit_check_loop_sub_eligible(const JitFunc *fn)
+{
+    OP *nxt;
+    U16 v;
+    if (!fn || fn->kind != JIT_LOOP_PATTERN_C
+        || fn->num_ret_sites > 0
+        || !fn->loop_op || !fn->exit_op) {
+        return FALSE;
+    }
+    for (v = 0; v < fn->num_vars; v++) {
+        if (fn->vars[v].flags & JIT_VAR_LOOP_LOCAL) {
+            return FALSE;
+        }
+    }
+    nxt = fn->exit_op;
+    while (nxt && nxt->op_type == OP_NULL) {
+        nxt = nxt->op_next;
+    }
+    if (!nxt || nxt->op_type != OP_LEAVESUB) {
+        return FALSE;
+    }
+    if (!fn->loop_op->op_lastop
+        || jit_op_subtree_forbids_loop_sub(fn->loop_op->op_lastop, 0)) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static bool
 jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
 {
     U32 total_slots = 0;
@@ -325,6 +379,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             JitPerlCallRuntime *dst_pc    = &reg->perl_call_sites[pc_i];
             dst_pc->dispatch_sv   = src_pc->dispatch_sv;
             dst_pc->call_cop      = src_pc->call_cop;
+            if (src_pc->callee_first_op && src_pc->callee_cv) {
+                dst_pc->sub_slot = jit_sub_slot_get_or_create(aTHX_ src_pc->callee_first_op,
+                                                              src_pc->callee_cv);
+            }
             dst_pc->is_method     = src_pc->is_method;
             dst_pc->want_val      = src_pc->want_val;
             dst_pc->argc          = src_pc->argc;
@@ -1337,15 +1395,26 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         ir_RETURN(bail_ret);
     }
 
-    code_fn = jit_codegen_emit_ir(ctx);
-    ir_free(ctx);
-    jit_ir_free(&fn);
+    {
+        bool loop_sub_ok    = jit_check_loop_sub_eligible(&fn);
+        bool has_perl_calls = (fn.num_perl_call_sites > 0) ? TRUE : FALSE;
+        OP  *loop_exit      = fn.exit_op;
+        code_fn = jit_codegen_emit_ir(ctx);
+        ir_free(ctx);
+        jit_ir_free(&fn);
 
-    if (!code_fn) {
-        jit_cg_free_region(aTHX_ reg);
-        return NULL;
+        if (!code_fn) {
+            jit_cg_free_region(aTHX_ reg);
+            return NULL;
+        }
+
+        reg->code_fn        = (JitPpFn)code_fn;
+        reg->sub_alive      = 1;
+        reg->has_perl_calls = has_perl_calls ? 1 : 0;
+        if (loop_sub_ok) {
+            reg->loop_sub_eligible = 1;
+            reg->exit_op           = loop_exit;
+        }
+        return reg;
     }
-
-    reg->code_fn = (JitPpFn)code_fn;
-    return reg;
 }

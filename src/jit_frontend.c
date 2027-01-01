@@ -495,8 +495,10 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 site_idx = fe->fn->num_perl_call_sites++;
                 ps = &fe->fn->perl_call_sites[site_idx];
                 memset(ps, 0, sizeof(*ps));
-                ps->dispatch_sv = ic->perl_dispatch_sv;
-                ps->call_cop    = cur_cop;
+                ps->dispatch_sv     = ic->perl_dispatch_sv;
+                ps->callee_first_op = ic->perl_callee_first_op;
+                ps->callee_cv       = ic->perl_callee_cv;
+                ps->call_cop        = cur_cop;
                 ps->is_method   = ic->is_method ? 1 : 0;
                 ps->want_val    = is_push_list ? 2 : (want_val ? 1 : 0);
                 ps->argc        = ic->argc;

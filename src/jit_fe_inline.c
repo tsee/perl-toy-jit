@@ -1326,6 +1326,13 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
         ic.is_perl_call          = TRUE;
         ic.argc                  = (U8)arg_cnt;
         ic.perl_dispatch_sv      = disp_sv;
+        if (!meth_flag && arg_cnt == 0 && have_cv && cv) {
+            OP *fop = jit_cv_first_op(cv);
+            if (fop) {
+                ic.perl_callee_first_op = fop;
+                ic.perl_callee_cv       = cv;
+            }
+        }
         ic.plan.returns_val      = TRUE;
         ic.plan.ret_type         = JT_SV;
         ic.plan.ret_param_idx    = -1;

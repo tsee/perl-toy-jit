@@ -95,6 +95,8 @@ typedef struct {
     U16          guard_idx;
     JitRegion   *sub_reg;
     SV          *perl_dispatch_sv;
+    OP          *perl_callee_first_op;
+    CV          *perl_callee_cv;
     FeCalleePlan plan;
     FeCtorPlan   ctor;
 } FeInlineCall;

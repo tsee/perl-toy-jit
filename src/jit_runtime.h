@@ -71,15 +71,19 @@ typedef struct {
     SV     *buf_sv;
 } JitSubstSpec;
 
+typedef struct JitRegion JitRegion;
+typedef struct JitSubSlot JitSubSlot;
+
 typedef struct {
-    SV        *dispatch_sv;
-    COP       *call_cop;
-    U8         is_method;
-    U8         want_val;
-    U8         argc;
-    U16        iter_arg_mask;
-    U8         arg_types[JIT_PERL_CALL_MAX_ARGS];
-    PADOFFSET  arg_padix[JIT_PERL_CALL_MAX_ARGS];
+    SV         *dispatch_sv;
+    COP        *call_cop;
+    JitSubSlot *sub_slot;
+    U8          is_method;
+    U8          want_val;
+    U8          argc;
+    U16         iter_arg_mask;
+    U8          arg_types[JIT_PERL_CALL_MAX_ARGS];
+    PADOFFSET   arg_padix[JIT_PERL_CALL_MAX_ARGS];
 } JitPerlCallRuntime;
 
 typedef struct {
@@ -91,7 +95,28 @@ typedef struct {
     HV  *bless_stash;
 } JitAnonRuntime;
 
-typedef struct JitRegion JitRegion;
+typedef I32 (*JitStatefulSubFn)(pTHX_ SV **out_ret);
+
+typedef enum {
+    JIT_SLOT_NONE         = 0,
+    JIT_SLOT_LOOP_WRAPPER = 1,
+    JIT_SLOT_STATEFUL_SUB = 2
+} JitSubSlotKind;
+
+struct JitSubSlot {
+    OP               *first_op;
+    CV               *callee_cv;
+    OP               *cv_root;
+    U32               refcnt;
+    U32               sub_gen;
+    U8                kind;
+    U8                in_table;
+    U8                in_call;
+    U8                _pad;
+    JitRegion        *region;      /* non-owning; cleared on evict/disable */
+    JitStatefulSubFn  stateful_fn;
+    JitSubSlot       *next;
+};
 
 typedef enum {
     JIT_CGUARD_DIRECT = 1,
@@ -223,6 +248,8 @@ struct JitRegion {
     U8             sub_flags;
     U8             sub_param_types[4];
     U8             sub_ret_type;
+    U8             loop_sub_eligible;
+    U8             has_perl_calls;
     void          *sub_inner_fn;
 };
 
@@ -373,6 +400,11 @@ bool jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash);
 bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
                          IV *out_depth_rem, IV *out_argc);
 JitRegion *jit_runtime_lookup_sub_region(pTHX_ CV *cv);
+OP        *jit_cv_first_op(CV *cv);
+JitSubSlot *jit_sub_slot_get_or_create(pTHX_ OP *first_op, CV *cv);
+void       jit_sub_slot_release(JitSubSlot *slot);
+void       jit_sub_slot_publish(pTHX_ OP *first_op, JitRegion *reg, U8 kind,
+                                JitStatefulSubFn stateful_fn);
 void jit_region_retain(JitRegion *reg);
 void jit_region_release(pTHX_ JitRegion *reg, bool release_svs);
 I32  jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
