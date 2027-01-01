@@ -475,6 +475,11 @@ I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   JitStatefulRet *ret);
 I32        jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv);
 I32        jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret);
+I32        jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
+                                             CV *cv, OP *next_op,
+                                             PAD *saved_comppad, SV **saved_curpad,
+                                             JitStatefulFrame *saved_sf);
+void       jit_sv_refcnt_dec_slow(pTHX_ SV *sv);
 I32        jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                                  PAD *saved_comppad, SV **saved_curpad,
                                  I32 saved_depth, JitStatefulRet *ret);

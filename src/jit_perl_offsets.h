@@ -34,6 +34,10 @@
 #define JIT_OFF_GP_CV         offsetof(GP, gp_cv)
 #define JIT_OFF_GP_CVGEN      offsetof(GP, gp_cvgen)
 #define JIT_OFF_XPVCV_ROOT    offsetof(XPVCV, xcv_root_u.xcv_root)
+#define JIT_OFF_XPVCV_DEPTH   offsetof(XPVCV, xcv_depth)
+#define JIT_OFF_XPVCV_PADLIST offsetof(XPVCV, xcv_padlist_u.xcv_padlist)
+#define JIT_OFF_PADLIST_MAX   offsetof(PADLIST, xpadl_max)
+#define JIT_OFF_PADLIST_ARR   offsetof(PADLIST, xpadl_arr.xpadlarr_alloc)
 
 #ifdef ObjectFIELDS
 #  define JIT_OFF_XPVOBJ_MAXFIELD offsetof(XPVOBJ, xobject_maxfield)
@@ -83,6 +87,11 @@ STATIC_ASSERT_DECL(sizeof(((XPVOBJ *)0)->xobject_maxfield) == sizeof(SSize_t));
 STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_cur) == 8);
 STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_len_u.xpvlenu_len) == 8);
 STATIC_ASSERT_DECL(sizeof(((GP *)0)->gp_cvgen) == 4);
+STATIC_ASSERT_DECL(sizeof(((XPVCV *)0)->xcv_depth) == 4);
+STATIC_ASSERT_DECL(sizeof(((PADLIST *)0)->xpadl_max) == 8);
+STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(comppad) == 8);
+STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curpad)  == 8);
+STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curcop)  == 8);
 
 /* Verified SvFLAGS read & write bitmasks */
 #define JIT_SV_READ_IV_MASK   (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)

@@ -228,6 +228,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref scratch_sv_slot = IR_UNUSED;
     ir_ref mc_val_buf = IR_UNUSED;
     ir_ref pc_val_buf = IR_UNUSED;
+    ir_ref sret_slot = IR_UNUSED;
     ir_ref anon_val_buf = IR_UNUSED;
     ir_ref mut_iter_slot = IR_UNUSED;
     ir_ref perldb, dis_thr, cond_raw, if_raw, bail_raw_op;
@@ -642,6 +643,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
     if (fn.num_perl_call_sites > 0) {
         pc_val_buf    = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_PERL_CALL_MAX_ARGS * sizeof(JitValue))));
+        sret_slot     = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(JitStatefulRet)));
         mut_iter_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
     }
     if (fn.num_anon_sites > 0) {
@@ -1360,6 +1362,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 cg.scratch_sv_slot   = scratch_sv_slot;
                 cg.mc_val_buf        = mc_val_buf;
                 cg.pc_val_buf        = pc_val_buf;
+                cg.sret_slot         = sret_slot;
                 cg.anon_val_buf      = anon_val_buf;
                 cg.mut_iter_slot     = mut_iter_slot;
                 cg.curpad            = curpad;

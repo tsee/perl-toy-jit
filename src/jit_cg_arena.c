@@ -545,3 +545,408 @@ jit_emit_hv_fetch(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg,
     return ir_PHI_N(IR_ADDR, n_ok, ok_vals);
 }
 
+static void
+jit_emit_unpin_reg(ir_ctx *ctx, ir_ref thx_ref, ir_ref reg_ref)
+{
+    ir_ref rc = ir_LOAD_U32(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, refcnt)));
+    ir_ref if_gt1 = ir_IF(ir_GT(rc, ir_CONST_U32(1)));
+    ir_ref e0, e1;
+    ir_IF_TRUE(if_gt1);
+    ir_STORE(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, refcnt)),
+             ir_SUB_U32(rc, ir_CONST_U32(1)));
+    e0 = ir_END();
+    ir_IF_FALSE_cold(if_gt1);
+#ifdef MULTIPLICITY
+    ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_region_release), thx_ref, reg_ref, ir_CONST_BOOL(1));
+#else
+    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_region_release), reg_ref, ir_CONST_BOOL(1));
+#endif
+    e1 = ir_END();
+    ir_MERGE_2(e0, e1);
+}
+
+static void
+jit_emit_unpin_sv(ir_ctx *ctx, ir_ref thx_ref, ir_ref sv_ref)
+{
+    ir_ref rc = ir_LOAD_U32(ir_ADD_OFFSET(sv_ref, (intptr_t)JIT_OFF_SV_REFCNT));
+    ir_ref if_gt1 = ir_IF(ir_GT(rc, ir_CONST_U32(1)));
+    ir_ref e0, e1;
+    ir_IF_TRUE(if_gt1);
+    ir_STORE(ir_ADD_OFFSET(sv_ref, (intptr_t)JIT_OFF_SV_REFCNT),
+             ir_SUB_U32(rc, ir_CONST_U32(1)));
+    e0 = ir_END();
+    ir_IF_FALSE_cold(if_gt1);
+#ifdef MULTIPLICITY
+    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_refcnt_dec_slow), thx_ref, sv_ref);
+#else
+    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_sv_refcnt_dec_slow), sv_ref);
+#endif
+    e1 = ir_END();
+    ir_MERGE_2(e0, e1);
+}
+
+int32_t
+jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
+                        const JitPerlCallRuntime *rt,
+                        int32_t out_slot, int32_t sret_slot,
+                        bool is_tail, bool save_sf)
+{
+    JitSubSlot *slot = rt ? rt->sub_slot : NULL;
+    SV *dsv = rt ? rt->dispatch_sv : NULL;
+    ir_ref slow_ends[16];
+    int n_slow = 0;
+    ir_ref done_ends[6];
+    ir_ref done_vals[6];
+    int n_done = 0;
+    ir_ref slot_ref, cv_ref, reg_ref, kind_u8, bad_env;
+
+    if (!slot || !dsv || !isGV_with_GP(dsv)) {
+        if (is_tail) {
+#ifdef MULTIPLICITY
+            return ir_CALL_3(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail),
+                             thx_ref, ir_CONST_ADDR(rt), out_slot);
+#else
+            return ir_CALL_2(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail),
+                             ir_CONST_ADDR(rt), out_slot);
+#endif
+        }
+        {
+            ir_ref out_arg = (out_slot != IR_UNUSED) ? out_slot : ir_CONST_ADDR(NULL);
+#ifdef MULTIPLICITY
+            return ir_CALL_3(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg),
+                             thx_ref, ir_CONST_ADDR(rt), out_arg);
+#else
+            return ir_CALL_2(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg),
+                             ir_CONST_ADDR(rt), out_arg);
+#endif
+        }
+    }
+
+    slot_ref = ir_CONST_ADDR(slot);
+    cv_ref   = ir_CONST_ADDR(slot->callee_cv);
+
+    /* 1. Global runtime guards: !PL_perldb && !g_disabled_threads (&& !PL_tainting) */
+    {
+        ir_ref perldb = ir_LOAD_U32(JIT_PL_ADDR(thx_ref, perldb));
+        ir_ref dis    = ir_LOAD_U32(ir_CONST_ADDR(jit_runtime_disabled_threads_addr()));
+        bad_env = ir_OR_U32(perldb, dis);
+#ifndef NO_TAINT_SUPPORT
+        bad_env = ir_OR_U32(bad_env, ir_ZEXT_U32(ir_LOAD_U8(JIT_PL_ADDR(thx_ref, tainting))));
+#endif
+        {
+            ir_ref if_env = ir_IF(ir_NE(bad_env, ir_CONST_U32(0)));
+            ir_IF_TRUE_cold(if_env);
+            slow_ends[n_slow++] = ir_END();
+            ir_IF_FALSE(if_env);
+        }
+    }
+
+    /* 2. Slot table + non-reentrant + region liveness guards */
+    {
+        ir_ref in_tab  = ir_LOAD_U8(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, in_table)));
+        ir_ref in_call = ir_LOAD_U8(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, in_call)));
+        ir_ref if_slot = ir_IF(ir_OR_B(ir_EQ(in_tab, ir_CONST_U8(0)),
+                                       ir_NE(in_call, ir_CONST_U8(0))));
+        ir_IF_TRUE_cold(if_slot);
+        slow_ends[n_slow++] = ir_END();
+        ir_IF_FALSE(if_slot);
+    }
+
+    reg_ref = ir_LOAD_A(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, region)));
+    {
+        ir_ref if_nr = ir_IF(ir_EQ(reg_ref, ir_CONST_ADDR(NULL)));
+        ir_IF_TRUE_cold(if_nr);
+        slow_ends[n_slow++] = ir_END();
+        ir_IF_FALSE(if_nr);
+    }
+    {
+        ir_ref alive = ir_LOAD_U8(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, sub_alive)));
+        ir_ref dcnt  = ir_LOAD_U32(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, deopt_count)));
+        ir_ref if_rd = ir_IF(ir_OR_B(ir_EQ(alive, ir_CONST_U8(0)),
+                                     ir_GE(dcnt, ir_CONST_U32(JIT_MAX_ENTRY_DEOPTS))));
+        ir_IF_TRUE_cold(if_rd);
+        slow_ends[n_slow++] = ir_END();
+        ir_IF_FALSE(if_rd);
+    }
+
+    /* 3. Direct GV->GP->gp_cv & CvROOT identity check (GvCVu, gp_cvgen == 0) */
+    {
+        ir_ref gv_ref = ir_CONST_ADDR(dsv);
+        ir_ref gf     = ir_LOAD_U32(ir_ADD_OFFSET(gv_ref, (intptr_t)JIT_OFF_SV_FLAGS));
+        ir_ref if_gv  = ir_IF(ir_NE(ir_AND_U32(gf, ir_CONST_U32(SVTYPEMASK | SVpgv_GP | SVp_POK)),
+                                    ir_CONST_U32(SVt_PVGV | SVpgv_GP)));
+        ir_ref gp, gp_gen, gp_cv, cv_any, cv_root, if_gp, if_cv;
+        ir_IF_TRUE_cold(if_gv);
+        slow_ends[n_slow++] = ir_END();
+        ir_IF_FALSE(if_gv);
+
+        gp    = ir_LOAD_A(ir_ADD_OFFSET(gv_ref, (intptr_t)JIT_OFF_GV_GP));
+        if_gp = ir_IF(ir_EQ(gp, ir_CONST_ADDR(NULL)));
+        ir_IF_TRUE_cold(if_gp);
+        slow_ends[n_slow++] = ir_END();
+        ir_IF_FALSE(if_gp);
+
+        gp_gen  = ir_LOAD_U32(ir_ADD_OFFSET(gp, (intptr_t)JIT_OFF_GP_CVGEN));
+        gp_cv   = ir_LOAD_A(ir_ADD_OFFSET(gp, (intptr_t)JIT_OFF_GP_CV));
+        cv_any  = ir_LOAD_A(ir_ADD_OFFSET(cv_ref, (intptr_t)JIT_OFF_SV_ANY));
+        cv_root = ir_LOAD_A(ir_ADD_OFFSET(cv_any, (intptr_t)JIT_OFF_XPVCV_ROOT));
+        if_cv   = ir_IF(ir_OR_B(ir_NE(gp_gen, ir_CONST_U32(0)),
+                                ir_OR_B(ir_NE(gp_cv, cv_ref),
+                                        ir_NE(cv_root, ir_CONST_ADDR(slot->cv_root)))));
+        ir_IF_TRUE_cold(if_cv);
+        slow_ends[n_slow++] = ir_END();
+        ir_IF_FALSE(if_cv);
+    }
+
+    kind_u8 = ir_LOAD_U8(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, kind)));
+
+    /* 4. Dispatch on slot->kind */
+    {
+        ir_ref if_ssub = ir_IF(ir_EQ(kind_u8, ir_CONST_U8(JIT_SLOT_STATEFUL_SUB)));
+        ir_IF_TRUE(if_ssub);
+        {
+            ir_ref sfn = ir_LOAD_A(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, stateful_fn)));
+            ir_ref if_nfn = ir_IF(ir_EQ(sfn, ir_CONST_ADDR(NULL)));
+            ir_ref saved_sf_ref = IR_UNUSED, saved_cop_ref = IR_UNUSED;
+            ir_ref ret_arg, rc, if_rc0;
+            ir_IF_TRUE_cold(if_nfn);
+            slow_ends[n_slow++] = ir_END();
+            ir_IF_FALSE(if_nfn);
+
+            /* Pin CV and JitRegion */
+            {
+                ir_ref cv_rc  = ir_LOAD_U32(ir_ADD_OFFSET(cv_ref, (intptr_t)JIT_OFF_SV_REFCNT));
+                ir_ref reg_rc = ir_LOAD_U32(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, refcnt)));
+                ir_STORE(ir_ADD_OFFSET(cv_ref, (intptr_t)JIT_OFF_SV_REFCNT),
+                         ir_ADD_U32(cv_rc, ir_CONST_U32(1)));
+                ir_STORE(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, refcnt)),
+                         ir_ADD_U32(reg_rc, ir_CONST_U32(1)));
+            }
+
+            if (save_sf) {
+                ir_ref sf_addr = ir_CONST_ADDR(jit_runtime_stateful_frame_addr());
+                saved_sf_ref   = ir_LOAD_A(sf_addr);
+                ir_STORE(sf_addr, ir_CONST_ADDR(NULL));
+            }
+            if (rt->call_cop) {
+                saved_cop_ref = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curcop));
+                ir_STORE(JIT_PL_ADDR(thx_ref, curcop), ir_CONST_ADDR(rt->call_cop));
+            }
+
+            if (is_tail) {
+                ret_arg = out_slot;
+            }
+            else {
+                ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, sv)),
+                         ir_CONST_ADDR(NULL));
+                ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, push_av)),
+                         ir_CONST_ADDR(NULL));
+                ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, want)),
+                         ir_CONST_U8(rt->want_val));
+                ret_arg = sret_slot;
+            }
+
+            {
+                ir_ref ca[2];
+                U32 na = 0;
+#ifdef MULTIPLICITY
+                ca[na++] = thx_ref;
+#endif
+                ca[na++] = ret_arg;
+                rc = ir_CALL_N(IR_I32, sfn, na, ca);
+            }
+
+            if (rt->call_cop) {
+                ir_STORE(JIT_PL_ADDR(thx_ref, curcop), saved_cop_ref);
+            }
+            if (save_sf) {
+                ir_STORE(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()), saved_sf_ref);
+            }
+            jit_emit_unpin_reg(ctx, thx_ref, reg_ref);
+            jit_emit_unpin_sv(ctx, thx_ref, cv_ref);
+
+            if_rc0 = ir_IF(ir_EQ(rc, ir_CONST_I32(0)));
+            ir_IF_TRUE_cold(if_rc0);
+            slow_ends[n_slow++] = ir_END();
+            ir_IF_FALSE(if_rc0);
+
+            if (is_tail) {
+                done_vals[n_done] = rc;
+                done_ends[n_done] = ir_END();
+                n_done++;
+            }
+            else {
+                ir_ref if_ok = ir_IF(ir_GT(rc, ir_CONST_I32(0)));
+                ir_IF_TRUE(if_ok);
+                if (rt->want_val == 1 && out_slot != IR_UNUSED) {
+                    ir_ref rsv   = ir_LOAD_A(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, sv)));
+                    ir_ref use_r = ir_AND_B(ir_EQ(rc, ir_CONST_I32(1)),
+                                            ir_NE(rsv, ir_CONST_ADDR(NULL)));
+                    ir_ref fin   = ir_COND(IR_ADDR, use_r, rsv, JIT_PL_ADDR(thx_ref, sv_undef));
+                    ir_STORE(out_slot, fin);
+                }
+                done_vals[n_done] = ir_CONST_I32(0);
+                done_ends[n_done] = ir_END();
+                n_done++;
+
+                ir_IF_FALSE_cold(if_ok);
+                done_vals[n_done] = ir_NEG_I32(rc);
+                done_ends[n_done] = ir_END();
+                n_done++;
+            }
+        }
+
+        ir_IF_FALSE(if_ssub);
+        if (!is_tail && rt->want_val == 0) {
+            ir_ref if_lw = ir_IF(ir_EQ(kind_u8, ir_CONST_U8(JIT_SLOT_LOOP_WRAPPER)));
+            ir_IF_FALSE_cold(if_lw);
+            slow_ends[n_slow++] = ir_END();
+            ir_IF_TRUE(if_lw);
+            {
+                ir_ref ndc    = ir_LOAD_U8(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, no_direct_croak)));
+                ir_ref cfn    = ir_LOAD_A(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, code_fn)));
+                ir_ref ex_op  = ir_LOAD_A(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, exit_op)));
+                ir_ref cv_any = ir_LOAD_A(ir_ADD_OFFSET(cv_ref, (intptr_t)JIT_OFF_SV_ANY));
+                ir_ref depth  = ir_LOAD_I32(ir_ADD_OFFSET(cv_any, (intptr_t)JIT_OFF_XPVCV_DEPTH));
+                ir_ref pl     = ir_LOAD_A(ir_ADD_OFFSET(cv_any, (intptr_t)JIT_OFF_XPVCV_PADLIST));
+                ir_ref bad_lw = ir_OR_B(
+                    ir_OR_B(ir_EQ(ndc, ir_CONST_U8(0)), ir_EQ(cfn, ir_CONST_ADDR(NULL))),
+                    ir_OR_B(ir_EQ(ex_op, ir_CONST_ADDR(NULL)),
+                            ir_OR_B(ir_NE(depth, ir_CONST_I32(0)), ir_EQ(pl, ir_CONST_ADDR(NULL)))));
+                ir_ref if_blw = ir_IF(bad_lw);
+                ir_ref pl_max, if_pmax, pl_arr, pad1, if_pad1, pad1_arr;
+                ir_ref saved_cpad, saved_curp, saved_sf_ref, saved_catch, next_op, if_ex;
+
+                ir_IF_TRUE_cold(if_blw);
+                slow_ends[n_slow++] = ir_END();
+                ir_IF_FALSE(if_blw);
+
+                pl_max  = ir_LOAD_I64(ir_ADD_OFFSET(pl, (intptr_t)JIT_OFF_PADLIST_MAX));
+                if_pmax = ir_IF(ir_LT(pl_max, ir_CONST_I64(1)));
+                ir_IF_TRUE_cold(if_pmax);
+                slow_ends[n_slow++] = ir_END();
+                ir_IF_FALSE(if_pmax);
+
+                pl_arr  = ir_LOAD_A(ir_ADD_OFFSET(pl, (intptr_t)JIT_OFF_PADLIST_ARR));
+                pad1    = ir_LOAD_A(ir_ADD_OFFSET(pl_arr, (intptr_t)sizeof(PAD *)));
+                if_pad1 = ir_IF(ir_EQ(pad1, ir_CONST_ADDR(NULL)));
+                ir_IF_TRUE_cold(if_pad1);
+                slow_ends[n_slow++] = ir_END();
+                ir_IF_FALSE(if_pad1);
+
+                pad1_arr = ir_LOAD_A(ir_ADD_OFFSET(pad1, (intptr_t)JIT_OFF_AV_ARRAY));
+
+                /* Pin CV & JitRegion, enter loop-wrapper pad */
+                {
+                    ir_ref cv_rc  = ir_LOAD_U32(ir_ADD_OFFSET(cv_ref, (intptr_t)JIT_OFF_SV_REFCNT));
+                    ir_ref reg_rc = ir_LOAD_U32(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, refcnt)));
+                    ir_STORE(ir_ADD_OFFSET(cv_ref, (intptr_t)JIT_OFF_SV_REFCNT),
+                             ir_ADD_U32(cv_rc, ir_CONST_U32(1)));
+                    ir_STORE(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, refcnt)),
+                             ir_ADD_U32(reg_rc, ir_CONST_U32(1)));
+                }
+                saved_cpad   = ir_LOAD_A(JIT_PL_ADDR(thx_ref, comppad));
+                saved_curp   = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpad));
+                saved_sf_ref = save_sf ? ir_LOAD_A(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()))
+                                       : ir_CONST_ADDR(NULL);
+                saved_catch  = ir_LOAD_U8(ir_CONST_ADDR(jit_runtime_loop_catch_throw_addr()));
+
+                ir_STORE(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, in_call)),
+                         ir_CONST_U8(1));
+                ir_STORE(ir_ADD_OFFSET(cv_any, (intptr_t)JIT_OFF_XPVCV_DEPTH),
+                         ir_CONST_I32(1));
+                ir_STORE(JIT_PL_ADDR(thx_ref, comppad), pad1);
+                ir_STORE(JIT_PL_ADDR(thx_ref, curpad), pad1_arr);
+                if (save_sf) {
+                    ir_STORE(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()), ir_CONST_ADDR(NULL));
+                }
+                ir_STORE(ir_CONST_ADDR(jit_runtime_loop_catch_throw_addr()), ir_CONST_U8(1));
+
+#ifdef MULTIPLICITY
+                next_op = ir_CALL_1(IR_ADDR, cfn, thx_ref);
+#else
+                next_op = ir_CALL(IR_ADDR, cfn);
+#endif
+                ir_STORE(ir_CONST_ADDR(jit_runtime_loop_catch_throw_addr()), saved_catch);
+
+                if_ex = ir_IF(ir_EQ(next_op, ex_op));
+                ir_IF_TRUE(if_ex);
+                ir_STORE(ir_ADD_OFFSET(cv_any, (intptr_t)JIT_OFF_XPVCV_DEPTH), ir_CONST_I32(0));
+                ir_STORE(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, in_call)),
+                         ir_CONST_U8(0));
+                ir_STORE(JIT_PL_ADDR(thx_ref, comppad), saved_cpad);
+                ir_STORE(JIT_PL_ADDR(thx_ref, curpad), saved_curp);
+                if (save_sf) {
+                    ir_STORE(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()), saved_sf_ref);
+                }
+                jit_emit_unpin_reg(ctx, thx_ref, reg_ref);
+                jit_emit_unpin_sv(ctx, thx_ref, cv_ref);
+                done_vals[n_done] = ir_CONST_I32(0);
+                done_ends[n_done] = ir_END();
+                n_done++;
+
+                ir_IF_FALSE_cold(if_ex);
+                {
+                    ir_ref fa[8];
+                    U32 nf = 0;
+                    ir_ref fjr;
+#ifdef MULTIPLICITY
+                    fa[nf++] = thx_ref;
+#endif
+                    fa[nf++] = slot_ref;
+                    fa[nf++] = reg_ref;
+                    fa[nf++] = cv_ref;
+                    fa[nf++] = next_op;
+                    fa[nf++] = saved_cpad;
+                    fa[nf++] = saved_curp;
+                    fa[nf++] = saved_sf_ref;
+                    fjr = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_slot_loop_wrapper_finish_cold), nf, fa);
+                    done_vals[n_done] = fjr;
+                    done_ends[n_done] = ir_END();
+                    n_done++;
+                }
+            }
+        }
+        else {
+            slow_ends[n_slow++] = ir_END();
+        }
+    }
+
+    /* 5. Slow fallback path */
+    if (n_slow == 1) {
+        ir_BEGIN(slow_ends[0]);
+    }
+    else {
+        ir_MERGE_N(n_slow, slow_ends);
+    }
+    if (is_tail) {
+        ir_ref ca[3];
+        U32 na = 0;
+#ifdef MULTIPLICITY
+        ca[na++] = thx_ref;
+#endif
+        ca[na++] = ir_CONST_ADDR(rt);
+        ca[na++] = out_slot;
+        done_vals[n_done] = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail), na, ca);
+    }
+    else {
+        ir_ref ca[3];
+        U32 na = 0;
+#ifdef MULTIPLICITY
+        ca[na++] = thx_ref;
+#endif
+        ca[na++] = ir_CONST_ADDR(rt);
+        ca[na++] = (rt->want_val == 1 && out_slot != IR_UNUSED) ? out_slot : ir_CONST_ADDR(NULL);
+        done_vals[n_done] = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg), na, ca);
+    }
+    done_ends[n_done] = ir_END();
+    n_done++;
+
+    if (n_done == 1) {
+        ir_BEGIN(done_ends[0]);
+        return done_vals[0];
+    }
+    ir_MERGE_N(n_done, done_ends);
+    return ir_PHI_N(IR_I32, n_done, done_vals);
+}
+

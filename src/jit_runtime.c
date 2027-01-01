@@ -2978,6 +2978,40 @@ jit_slot_call_loop_wrapper_slow(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv,
     return 0;
 }
 
+void
+jit_sv_refcnt_dec_slow(pTHX_ SV *sv)
+{
+    if (sv) {
+        SvREFCNT_dec_NN(sv);
+    }
+}
+
+I32
+jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
+                                  CV *cv, OP *next_op,
+                                  PAD *saved_comppad, SV **saved_curpad,
+                                  JitStatefulFrame *saved_sf)
+{
+    if (next_op == JIT_LOOP_THROW_SENTINEL) {
+        I32 jr            = g_pending_jmp_ret;
+        g_pending_jmp_ret = 0;
+        CvDEPTH(cv)       = 0;
+        slot->in_call     = 0;
+        PL_comppad        = saved_comppad;
+        PL_curpad         = saved_curpad;
+        g_stateful_frame  = saved_sf;
+        jit_region_release_fast(aTHX_ lreg, TRUE);
+        SvREFCNT_dec_NN((SV *)cv);
+        return jr;
+    }
+    return jit_slot_call_loop_wrapper_slow(aTHX_ slot, lreg, cv,
+                                           next_op, lreg->exit_op, FALSE,
+                                           saved_comppad, saved_curpad,
+                                           PL_op, PL_curcop,
+                                           PL_stack_sp - PL_stack_base,
+                                           saved_sf);
+}
+
 static I32
 jit_slot_call_loop_wrapper(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv)
 {

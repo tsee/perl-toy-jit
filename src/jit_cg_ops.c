@@ -2416,13 +2416,9 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 out_p = (ps->want_val == 2) ? val_map[ins->op1]
                       : ((ps->want_val == 1) ? scratch_sv_slot : ir_CONST_ADDR(NULL));
                 if (ps->argc == 0 && !ps->is_method && ps->want_val != 2 && rt->sub_slot) {
-#ifdef MULTIPLICITY
-                    jmp_ret = ir_CALL_3(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg),
-                                        thx_ref, ir_CONST_ADDR(rt), out_p);
-#else
-                    jmp_ret = ir_CALL_2(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg),
-                                        ir_CONST_ADDR(rt), out_p);
-#endif
+                    jmp_ret = jit_emit_slot_0arg_fast(ctx, thx_ref, rt,
+                                                      (ps->want_val == 1) ? scratch_sv_slot : IR_UNUSED,
+                                                      cg->sret_slot, FALSE, TRUE);
                 }
                 else {
 #ifdef MULTIPLICITY
