@@ -199,7 +199,7 @@ void jit_enteriter_pop_1_av_def(pTHX);
 void jit_av_refcnt_dec(pTHX_ AV *av);
 void jit_enteriter_pop_list(pTHX);
 void jit_loop_exit_push_want(pTHX_ U8 want_mode, bool is_last);
-SV  *jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash);
+bool jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, SV **out_sv);
 bool jit_preheader_key_info(pTHX_ SV *keysv, JitDynKey *out);
 void jit_sv_setiv_safe(pTHX_ SV *sv, IV val);
 void jit_sv_setnv_safe(pTHX_ SV *sv, NV val);
@@ -218,7 +218,7 @@ bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out
 bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs);
-bool jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash);
+bool jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists);
 bool jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av);
 bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);
 bool jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av);

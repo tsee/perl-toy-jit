@@ -895,14 +895,16 @@ jit_loop_exit_push_want(pTHX_ U8 want_mode, bool is_last)
     }
 }
 
-SV *
-jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash)
+bool
+jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, SV **out_sv)
 {
-    HE *he = hv_fetch_ent(hv, keysv, 0, hash);
-    if (he && HeVAL(he)) {
-        return HeVAL(he);
+    HE *he;
+    if (!hv || !keysv || !out_sv || SvGMAGICAL(keysv) || !SvOK(keysv) || SvROK(keysv)) {
+        return FALSE;
     }
-    return &PL_sv_undef;
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    *out_sv = (he && HeVAL(he)) ? HeVAL(he) : &PL_sv_undef;
+    return TRUE;
 }
 
 bool
@@ -1403,6 +1405,12 @@ jit_sv_cmp_str(pTHX_ SV *a, SV *b, IV *out_cmp)
         }
         return TRUE;
     }
+    if (SvPOK(a) && SvUTF8(a) && !is_utf8_string((const U8 *)SvPVX_const(a), SvCUR(a))) {
+        return FALSE;
+    }
+    if (SvPOK(b) && SvUTF8(b) && !is_utf8_string((const U8 *)SvPVX_const(b), SvCUR(b))) {
+        return FALSE;
+    }
     *out_cmp = (IV)sv_cmp_flags(a, b, 0);
     return TRUE;
 }
@@ -1421,6 +1429,9 @@ jit_sv_ord(pTHX_ SV *sv, IV *out_ord)
         return TRUE;
     }
     if (SvUTF8(sv)) {
+        if (!isUTF8_CHAR((const U8 *)pv, (const U8 *)pv + len)) {
+            return FALSE;
+        }
         *out_ord = (IV)utf8_to_uvchr_buf((const U8 *)pv, (const U8 *)pv + len, NULL);
     }
     else {
@@ -1473,7 +1484,7 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
 {
     if (!dst || !src || dst == &PL_sv_undef || SvREADONLY(dst)
         || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
-        || SvTYPE(dst) > SVt_PVMG || SvGMAGICAL(src)) {
+        || SvROK(dst) || SvTYPE(dst) > SVt_PVMG || SvGMAGICAL(src)) {
         return FALSE;
     }
     if (dst != src) {
@@ -1488,6 +1499,7 @@ jit_sv_append_sv(pTHX_ SV *dst, SV *src)
     if (!dst || !src || dst == &PL_sv_undef || SvREADONLY(dst)
         || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
         || SvTYPE(dst) > SVt_PVMG || SvGMAGICAL(src)
+        || !SvOK(dst) || !SvOK(src)
         || SvROK(dst) || SvROK(src)) {
         return FALSE;
     }
@@ -1525,6 +1537,9 @@ jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
         || SvTYPE(dst) > SVt_PVMG || SvROK(dst) || SvUTF8(dst) || nargs > 2) {
         return FALSE;
     }
+    if ((op->op_private & OPpMULTICONCAT_APPEND) && !SvOK(dst)) {
+        return FALSE;
+    }
     aux = cUNOP_AUXx((OP *)op)->op_aux;
     if (!aux) {
         return FALSE;
@@ -1533,12 +1548,18 @@ jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
     args[1] = arg1;
     for (i = 0; i < nargs; i++) {
         SV *a = args[i];
-        if (!a || SvGMAGICAL(a) || SvROK(a) || !SvOK(a) || SvUTF8(a)) {
+        if (!a || a == dst || SvGMAGICAL(a) || SvROK(a) || !SvOK(a) || SvUTF8(a)) {
             return FALSE;
         }
     }
     plain_pv = aux[PERL_MULTICONCAT_IX_PLAIN_PV].pv;
     lengths  = &aux[PERL_MULTICONCAT_IX_LENGTHS].ssize;
+
+    for (i = 0; i <= nargs; i++) {
+        if (lengths[i] > 0 && !plain_pv) {
+            return FALSE;
+        }
+    }
 
     if (!(op->op_private & OPpMULTICONCAT_APPEND)) {
         sv_setpvn(dst, "", 0);
@@ -1546,9 +1567,6 @@ jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
     for (i = 0; i <= nargs; i++) {
         SSize_t seglen = lengths[i];
         if (seglen > 0) {
-            if (!plain_pv) {
-                return FALSE;
-            }
             sv_catpvn_nomg(dst, plain_pv + pos, (STRLEN)seglen);
             pos += (STRLEN)seglen;
         }
@@ -1562,12 +1580,13 @@ jit_sv_multiconcat(pTHX_ SV *dst, const OP *op, SV *arg0, SV *arg1, U8 nargs)
 }
 
 bool
-jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash)
+jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists)
 {
-    if (!hv || !keysv) {
+    if (!hv || !keysv || !out_exists || SvGMAGICAL(keysv) || !SvOK(keysv) || SvROK(keysv)) {
         return FALSE;
     }
-    return hv_exists_ent(hv, keysv, hash) ? TRUE : FALSE;
+    *out_exists = hv_exists_ent(hv, keysv, hash) ? 1 : 0;
+    return TRUE;
 }
 
 bool

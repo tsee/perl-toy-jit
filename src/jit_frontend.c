@@ -779,9 +779,11 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     OPCODE t = op->op_type;
     switch (t) {
     case OP_NULL:
-    case OP_NEXTSTATE:
     case OP_UNSTACK:
         return TRUE;
+
+    case OP_NEXTSTATE:
+        return !(CopHINTS_get((const COP *)op) & (HINT_BYTES | HINT_LOCALE));
 
     case OP_ENTER:
     case OP_LEAVE:
@@ -1035,7 +1037,9 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         }
         if (op->op_private & OPpTARGET_MY) {
             if (op->op_targ == 0) return FALSE;
-            if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
+            if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+                 || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+                && !fe->fn->iter_is_defgv
                 && op->op_targ == fe->fn->iter_padix) {
                 return FALSE;
             }
@@ -1048,11 +1052,14 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         SSize_t nargs;
         if (!(op->op_private & OPpTARGET_MY)
             || (op->op_private & (OPpMULTICONCAT_FAKE | OPpLVAL_INTRO))
+            || (op->op_flags & OPf_STACKED)
             || (op->op_flags & OPf_WANT) == OPf_WANT_LIST
             || op->op_targ == 0) {
             return FALSE;
         }
-        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
+        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+             || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+            && !fe->fn->iter_is_defgv
             && op->op_targ == fe->fn->iter_padix) {
             return FALSE;
         }
@@ -1079,7 +1086,9 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             if (op->op_targ == 0) {
                 return FALSE;
             }
-            if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B)
+            if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+                 || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+                && !fe->fn->iter_is_defgv
                 && op->op_targ == fe->fn->iter_padix) {
                 return FALSE;
             }
@@ -1305,7 +1314,15 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
             PL_curpad = saved_curpad;
             return FALSE;
         }
-        if (t == OP_NEXTSTATE || t == OP_NULL) {
+        if (t == OP_NEXTSTATE) {
+            if (CopHINTS_get((const COP *)op) & (HINT_BYTES | HINT_LOCALE)) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            op = op->op_next;
+            continue;
+        }
+        if (t == OP_NULL) {
             op = op->op_next;
             continue;
         }
@@ -1657,6 +1674,10 @@ fe_discover_ops(pTHX_ FeCtx *fe)
     OP *stack[JIT_FE_MAX_OPS];
     U16 top = 0;
 
+    if (PL_curcop
+        && (CopHINTS_get(PL_curcop) & (HINT_BYTES | HINT_LOCALE))) {
+        return fe_reject(fe, "discover", "bytes_or_locale_pragma", fe->entry_op);
+    }
     stack[top++] = fe->cond_start;
     while (top > 0) {
         OP *op = stack[--top];

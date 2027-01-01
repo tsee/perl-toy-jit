@@ -508,7 +508,8 @@ static ir_ref
 jit_emit_hv_fetch(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg,
                   const JitIns *ins, const JitSnapSpec *snap,
                   ir_ref hv, ir_ref key_sv, ir_ref target_hek, ir_ref hash_u32,
-                  bool is_dyn, ir_ref live_buf, const ir_ref *val_map)
+                  bool is_dyn, ir_ref live_buf, ir_ref scratch_sv_slot,
+                  const ir_ref *val_map)
 {
     bool is_defer = (ins->imm_u8 & 1) ? TRUE : FALSE;
     ir_ref ok_ends[12];
@@ -547,13 +548,19 @@ jit_emit_hv_fetch(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg,
             n_ok++;
         }
         else {
+            ir_ref ok, if_fail, fb;
 #ifdef MULTIPLICITY
-            ir_ref fb = ir_CALL_4(IR_ADDR, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
-                                  thx_ref, hv, key_sv, hash_u32);
+            ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                           thx_ref, hv, key_sv, hash_u32, scratch_sv_slot);
 #else
-            ir_ref fb = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
-                                  hv, key_sv, hash_u32);
+            ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                           hv, key_sv, hash_u32, scratch_sv_slot);
 #endif
+            if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+            ir_IF_TRUE_cold(if_fail);
+            jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id, snap, live_buf, val_map);
+            ir_IF_FALSE(if_fail);
+            fb = ir_LOAD_A(scratch_sv_slot);
             ok_ends[n_ok] = ir_END();
             ok_vals[n_ok] = fb;
             n_ok++;
@@ -591,13 +598,19 @@ jit_emit_hv_fetch(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg,
         jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id, snap, live_buf, val_map);
     }
     else {
+        ir_ref ok, if_fail, fb;
 #ifdef MULTIPLICITY
-        ir_ref fb = ir_CALL_4(IR_ADDR, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
-                              thx_ref, hv, key_sv, hash_u32);
+        ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                       thx_ref, hv, key_sv, hash_u32, scratch_sv_slot);
 #else
-        ir_ref fb = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
-                              hv, key_sv, hash_u32);
+        ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                       hv, key_sv, hash_u32, scratch_sv_slot);
 #endif
+        if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+        ir_IF_TRUE_cold(if_fail);
+        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id, snap, live_buf, val_map);
+        ir_IF_FALSE(if_fail);
+        fb = ir_LOAD_A(scratch_sv_slot);
         ok_ends[n_ok] = ir_END();
         ok_vals[n_ok] = fb;
         n_ok++;
@@ -623,6 +636,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref thx_ref = IR_UNUSED;
     ir_ref live_buf = IR_UNUSED;
     ir_ref scratch_iv_slot = IR_UNUSED;
+    ir_ref scratch_sv_slot = IR_UNUSED;
     ir_ref perldb, dis_thr, cond_raw, if_raw, bail_raw_op;
 #ifdef PERL_RC_STACK
     ir_ref curstack, cs_flags, cs_info, nonrc_base, if_rc_flags, if_rc_base;
@@ -718,6 +732,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         live_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(max_live * sizeof(JitValue))));
     }
     scratch_iv_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
+    scratch_sv_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
 
     /* 1. Fast prologue checks (no deopt_count write on failure) */
     perldb  = ir_LOAD_U32(JIT_PL_ADDR(thx_ref, perldb));
@@ -1441,27 +1456,29 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     ctx, thx_ref, reg, ins, &fn.snaps[ins->snap_id],
                     val_map[ins->op1], ir_CONST_ADDR(key_sv),
                     ir_CONST_ADDR(hek), ir_CONST_U32(hek->hek_hash),
-                    FALSE, live_buf, val_map);
+                    FALSE, live_buf, scratch_sv_slot, val_map);
                 break;
             }
 
             case JIR_HV_FETCH_DYN: {
                 if (ins->imm_u32 == JIT_DYN_KEY_RUNTIME) {
                     ir_ref key_sv = val_map[ins->op2];
-                    ir_ref kf = ir_LOAD_U32(ir_ADD_OFFSET(key_sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                    ir_ref if_gmg = ir_IF(ir_NE(ir_AND_U32(kf, ir_CONST_U32(SVs_GMG)),
-                                                ir_CONST_U32(0)));
-                    ir_IF_TRUE_cold(if_gmg);
+                    ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                    ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                                   thx_ref, val_map[ins->op1], key_sv,
+                                   ir_CONST_U32(0), scratch_sv_slot);
+#else
+                    ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                                   val_map[ins->op1], key_sv,
+                                   ir_CONST_U32(0), scratch_sv_slot);
+#endif
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
                     jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                             &fn.snaps[ins->snap_id], live_buf, val_map);
-                    ir_IF_FALSE(if_gmg);
-#ifdef MULTIPLICITY
-                    val_map[cur] = ir_CALL_4(IR_ADDR, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
-                                             thx_ref, val_map[ins->op1], key_sv, ir_CONST_U32(0));
-#else
-                    val_map[cur] = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
-                                             val_map[ins->op1], key_sv, ir_CONST_U32(0));
-#endif
+                    ir_IF_FALSE(if_fail);
+                    val_map[cur] = ir_LOAD_A(scratch_sv_slot);
                 }
                 else {
                     ir_ref dk_ptr = ir_ADD_OFFSET(dyn_key_buf, (intptr_t)(ins->imm_u32 * sizeof(JitDynKey)));
@@ -1470,7 +1487,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     val_map[cur] = jit_emit_hv_fetch(
                         ctx, thx_ref, reg, ins, &fn.snaps[ins->snap_id],
                         val_map[ins->op1], val_map[ins->op2],
-                        target_hek, hash_u32, TRUE, live_buf, val_map);
+                        target_hek, hash_u32, TRUE, live_buf, scratch_sv_slot, val_map);
                 }
                 break;
             }
@@ -2267,22 +2284,21 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_ref ok_ends[10], ok_vals[10];
                 uint32_t n_ok = 0;
                 if (is_dyn && ins->imm_u32 == JIT_DYN_KEY_RUNTIME) {
-                    ir_ref kf, if_gmg;
+                    ir_ref ok, if_fail;
                     key_sv = val_map[ins->op2];
-                    kf = ir_LOAD_U32(ir_ADD_OFFSET(key_sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                    if_gmg = ir_IF(ir_NE(ir_AND_U32(kf, ir_CONST_U32(SVs_GMG)),
-                                         ir_CONST_U32(0)));
-                    ir_IF_TRUE_cold(if_gmg);
+#ifdef MULTIPLICITY
+                    ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
+                                   thx_ref, hv, key_sv, ir_CONST_U32(0), scratch_iv_slot);
+#else
+                    ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
+                                   hv, key_sv, ir_CONST_U32(0), scratch_iv_slot);
+#endif
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
                     jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                             &fn.snaps[ins->snap_id], live_buf, val_map);
-                    ir_IF_FALSE(if_gmg);
-#ifdef MULTIPLICITY
-                    val_map[cur] = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
-                                             thx_ref, hv, key_sv, ir_CONST_U32(0));
-#else
-                    val_map[cur] = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
-                                             hv, key_sv, ir_CONST_U32(0));
-#endif
+                    ir_IF_FALSE(if_fail);
+                    val_map[cur] = ir_NE(ir_LOAD_I64(scratch_iv_slot), ir_CONST_I64(0));
                     break;
                 }
                 if (is_dyn) {
@@ -2334,14 +2350,20 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         he = ir_LOAD_A(ir_ADD_OFFSET(he, (intptr_t)JIT_OFF_HE_NEXT));
                     }
                     {
-                        ir_ref fb;
+                        ir_ref ok, if_fail, fb;
 #ifdef MULTIPLICITY
-                        fb = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
-                                       thx_ref, hv, key_sv, hash_u32);
+                        ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
+                                       thx_ref, hv, key_sv, hash_u32, scratch_iv_slot);
 #else
-                        fb = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
-                                       hv, key_sv, hash_u32);
+                        ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_exists_fallback),
+                                       hv, key_sv, hash_u32, scratch_iv_slot);
 #endif
+                        if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                        ir_IF_TRUE_cold(if_fail);
+                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                &fn.snaps[ins->snap_id], live_buf, val_map);
+                        ir_IF_FALSE(if_fail);
+                        fb = ir_NE(ir_LOAD_I64(scratch_iv_slot), ir_CONST_I64(0));
                         ok_ends[n_ok] = ir_END();
                         ok_vals[n_ok] = fb;
                         n_ok++;
