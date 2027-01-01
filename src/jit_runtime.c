@@ -159,6 +159,9 @@ jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
             if (reg->cclass_specs[i].expected_rx) {
                 ReREFCNT_dec(reg->cclass_specs[i].expected_rx);
             }
+            if (reg->cclass_specs[i].priv_rx) {
+                ReREFCNT_dec(reg->cclass_specs[i].priv_rx);
+            }
         }
     }
     if (release_svs && !PL_dirty && reg->pinned_svs) {
@@ -1378,7 +1381,10 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
     if (snap->block_depth > 0) {
         U8 bd;
         for (bd = 0; bd < snap->block_depth; bd++) {
-            (void)cx_pushblock(CXt_BLOCK, G_VOID, PL_stack_sp, PL_savestack_ix);
+            PERL_CONTEXT *bcx = cx_pushblock(CXt_BLOCK, G_VOID, PL_stack_sp, PL_savestack_ix);
+            if (snap->has_saved_curpm) {
+                bcx->blk_oldpm = (PMOP *)live_vals[snap->saved_curpm_val_idx + 1 + bd].sv;
+            }
         }
     }
 
@@ -1705,6 +1711,40 @@ jit_sv_clear_padlocal(pTHX_ SV *sv)
         sv_set_undef(sv);
     }
     SvPADSTALE_on(sv);
+}
+
+SSize_t
+jit_get_tmps_ix(pTHX)
+{
+    return PL_tmps_ix;
+}
+
+void
+jit_unwind_tmps_above(pTHX_ SSize_t saved_ix, bool allow_destroy)
+{
+    if (PL_tmps_ix <= saved_ix) {
+        return;
+    }
+    if (!allow_destroy) {
+        SSize_t k;
+        for (k = saved_ix + 1; k <= PL_tmps_ix; k++) {
+            SV *sv = PL_tmps_stack[k];
+            if (sv && SvROK(sv) && SvREFCNT(sv) == 1) {
+                SV *rv = SvRV(sv);
+                if (rv && (SvOBJECT(rv) || SvTYPE(rv) > SVt_PVMG)) {
+                    return;
+                }
+            }
+        }
+    }
+    {
+        SSize_t old_floor = PL_tmps_floor;
+        if (saved_ix > old_floor) {
+            PL_tmps_floor = saved_ix;
+        }
+        free_tmps();
+        PL_tmps_floor = old_floor;
+    }
 }
 
 static void
@@ -2055,7 +2095,7 @@ jit_analyze_cclass_rx(pTHX_ REGEXP *rx, U64 *out_lo, U64 *out_hi, U8 *out_flags)
 }
 
 bool
-jit_sv_match_cclass_record(pTHX_ const JitCclassSpec *spec, SV *sv, IV match_pos)
+jit_sv_match_cclass_record(pTHX_ JitCclassSpec *spec, SV *sv, IV match_pos)
 {
     PMOP *pm;
     REGEXP *rx;
@@ -2069,19 +2109,39 @@ jit_sv_match_cclass_record(pTHX_ const JitCclassSpec *spec, SV *sv, IV match_pos
         if (!spec->expected_rx) {
             return FALSE;
         }
+        /* Keep a private REGEXP copy for pm so we never mutate shared $re (P1-1). */
+        if (!spec->priv_rx || SvREFCNT(spec->priv_rx) > 2) {
+            REGEXP *fresh = Perl_reg_temp_copy(aTHX_ NULL, spec->expected_rx);
+            if (!fresh) {
+                return FALSE;
+            }
+            if (spec->priv_rx) {
+                ReREFCNT_dec(spec->priv_rx);
+            }
+            spec->priv_rx = fresh;
+        }
         cur_re = PM_GETRE(pm);
-        if (cur_re != spec->expected_rx) {
-            PM_SETRE(pm, ReREFCNT_inc(spec->expected_rx));
+        if (cur_re != spec->priv_rx) {
+            PM_SETRE(pm, ReREFCNT_inc(spec->priv_rx));
             if (cur_re) {
                 ReREFCNT_dec(cur_re);
             }
         }
-        rx = spec->expected_rx;
+        rx = spec->priv_rx;
     }
     else {
         rx = PM_GETRE(pm);
         if (!rx) {
             return FALSE;
+        }
+        if (SvREFCNT(rx) > 1) {
+            REGEXP *fresh = Perl_reg_temp_copy(aTHX_ NULL, rx);
+            if (!fresh) {
+                return FALSE;
+            }
+            PM_SETRE(pm, fresh);
+            ReREFCNT_dec(rx);
+            rx = fresh;
         }
     }
     if (RX_MATCH_COPIED(rx)) {
@@ -2116,7 +2176,7 @@ jit_sv_match_cclass_record(pTHX_ const JitCclassSpec *spec, SV *sv, IV match_pos
 }
 
 bool
-jit_sv_match_cclass_scan(pTHX_ SV *sv, const JitCclassSpec *spec, IV *out_match)
+jit_sv_match_cclass_scan(pTHX_ SV *sv, JitCclassSpec *spec, IV *out_match)
 {
     const U8 *pv;
     STRLEN len, i;

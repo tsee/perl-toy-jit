@@ -466,7 +466,8 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             reg->snapshots[i].has_saved_curpm     = 1;
             reg->snapshots[i].saved_curpm_val_idx = max_live;
         }
-        max_live++;
+        /* slot 0 = loop-entry PL_curpm; slots 1..8 = nested OP_ENTER curpm stack (P1-2) */
+        max_live += 9;
     }
 
     *out_max_live = max_live;
@@ -498,6 +499,9 @@ jit_cg_free_region(pTHX_ JitRegion *reg)
         for (i = 0; i < reg->num_cclass_specs; i++) {
             if (reg->cclass_specs[i].expected_rx) {
                 ReREFCNT_dec(reg->cclass_specs[i].expected_rx);
+            }
+            if (reg->cclass_specs[i].priv_rx) {
+                ReREFCNT_dec(reg->cclass_specs[i].priv_rx);
             }
         }
     }
@@ -699,6 +703,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref thx_ref = IR_UNUSED;
     ir_ref live_buf = IR_UNUSED;
     ir_ref saved_curpm_ref = IR_UNUSED;
+    ir_ref entry_tmps_ix_ref = IR_UNUSED;
+    bool   fn_has_mortals = FALSE;
     ir_ref scratch_iv_slot = IR_UNUSED;
     ir_ref scratch_sv_slot = IR_UNUSED;
     ir_ref mc_val_buf = IR_UNUSED;
@@ -867,7 +873,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
     if (fn.has_regex_match) {
         saved_curpm_ref = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpm));
-        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)((max_live - 1) * sizeof(JitValue))),
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)((max_live - 9) * sizeof(JitValue))),
                  saved_curpm_ref);
     }
     scratch_iv_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
@@ -1069,6 +1075,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         bool has_shared_unboxed = FALSE;
         for (iu = 0; iu < fn.num_insns; iu++) {
             JitIrOp op = fn.insns[iu].op;
+            if (((op == JIR_AV_POP || op == JIR_AV_SHIFT
+                  || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN)
+                 && fn.insns[iu].imm_u8 != 0)) {
+                fn_has_mortals = TRUE;
+            }
             if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
                 || op == JIR_SV_STORE_SV || op == JIR_SV_APPEND_SV
                 || op == JIR_SV_MULTICONCAT || op == JIR_SV_SET_UNDEF
@@ -1424,6 +1435,14 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
         }
         var_entry_vals[v_idx] = val;
+    }
+
+    if (fn_has_mortals) {
+#ifdef MULTIPLICITY
+        entry_tmps_ix_ref = ir_CALL_1(IR_I64, ir_CONST_ADDR(jit_get_tmps_ix), thx_ref);
+#else
+        entry_tmps_ix_ref = ir_CALL(IR_I64, ir_CONST_ADDR(jit_get_tmps_ix));
+#endif
     }
 
     /* 5. Emit CFG blocks in RPO order */
@@ -3278,6 +3297,21 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 break;
             }
 
+            case JIR_CURPM_PUSH: {
+                ir_ref cur_pm = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpm));
+                ir_STORE(ir_ADD_OFFSET(live_buf,
+                         (intptr_t)((max_live - 8 + ins->imm_u8) * sizeof(JitValue))),
+                         cur_pm);
+                break;
+            }
+
+            case JIR_CURPM_POP: {
+                ir_ref old_pm = ir_LOAD_A(ir_ADD_OFFSET(live_buf,
+                         (intptr_t)((max_live - 8 + ins->imm_u8) * sizeof(JitValue))));
+                ir_STORE(JIT_PL_ADDR(thx_ref, curpm), old_pm);
+                break;
+            }
+
             case JIR_JMP:
                 if (bb->succ[0] == fn.header_bb) {
                     for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
@@ -3292,6 +3326,15 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                                       var_svs[v_idx]);
 #endif
                         }
+                    }
+                    if (fn_has_mortals) {
+#ifdef MULTIPLICITY
+                        ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
+                                  thx_ref, entry_tmps_ix_ref, ir_CONST_BOOL(0));
+#else
+                        ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
+                                  entry_tmps_ix_ref, ir_CONST_BOOL(0));
+#endif
                     }
                 }
                 bb_info[b_idx].out_end = (bb->succ[0] == fn.header_bb)
@@ -3346,6 +3389,15 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                                       var_svs[v_idx]);
 #endif
                         }
+                    }
+                    if (fn_has_mortals) {
+#ifdef MULTIPLICITY
+                        ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
+                                  thx_ref, entry_tmps_ix_ref, ir_CONST_BOOL(1));
+#else
+                        ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
+                                  entry_tmps_ix_ref, ir_CONST_BOOL(1));
+#endif
                     }
                 }
                 if (fn.has_regex_match) {

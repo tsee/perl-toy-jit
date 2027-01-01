@@ -351,6 +351,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
         case OP_ENTER:
             if (bdepth >= 8) return FALSE;
+            if (fe->fn->has_regex_match) {
+                I32 cp = jit_ir_emit(fe->fn, bb_id, JIR_CURPM_PUSH, JT_VOID,
+                                     JIT_VAL_NONE, JIT_VAL_NONE);
+                if (cp < 0) return FALSE;
+                fe->fn->insns[cp].imm_u8 = bdepth;
+            }
             bdepth++;
             op = op->op_next;
             break;
@@ -358,6 +364,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         case OP_LEAVE:
             if (bdepth == 0) return FALSE;
             bdepth--;
+            if (fe->fn->has_regex_match) {
+                I32 cp = jit_ir_emit(fe->fn, bb_id, JIR_CURPM_POP, JT_VOID,
+                                     JIT_VAL_NONE, JIT_VAL_NONE);
+                if (cp < 0) return FALSE;
+                fe->fn->insns[cp].imm_u8 = bdepth;
+            }
             op = op->op_next;
             break;
 
@@ -2415,6 +2427,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             I32 b_cont = fe_find_bmap(fe, fe->continue_op);
             U16 tgt;
             if (sp != 0 || b_cont < 0) return FALSE;
+            if (fe->fn->has_regex_match && bdepth > 0) {
+                I32 cp = jit_ir_emit(fe->fn, bb_id, JIR_CURPM_POP, JT_VOID,
+                                     JIT_VAL_NONE, JIT_VAL_NONE);
+                if (cp < 0) return FALSE;
+                fe->fn->insns[cp].imm_u8 = 0;
+            }
             tgt = fe->bmap[b_cont].bb_id;
             if (tgt == fe->header_bb) {
                 if (fe->num_backedges >= JIT_MAX_PREDS) return FALSE;
@@ -2676,6 +2694,12 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
     }
     if (!fe_infer_types(aTHX_ &fe, rpo_rev, rpo_cnt)) {
         return fe_reject(&fe, "infer", "infer_failed", fe.entry_op);
+    }
+    for (i = 0; i < fe.num_ops; i++) {
+        if (fe.ops[i]->op_type == OP_MATCH || fe.ops[i]->op_type == OP_REGCOMP) {
+            fn->has_regex_match = TRUE;
+            break;
+        }
     }
 
     /* Emit preheader entry variables + Pattern A bounds / Pattern B array / Pattern L list */

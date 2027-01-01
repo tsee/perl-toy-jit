@@ -773,6 +773,12 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_CURPM_PUSH:
+            case JIR_CURPM_POP:
+                if (ins->imm_u8 >= 8) {
+                    return FALSE;
+                }
+                break;
             case JIR_DEOPT_COLD:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
                     || ins->next_in_block >= 0) {
@@ -900,6 +906,8 @@ jit_ir_op_name(JitIrOp op)
     case JIR_AV_SHIFT:           return "av_shift";
     case JIR_SV_SET_UNDEF:       return "sv_set_undef";
     case JIR_SV_MATCH_CCLASS:    return "sv_match_cclass";
+    case JIR_CURPM_PUSH:         return "curpm_push";
+    case JIR_CURPM_POP:          return "curpm_pop";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";

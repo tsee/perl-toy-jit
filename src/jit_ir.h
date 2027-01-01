@@ -159,6 +159,8 @@ typedef enum {
     /* M8 undef, ASCII char-class regex, and cold-path exits */
     JIR_SV_SET_UNDEF,
     JIR_SV_MATCH_CCLASS,
+    JIR_CURPM_PUSH,
+    JIR_CURPM_POP,
 
     /* Terminators */
     JIR_JMP,

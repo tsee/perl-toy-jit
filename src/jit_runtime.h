@@ -20,6 +20,7 @@ typedef struct {
     U8      flags;
     PMOP   *pm_op;
     REGEXP *expected_rx;
+    REGEXP *priv_rx;
 } JitCclassSpec;
 
 typedef struct JitRegion JitRegion;
@@ -256,9 +257,11 @@ bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out
 bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
 bool jit_sv_set_undef_safe(pTHX_ SV *dst);
 void jit_sv_clear_padlocal(pTHX_ SV *sv);
+SSize_t jit_get_tmps_ix(pTHX);
+void jit_unwind_tmps_above(pTHX_ SSize_t saved_ix, bool allow_destroy);
 bool jit_analyze_cclass_rx(pTHX_ REGEXP *rx, U64 *out_lo, U64 *out_hi, U8 *out_flags);
-bool jit_sv_match_cclass_record(pTHX_ const JitCclassSpec *spec, SV *sv, IV match_pos);
-bool jit_sv_match_cclass_scan(pTHX_ SV *sv, const JitCclassSpec *spec, IV *out_match);
+bool jit_sv_match_cclass_record(pTHX_ JitCclassSpec *spec, SV *sv, IV match_pos);
+bool jit_sv_match_cclass_scan(pTHX_ SV *sv, JitCclassSpec *spec, IV *out_match);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
                           U32 type_mask, U8 nargs);
