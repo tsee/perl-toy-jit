@@ -501,10 +501,19 @@ jit_cg_free_region(pTHX_ JitRegion *reg)
             }
         }
     }
+    if (!PL_dirty && reg->pinned_svs) {
+        U16 i;
+        for (i = 0; i < reg->num_pinned_svs; i++) {
+            if (reg->pinned_svs[i]) {
+                SvREFCNT_dec(reg->pinned_svs[i]);
+            }
+        }
+    }
     free(reg->snapshots);
     free(reg->slots_buf);
     free(reg->call_guards);
     free(reg->cclass_specs);
+    free(reg->pinned_svs);
     free(reg);
 }
 
@@ -798,6 +807,43 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
     }
 
+    /* Pin ext_svs (P0-3/P0-6) and allocate dedicated scratch SVs for inlined substr (P0-5). */
+    {
+        U32 n_pin = 0;
+        U32 iu;
+        for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+            if (fn.vars[v_idx].ext_sv) n_pin++;
+        }
+        for (iu = 0; iu < fn.num_insns; iu++) {
+            if (fn.insns[iu].op == JIR_SV_SUBSTR && fn.insns[iu].imm_u8 == 1) {
+                n_pin++;
+            }
+        }
+        if (n_pin > 0) {
+            U16 pi = 0;
+            reg->pinned_svs = (SV **)calloc(n_pin, sizeof(SV *));
+            if (!reg->pinned_svs) {
+                jit_cg_free_region(aTHX_ reg);
+                jit_ir_free(&fn);
+                return NULL;
+            }
+            for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+                if (fn.vars[v_idx].ext_sv) {
+                    SvREFCNT_inc_simple_void_NN(fn.vars[v_idx].ext_sv);
+                    reg->pinned_svs[pi++] = fn.vars[v_idx].ext_sv;
+                }
+            }
+            for (iu = 0; iu < fn.num_insns; iu++) {
+                if (fn.insns[iu].op == JIR_SV_SUBSTR && fn.insns[iu].imm_u8 == 1) {
+                    SV *scratch = newSV(0);
+                    reg->pinned_svs[pi++] = scratch;
+                    fn.insns[iu].imm_ptr  = (void *)scratch;
+                }
+            }
+            reg->num_pinned_svs = pi;
+        }
+    }
+
     if (!g_cpu_inited) {
         g_cpu_mflags = ir_cpuinfo();
         g_cpu_inited = TRUE;
@@ -1032,6 +1078,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 fn_has_mem_store = TRUE;
             }
             if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
+                || (op == JIR_SV_MULTICONCAT && !fn.mc_sites[fn.insns[iu].imm_u32].is_padtmp)
                 || op == JIR_AV_STORE_SV
                 || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN
@@ -1062,6 +1109,38 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
         }
     }
+    /* 2c. Preheader direct-sub and method-generation invalidation guards MUST run
+     * BEFORE loading/dereferencing any JIT_VAR_EXTERNAL_SV captured from a callee (P0-3). */
+    if (fn.num_call_guards > 0) {
+        U16 cg_i;
+        for (cg_i = 0; cg_i < fn.num_call_guards; cg_i++) {
+            const JitCallGuard *cg = &reg->call_guards[cg_i];
+            ir_ref ok_cg, if_cg;
+            if (cg->kind == JIT_CGUARD_DIRECT) {
+#ifdef MULTIPLICITY
+                ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
+                                  thx_ref, ir_CONST_ADDR(cg));
+#else
+                ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
+                                  ir_CONST_ADDR(cg));
+#endif
+            }
+            else {
+#ifdef MULTIPLICITY
+                ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
+                                  thx_ref, ir_CONST_ADDR(cg));
+#else
+                ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
+                                  ir_CONST_ADDR(cg));
+#endif
+            }
+            if_cg = ir_IF(ir_EQ(ok_cg, ir_CONST_BOOL(0)));
+            ir_IF_TRUE_cold(if_cg);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_cg);
+        }
+    }
+
     for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
         const JitVarInfo *vi = &fn.vars[v_idx];
         ir_ref sv, f_sv, if_f;
@@ -1071,6 +1150,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         if (vi->flags & JIT_VAR_LOOP_LOCAL) {
             ir_ref rc, if_bad_ll;
             sv   = ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(vi->padix * sizeof(SV *))));
+            var_svs[v_idx] = sv;
             f_sv = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
             rc   = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
             if_bad_ll = ir_IF(ir_OR_B(
@@ -1086,6 +1166,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
              ? ir_CONST_ADDR(vi->ext_sv)
              : ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(vi->padix * sizeof(SV *))));
         var_svs[v_idx] = sv;
+        /* Guard pad slot identity when an inlined callee shares this caller lexical (P0-6). */
+        if (!(vi->flags & JIT_VAR_EXTERNAL_SV) && vi->ext_sv != NULL) {
+            ir_ref if_ext = ir_IF(ir_NE(sv, ir_CONST_ADDR(vi->ext_sv)));
+            ir_IF_TRUE_cold(if_ext);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_ext);
+        }
         f_sv = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
 
 #ifdef ObjectFIELDS
@@ -1285,37 +1372,6 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
     }
 
-    /* 3c. Preheader direct-sub and method-generation invalidation guards */
-    if (fn.num_call_guards > 0) {
-        U16 cg_i;
-        for (cg_i = 0; cg_i < fn.num_call_guards; cg_i++) {
-            const JitCallGuard *cg = &reg->call_guards[cg_i];
-            ir_ref ok_cg, if_cg;
-            if (cg->kind == JIT_CGUARD_DIRECT) {
-#ifdef MULTIPLICITY
-                ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
-                                  thx_ref, ir_CONST_ADDR(cg));
-#else
-                ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
-                                  ir_CONST_ADDR(cg));
-#endif
-            }
-            else {
-#ifdef MULTIPLICITY
-                ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
-                                  thx_ref, ir_CONST_ADDR(cg));
-#else
-                ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
-                                  ir_CONST_ADDR(cg));
-#endif
-            }
-            if_cg = ir_IF(ir_EQ(ok_cg, ir_CONST_BOOL(0)));
-            ir_IF_TRUE_cold(if_cg);
-            ir_END_list(bail_list);
-            ir_IF_FALSE(if_cg);
-        }
-    }
-
     /* 4. Pop Pattern A/B stack args after all entry guards pass, then unbox entry vars */
     if (fn.kind == JIT_LOOP_PATTERN_A) {
         void *pop_fn = fn.iter_is_defgv
@@ -1344,7 +1400,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
         const JitVarInfo *vi = &fn.vars[v_idx];
         ir_ref any_p, val;
-        if (vi->flags & (JIT_VAR_LOOP_LOCAL | JIT_VAR_LOOP_ITER | JIT_VAR_INVARIANT_SV)) {
+        if (vi->flags & JIT_VAR_LOOP_LOCAL) {
+            if (vi->loop_type == JT_SV) {
+                var_entry_vals[v_idx] = var_svs[v_idx];
+            }
+            continue;
+        }
+        if (vi->flags & (JIT_VAR_LOOP_ITER | JIT_VAR_INVARIANT_SV)) {
             continue;
         }
         if (vi->entry_type == JT_SV) {
@@ -1840,6 +1902,15 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         {
                             ir_ref iv = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
                                                                   (intptr_t)JIT_OFF_XPVIV_IV));
+                            if (!(ins->imm_u8 & 2)) {
+                                ir_ref too_big = ir_OR_B(ir_GT(iv, ir_CONST_I64(9007199254740992LL)),
+                                                         ir_LT(iv, ir_CONST_I64(-9007199254740992LL)));
+                                ir_ref if_big = ir_IF(too_big);
+                                ir_IF_TRUE_cold(if_big);
+                                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                                ir_IF_FALSE(if_big);
+                            }
                             ok_ends[1] = ir_END();
                             ok_vals[1] = ir_INT2D(iv);
                         }
@@ -3208,6 +3279,21 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
 
             case JIR_JMP:
+                if (bb->succ[0] == fn.header_bb) {
+                    for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+                        if ((fn.vars[v_idx].flags & JIT_VAR_LOOP_LOCAL)
+                            && fn.vars[v_idx].loop_type == JT_SV
+                            && var_svs[v_idx] != IR_UNUSED) {
+#ifdef MULTIPLICITY
+                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_clear_padlocal),
+                                      thx_ref, var_svs[v_idx]);
+#else
+                            ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_sv_clear_padlocal),
+                                      var_svs[v_idx]);
+#endif
+                        }
+                    }
+                }
                 bb_info[b_idx].out_end = (bb->succ[0] == fn.header_bb)
                                          ? ir_LOOP_END() : ir_END();
                 break;
@@ -3245,6 +3331,19 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #else
                             ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_setnv_safe),
                                       var_svs[v_idx], val_map[ev_id]);
+#endif
+                        }
+                    }
+                    for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+                        const JitVarInfo *vi = &fn.vars[v_idx];
+                        if ((vi->flags & JIT_VAR_LOOP_LOCAL) && vi->loop_type == JT_SV
+                            && var_svs[v_idx] != IR_UNUSED) {
+#ifdef MULTIPLICITY
+                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_clear_padlocal),
+                                      thx_ref, var_svs[v_idx]);
+#else
+                            ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_sv_clear_padlocal),
+                                      var_svs[v_idx]);
 #endif
                         }
                     }
@@ -3295,7 +3394,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     || ins->op == JIR_AV_FETCH || ins->op == JIR_OBJ_FIELD)) {
                 U16 av_i;
                 for (av_i = 0; av_i < fn.num_vars; av_i++) {
-                    if ((fn.vars[av_i].flags & JIT_VAR_WRITTEN)
+                    if (((fn.vars[av_i].flags & JIT_VAR_WRITTEN) || fn_has_mem_store)
                         && fn.vars[av_i].loop_type != JT_SV
                         && !(fn.vars[av_i].flags & JIT_VAR_OBJECT_FIELD)
                         && var_svs[av_i] != IR_UNUSED) {

@@ -161,10 +161,19 @@ jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
             }
         }
     }
+    if (release_svs && !PL_dirty && reg->pinned_svs) {
+        U16 i;
+        for (i = 0; i < reg->num_pinned_svs; i++) {
+            if (reg->pinned_svs[i]) {
+                SvREFCNT_dec(reg->pinned_svs[i]);
+            }
+        }
+    }
     free(reg->snapshots);
     free(reg->slots_buf);
     free(reg->call_guards);
     free(reg->cclass_specs);
+    free(reg->pinned_svs);
     free(reg);
 }
 
@@ -1401,7 +1410,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                 SvPADSTALE_off(PL_curpad[s->padix]);
                 save_clearsv(&PL_curpad[s->padix]);
             }
-            sv_setsv(PL_curpad[s->padix], live_vals[s->val_idx].sv);
+            if (PL_curpad[s->padix] != live_vals[s->val_idx].sv) {
+                sv_setsv(PL_curpad[s->padix], live_vals[s->val_idx].sv);
+            }
             break;
         case DEOPT_DEST_EXT_IV:
             jit_sv_setiv_safe(aTHX_ s->ext_sv, live_vals[s->val_idx].iv);
@@ -1640,6 +1651,9 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
         || SvROK(dst) || SvTYPE(dst) > SVt_PVMG || SvGMAGICAL(src)) {
         return FALSE;
     }
+    if (SvPADMY(dst) && !SvPADTMP(dst)) {
+        SvPADSTALE_off(dst);
+    }
     if (dst != src) {
         if ((SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
             && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK
@@ -1679,6 +1693,18 @@ jit_sv_set_undef_safe(pTHX_ SV *dst)
     }
     sv_set_undef(dst);
     return TRUE;
+}
+
+void
+jit_sv_clear_padlocal(pTHX_ SV *sv)
+{
+    if (!sv || SvREFCNT(sv) > 1) {
+        return;
+    }
+    if (SvOK(sv) || SvROK(sv)) {
+        sv_set_undef(sv);
+    }
+    SvPADSTALE_on(sv);
 }
 
 static void
@@ -2514,7 +2540,11 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args, IV *out_dept
                 out_args[i].nv = SvNVX(arg);
             }
             else if ((SvFLAGS(arg) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT) {
-                out_args[i].nv = (NV)SvIVX(arg);
+                IV iv = SvIVX(arg);
+                if (iv > 9007199254740992LL || iv < -9007199254740992LL) {
+                    return FALSE;
+                }
+                out_args[i].nv = (NV)iv;
             }
             else {
                 return FALSE;

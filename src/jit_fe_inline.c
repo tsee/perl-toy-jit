@@ -200,6 +200,7 @@ fe_validate_callee_linear(pTHX_ CV *cv, FeCalleePlan *plan, OP *start_op,
                                           JIT_VAR_READ | JIT_VAR_WRITTEN, TRUE) < 0) {
                 return FALSE;
             }
+            plan->has_sv_mem_write = TRUE;
             mem_writes++;
             if ((op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
                 csp++;
@@ -243,6 +244,7 @@ fe_validate_callee_linear(pTHX_ CV *cv, FeCalleePlan *plan, OP *start_op,
             if ((op->op_private & OPpASSIGN_BACKWARDS) || csp < 2) {
                 return FALSE;
             }
+            plan->has_sv_mem_write = TRUE;
             mem_writes++;
             csp -= 2;
             if ((op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
@@ -338,15 +340,36 @@ fe_validate_callee_linear(pTHX_ CV *cv, FeCalleePlan *plan, OP *start_op,
 }
 
 static JitType
-fe_callee_span_ret_type(const FeCalleePlan *plan, OP *const *ops, U16 num_ops)
+fe_callee_span_ret_type(pTHX_ const FeCalleePlan *plan, OP *const *ops, U16 num_ops,
+                        bool *out_is_arith, I8 *out_param_idx)
 {
+    if (out_is_arith) *out_is_arith = FALSE;
+    if (out_param_idx) *out_param_idx = -1;
     if (num_ops >= 2) {
-        OPCODE last_op = ops[num_ops - 2]->op_type;
-        if (last_op == OP_DIVIDE || plan->wants_f64) {
-            if (last_op == OP_ADD || last_op == OP_SUBTRACT || last_op == OP_MULTIPLY
-                || last_op == OP_DIVIDE || last_op == OP_NEGATE || last_op == OP_CONST) {
-                return JT_F64;
+        OP *last = ops[num_ops - 2];
+        OPCODE last_op = last->op_type;
+        if (last_op == OP_DIVIDE) {
+            if (out_is_arith) *out_is_arith = TRUE;
+            return JT_F64;
+        }
+        if (last_op == OP_ADD || last_op == OP_SUBTRACT
+            || last_op == OP_MULTIPLY || last_op == OP_NEGATE) {
+            if (out_is_arith) *out_is_arith = TRUE;
+            return plan->wants_f64 ? JT_F64 : JT_I64;
+        }
+        if (last_op == OP_CONST) {
+            JitType ct = JT_VOID;
+            if (fe_const_type(aTHX_ last, &ct, NULL, NULL)) {
+                return ct;
             }
+            return JT_SV;
+        }
+        if (last_op == OP_PADSV) {
+            I32 pi = fe_callee_param_index(plan, last->op_targ);
+            if (pi >= 0 && out_param_idx) {
+                *out_param_idx = (I8)pi;
+            }
+            return JT_SV;
         }
         if (last_op == OP_LT || last_op == OP_LE || last_op == OP_GT || last_op == OP_GE
             || last_op == OP_EQ || last_op == OP_NE
@@ -377,8 +400,9 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
     int  csp = 0;
 
     memset(plan, 0, sizeof(*plan));
-    plan->argc     = argc;
-    plan->ret_type = JT_SV;
+    plan->argc          = argc;
+    plan->ret_type      = JT_SV;
+    plan->ret_param_idx = -1;
 
     if (!cv || SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
         || !CvSTART(cv) || !CvROOT(cv) || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv)) {
@@ -390,6 +414,24 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
 
     op = CvSTART(cv);
     if (argc == 0 && !is_method) {
+        while (op && (op->op_type == OP_NEXTSTATE || op->op_type == OP_NULL)) {
+            if (op->op_type == OP_NEXTSTATE
+                && (CopHINTS_get((const COP *)op) & (HINT_BYTES | HINT_LOCALE))) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            op = op->op_next;
+        }
+        if (op && op->op_type == OP_MULTIPARAM) {
+            struct op_multiparam_aux *aux =
+                (struct op_multiparam_aux *)cUNOP_AUXx(op)->op_aux;
+            if (!aux || aux->n_named != 0 || aux->slurpy != 0
+                || aux->min_args != 0 || aux->n_positional != 0) {
+                PL_curpad = saved_curpad;
+                return FALSE;
+            }
+            op = op->op_next;
+        }
         has_multiparam = TRUE;
     }
     while (op && !has_multiparam) {
@@ -522,8 +564,12 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
         PL_curpad = saved_curpad;
         plan->returns_val = TRUE;
         {
-            JitType rt1 = fe_callee_span_ret_type(plan, plan->then_ops, plan->num_then_ops);
-            JitType rt2 = fe_callee_span_ret_type(plan, plan->else_ops, plan->num_else_ops);
+            bool a1 = FALSE, a2 = FALSE;
+            I8 p1 = -1, p2 = -1;
+            JitType rt1 = fe_callee_span_ret_type(aTHX_ plan, plan->then_ops, plan->num_then_ops, &a1, &p1);
+            JitType rt2 = fe_callee_span_ret_type(aTHX_ plan, plan->else_ops, plan->num_else_ops, &a2, &p2);
+            plan->ret_is_arith = (a1 || a2) ? TRUE : FALSE;
+            if (p1 >= 0 && p1 == p2) plan->ret_param_idx = p1;
             if (rt1 == rt2) {
                 plan->ret_type = rt1;
             }
@@ -542,7 +588,10 @@ fe_validate_pure_leaf_callee(pTHX_ CV *cv, U8 argc, bool is_method, FeCalleePlan
         return FALSE;
     }
     plan->returns_val = (csp == 1) ? TRUE : FALSE;
-    plan->ret_type    = (csp == 1) ? fe_callee_span_ret_type(plan, plan->ops, plan->num_ops) : JT_SV;
+    plan->ret_type    = (csp == 1)
+                        ? fe_callee_span_ret_type(aTHX_ plan, plan->ops, plan->num_ops,
+                                                  &plan->ret_is_arith, &plan->ret_param_idx)
+                        : JT_SV;
     return TRUE;
 }
 
@@ -718,7 +767,7 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
     if (!fe_validate_pure_leaf_callee(aTHX_ cv, (U8)arg_cnt, is_method, &ic.plan)) {
         return FALSE;
     }
-    if ((entersub_op->op_flags & OPf_WANT) == OPf_WANT_LIST && !ic.plan.returns_val) {
+    if ((entersub_op->op_flags & OPf_WANT) != OPf_WANT_VOID && !ic.plan.returns_val) {
         return FALSE;
     }
     {
@@ -997,6 +1046,7 @@ fe_lower_callee_span(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
             fe->fn->insns[res_id].op3     = len_id;
             fe->fn->insns[res_id].imm_u32 = 0;
             fe->fn->insns[res_id].imm_ptr = (void *)targ_sv;
+            fe->fn->insns[res_id].imm_u8  = 1; /* allocate dedicated per-site scratch SV (P0-5) */
             fe->fn->insns[res_id].snap_id = cur_call_snap;
             csp -= argc;
             cstk[csp].val_id      = res_id;
@@ -1544,6 +1594,7 @@ fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
         /* Harmonize branch result types before jumping to merge_bb */
         if (then_r.type == JT_F64 || else_r.type == JT_F64) {
             if (then_r.type == JT_SV) {
+                if (ic->plan.has_sv_mem_write) { PL_curpad = saved_curpad; return FALSE; }
                 then_r.val_id = jit_ir_emit(fe->fn, (U16)t_bb, JIR_UNBOX_NV, JT_F64,
                                             then_r.val_id, JIT_VAL_NONE);
                 if (then_r.val_id < 0) { PL_curpad = saved_curpad; return FALSE; }
@@ -1551,6 +1602,7 @@ fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
                 then_r.type = JT_F64;
             }
             if (else_r.type == JT_SV) {
+                if (ic->plan.has_sv_mem_write) { PL_curpad = saved_curpad; return FALSE; }
                 else_r.val_id = jit_ir_emit(fe->fn, (U16)e_bb, JIR_UNBOX_NV, JT_F64,
                                             else_r.val_id, JIT_VAL_NONE);
                 if (else_r.val_id < 0) { PL_curpad = saved_curpad; return FALSE; }
@@ -1563,6 +1615,7 @@ fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
         }
         else if (then_r.type == JT_I64 || else_r.type == JT_I64) {
             if (then_r.type == JT_SV) {
+                if (ic->plan.has_sv_mem_write) { PL_curpad = saved_curpad; return FALSE; }
                 then_r.val_id = jit_ir_emit(fe->fn, (U16)t_bb, JIR_UNBOX_IV, JT_I64,
                                             then_r.val_id, JIT_VAL_NONE);
                 if (then_r.val_id < 0) { PL_curpad = saved_curpad; return FALSE; }
@@ -1570,6 +1623,7 @@ fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
                 then_r.type = JT_I64;
             }
             if (else_r.type == JT_SV) {
+                if (ic->plan.has_sv_mem_write) { PL_curpad = saved_curpad; return FALSE; }
                 else_r.val_id = jit_ir_emit(fe->fn, (U16)e_bb, JIR_UNBOX_IV, JT_I64,
                                             else_r.val_id, JIT_VAL_NONE);
                 if (else_r.val_id < 0) { PL_curpad = saved_curpad; return FALSE; }

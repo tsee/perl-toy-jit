@@ -46,6 +46,10 @@ fe_find_or_add_ext_var(pTHX_ FeCtx *fe, SV *target_sv, U8 flags, bool force_sv)
         }
         else if (!(vi->flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL))
                  && vi->padix != 0 && PL_curpad[vi->padix] == target_sv) {
+            if (vi->ext_sv && vi->ext_sv != target_sv) {
+                return -1;
+            }
+            vi->ext_sv = target_sv;
             vi->flags |= flags;
             if (force_sv) {
                 if (vi->entry_type != JT_VOID && vi->entry_type != JT_SV) return -1;
@@ -62,6 +66,10 @@ fe_find_or_add_ext_var(pTHX_ FeCtx *fe, SV *target_sv, U8 flags, bool force_sv)
             if (PL_curpad[p] == target_sv) {
                 I32 v = fe_find_or_add_var(fe, (PADOFFSET)p, flags);
                 if (v < 0) return -1;
+                if (fe->fn->vars[v].ext_sv && fe->fn->vars[v].ext_sv != target_sv) {
+                    return -1;
+                }
+                fe->fn->vars[v].ext_sv = target_sv;
                 if (force_sv) {
                     if (fe->fn->vars[v].entry_type != JT_VOID
                         && fe->fn->vars[v].entry_type != JT_SV) {
@@ -842,9 +850,11 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
                     fe->fn->vars[v].loop_type  = kt;
                 }
                 else {
-                    U8 rf = (st->root_padix == fe->fn->iter_padix
-                             && (fe->fn->kind == JIT_LOOP_PATTERN_B
-                                 || fe->fn->kind == JIT_LOOP_PATTERN_LIST))
+                    I32 ex = fe_find_var(fe, st->root_padix);
+                    U8 rf = ((st->root_padix == fe->fn->iter_padix
+                              && (fe->fn->kind == JIT_LOOP_PATTERN_B
+                                  || fe->fn->kind == JIT_LOOP_PATTERN_LIST))
+                             || (ex >= 0 && (fe->fn->vars[ex].flags & JIT_VAR_LOOP_LOCAL)))
                             ? JIT_VAR_READ : (JIT_VAR_READ | JIT_VAR_INVARIANT_SV);
                     I32 v = fe_find_or_add_var(fe, st->root_padix, rf);
                     if (v < 0) return FALSE;
@@ -1244,6 +1254,14 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             if (v < 0) {
                 return FALSE;
             }
+            if (!(fe->fn->vars[v].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL))) {
+                if (fe->fn->vars[v].entry_type != JT_VOID
+                    && fe->fn->vars[v].entry_type != JT_SV) {
+                    return FALSE;
+                }
+                fe->fn->vars[v].entry_type = JT_SV;
+                fe->fn->vars[v].loop_type  = JT_SV;
+            }
         }
         if (op->op_flags & OPf_KIDS) {
             OP *rc = NULL;
@@ -1587,8 +1605,11 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
             OP *nxt = op->op_next;
             bool is_stmt_branch = ((op->op_flags & OPf_WANT) == OPf_WANT_VOID);
             bool nxt_allow_cold = is_stmt_branch
-                                  || (nxt && (nxt->op_type == OP_ENTER
-                                              || nxt->op_type == OP_NEXTSTATE));
+                                  || ((op->op_type == OP_AND || op->op_type == OP_OR)
+                                      && nxt
+                                      && ((nxt->op_type == OP_ENTER
+                                           && (nxt->op_flags & OPf_WANT) == OPf_WANT_VOID)
+                                          || nxt->op_type == OP_NEXTSTATE));
             bool oth_allow_cold = is_stmt_branch;
             if (branch_depth >= 16) {
                 return fe_reject(fe, "discover", "branch_depth", op);
@@ -1755,8 +1776,6 @@ fe_op_propagates_f64(U16 t)
     case OP_MULTIPLY:
     case OP_DIVIDE:
     case OP_NEGATE:
-    case OP_PREINC: case OP_PREDEC: case OP_POSTINC: case OP_POSTDEC:
-    case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
     case OP_SASSIGN:
     case OP_PADSV_STORE:
     case OP_AELEMFASTLEX_STORE:
@@ -2109,17 +2128,24 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                 FeInlineCall *ic = fe_find_inline_call_by_entersub(fe, op);
                 if (ic && tsp >= ic->argc) {
                     bool any_arg_f64 = FALSE;
+                    JitType param_arg_t = JT_VOID;
                     U8 ai;
                     for (ai = 0; ai < ic->argc; ai++) {
                         if (tstk[tsp - ic->argc + ai] == JT_F64) {
                             any_arg_f64 = TRUE;
                         }
                     }
+                    if (ic->plan.ret_param_idx >= 0 && ic->plan.ret_param_idx < (I8)ic->argc) {
+                        param_arg_t = tstk[tsp - ic->argc + ic->plan.ret_param_idx];
+                    }
                     tsp -= ic->argc;
                     if ((op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
                         JitType rt = ic->plan.ret_type;
-                        if (rt == JT_SV && (ic->plan.wants_f64 || any_arg_f64)) {
+                        if (ic->plan.ret_is_arith && (ic->plan.wants_f64 || any_arg_f64)) {
                             rt = JT_F64;
+                        }
+                        else if (rt == JT_SV && param_arg_t != JT_VOID) {
+                            rt = param_arg_t;
                         }
                         tstk[tsp] = rt;
                         lval_pad[tsp] = 0;

@@ -51,6 +51,9 @@ typedef struct {
     OP          *else_ops[JIT_MAX_CALLEE_OPS];
     U16          num_else_ops;
     bool         wants_f64;
+    bool         has_sv_mem_write;
+    bool         ret_is_arith;
+    I8           ret_param_idx;
     bool         returns_val;
     JitType      ret_type;
 } FeCalleePlan;
@@ -147,6 +150,7 @@ typedef struct {
     I32            iter_elem_var;
     I32            ary_ix_var;
     I32            open_mark_snap;
+    I32            loop_local_sv[JIT_MAX_VARS];
     bool           op_wants_f64[JIT_FE_MAX_OPS];
 
     /* Discovered ops inside loop */

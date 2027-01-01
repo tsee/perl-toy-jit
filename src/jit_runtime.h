@@ -129,6 +129,8 @@ struct JitRegion {
     U16            num_call_guards;
     JitCclassSpec *cclass_specs;
     U16            num_cclass_specs;
+    SV           **pinned_svs;
+    U16            num_pinned_svs;
     CV            *sub_cv;
     GV            *sub_self_gv;
     U32            sub_gen;
@@ -253,6 +255,7 @@ bool jit_sv_ord(pTHX_ SV *sv, IV *out_ord);
 bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out_pos);
 bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
 bool jit_sv_set_undef_safe(pTHX_ SV *dst);
+void jit_sv_clear_padlocal(pTHX_ SV *sv);
 bool jit_analyze_cclass_rx(pTHX_ REGEXP *rx, U64 *out_lo, U64 *out_hi, U8 *out_flags);
 bool jit_sv_match_cclass_record(pTHX_ const JitCclassSpec *spec, SV *sv, IV match_pos);
 bool jit_sv_match_cclass_scan(pTHX_ SV *sv, const JitCclassSpec *spec, IV *out_match);
