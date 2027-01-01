@@ -1370,6 +1370,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             I32 c_v = fe_find_var(fe, op->op_targ);
             I32 snap_id, idx_val, rhs, st_id;
             JitType rhs_t;
+            JitIrOp st_op;
             if (sp < 1 || c_v < 0 || cur_vals[c_v] < 0) {
                 return FALSE;
             }
@@ -1377,23 +1378,13 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             if (snap_id < 0) return FALSE;
             rhs   = stk[sp - 1].val_id;
             rhs_t = stk[sp - 1].type;
-            if (rhs_t == JT_SV) {
-                JitType ut = fe_op_wants_f64(fe, op) ? JT_F64 : JT_I64;
-                rhs = jit_ir_emit(fe->fn, bb_id,
-                                  (ut == JT_F64) ? JIR_UNBOX_NV : JIR_UNBOX_IV,
-                                  ut, rhs, JIT_VAL_NONE);
-                if (rhs < 0) return FALSE;
-                fe->fn->insns[rhs].snap_id = snap_id;
-                rhs_t = ut;
-            }
-            if (rhs_t != JT_I64 && rhs_t != JT_F64) {
-                return FALSE;
-            }
+            if (rhs_t == JT_I64)      st_op = JIR_AV_STORE_IV;
+            else if (rhs_t == JT_F64) st_op = JIR_AV_STORE_NV;
+            else if (rhs_t == JT_SV)  st_op = JIR_AV_STORE_SV;
+            else return FALSE;
             idx_val = jit_ir_emit_const_i64(fe->fn, bb_id, (I64)(I8)op->op_private);
             if (idx_val < 0) return FALSE;
-            st_id = jit_ir_emit(fe->fn, bb_id,
-                                (rhs_t == JT_F64) ? JIR_AV_STORE_NV : JIR_AV_STORE_IV,
-                                JT_VOID, cur_vals[c_v], idx_val);
+            st_id = jit_ir_emit(fe->fn, bb_id, st_op, JT_VOID, cur_vals[c_v], idx_val);
             if (st_id < 0) return FALSE;
             fe->fn->insns[st_id].op3     = rhs;
             fe->fn->insns[st_id].snap_id = snap_id;
@@ -1417,7 +1408,11 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             OP *sassign_op = NULL;
             bool is_direct_store = FALSE;
             U16 s, fetch_steps;
-            if (sp >= JIT_MAX_STACK_LIVE || !fe_decode_multideref(aTHX_ op, &plan)) {
+            if (!fe_decode_multideref(aTHX_ op, &plan)) {
+                return FALSE;
+            }
+            if (!(plan.is_delete && (op->op_flags & OPf_WANT) == OPf_WANT_VOID)
+                && sp >= JIT_MAX_STACK_LIVE) {
                 return FALSE;
             }
             if (plan.is_mod && !plan.is_defer
@@ -1430,7 +1425,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             }
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE, cur_vals, stk, sp, -1);
             if (snap_id < 0) return FALSE;
-            fetch_steps = (is_direct_store || plan.is_exists)
+            fetch_steps = (is_direct_store || plan.is_exists || plan.is_delete)
                           ? (U16)(plan.num_steps - 1) : plan.num_steps;
             for (s = 0; s < fetch_steps; s++) {
                 const MderefStep *st = &plan.steps[s];
@@ -1577,6 +1572,73 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 op = op->op_next;
                 break;
             }
+            if (plan.is_delete) {
+                const MderefStep *st = &plan.steps[plan.num_steps - 1];
+                I32 container_val = JIT_VAL_NONE;
+                bool want_val = ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) ? TRUE : FALSE;
+                I32 del_id;
+                if (st->kind == MSTEP_RV_HV) {
+                    I32 rv_in;
+                    if (st->root_is_defgv) {
+                        if (fe->iter_elem_var < 0 || cur_vals[fe->iter_elem_var] < 0) return FALSE;
+                        rv_in = cur_vals[fe->iter_elem_var];
+                    }
+                    else if (st->root_padix != 0) {
+                        I32 rv_v = fe_find_var(fe, st->root_padix);
+                        if (rv_v < 0 || cur_vals[rv_v] < 0) return FALSE;
+                        rv_in = cur_vals[rv_v];
+                    }
+                    else {
+                        rv_in = cur_sv;
+                    }
+                    container_val = jit_ir_emit(fe->fn, bb_id, JIR_RV_TO_HV, JT_HV,
+                                                rv_in, JIT_VAL_NONE);
+                    if (container_val < 0) return FALSE;
+                    fe->fn->insns[container_val].snap_id = snap_id;
+                }
+                else {
+                    I32 c_v = fe_find_var(fe, st->root_padix);
+                    if (c_v < 0 || cur_vals[c_v] < 0) return FALSE;
+                    container_val = cur_vals[c_v];
+                }
+                if (st->is_const_idx) {
+                    del_id = jit_ir_emit(fe->fn, bb_id, JIR_HV_DELETE_CONST,
+                                         want_val ? JT_SV : JT_VOID,
+                                         container_val, JIT_VAL_NONE);
+                    if (del_id < 0) return FALSE;
+                    fe->fn->insns[del_id].imm_ptr = (void *)st->key_sv;
+                }
+                else {
+                    I32 kv = fe_find_var(fe, st->idx_padix);
+                    U32 dk_u32;
+                    if (kv < 0 || cur_vals[kv] < 0) return FALSE;
+                    if (fe->fn->vars[kv].flags & JIT_VAR_LOOP_ITER) {
+                        dk_u32 = JIT_DYN_KEY_RUNTIME;
+                    }
+                    else {
+                        I32 dk_slot = fe_add_dyn_key_var(fe, (U16)kv);
+                        if (dk_slot < 0) return FALSE;
+                        dk_u32 = (U32)dk_slot;
+                    }
+                    del_id = jit_ir_emit(fe->fn, bb_id, JIR_HV_DELETE_DYN,
+                                         want_val ? JT_SV : JT_VOID,
+                                         container_val, cur_vals[kv]);
+                    if (del_id < 0) return FALSE;
+                    fe->fn->insns[del_id].imm_u32 = dk_u32;
+                }
+                fe->fn->insns[del_id].imm_u8  = want_val ? 1 : 0;
+                fe->fn->insns[del_id].snap_id = snap_id;
+                if (want_val) {
+                    stk[sp].val_id      = del_id;
+                    stk[sp].type        = JT_SV;
+                    stk[sp].is_pad_lval = FALSE;
+                    stk[sp].is_sv_lval  = FALSE;
+                    stk[sp].padix       = 0;
+                    sp++;
+                }
+                op = op->op_next;
+                break;
+            }
             if (is_direct_store) {
                 const MderefStep *st = &plan.steps[plan.num_steps - 1];
                 bool is_hv = (st->kind == MSTEP_RV_HV || st->kind == MSTEP_PAD_HV);
@@ -1611,40 +1673,45 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     if (c_v < 0 || cur_vals[c_v] < 0) return FALSE;
                     container_val = cur_vals[c_v];
                 }
-                if (rhs_t == JT_SV) {
-                    JitType ut = fe_op_wants_f64(fe, sassign_op) ? JT_F64 : JT_I64;
-                    rhs = jit_ir_emit(fe->fn, bb_id,
-                                      (ut == JT_F64) ? JIR_UNBOX_NV : JIR_UNBOX_IV,
-                                      ut, rhs, JIT_VAL_NONE);
-                    if (rhs < 0) return FALSE;
-                    fe->fn->insns[rhs].snap_id = snap_id;
-                    rhs_t = ut;
+                if (rhs_t != JT_I64 && rhs_t != JT_F64 && rhs_t != JT_SV) {
+                    return FALSE;
                 }
-                if (rhs_t != JT_I64 && rhs_t != JT_F64) return FALSE;
                 if (is_hv) {
                     if (st->is_const_idx) {
-                        st_id = jit_ir_emit(fe->fn, bb_id,
-                                            (rhs_t == JT_F64) ? JIR_HV_STORE_CONST_NV : JIR_HV_STORE_CONST_IV,
-                                            JT_VOID, container_val, rhs);
+                        JitIrOp st_op = (rhs_t == JT_F64) ? JIR_HV_STORE_CONST_NV
+                                      : ((rhs_t == JT_SV) ? JIR_HV_STORE_CONST_SV
+                                                          : JIR_HV_STORE_CONST_IV);
+                        st_id = jit_ir_emit(fe->fn, bb_id, st_op, JT_VOID, container_val, rhs);
                         if (st_id < 0) return FALSE;
                         fe->fn->insns[st_id].imm_ptr = (void *)st->key_sv;
                     }
                     else {
                         I32 kv = fe_find_var(fe, st->idx_padix);
-                        I32 dk_slot;
+                        U32 dk_u32;
+                        JitIrOp st_op = (rhs_t == JT_F64) ? JIR_HV_STORE_DYN_NV
+                                      : ((rhs_t == JT_SV) ? JIR_HV_STORE_DYN_SV
+                                                          : JIR_HV_STORE_DYN_IV);
                         if (kv < 0 || cur_vals[kv] < 0) return FALSE;
-                        dk_slot = fe_add_dyn_key_var(fe, (U16)kv);
-                        if (dk_slot < 0) return FALSE;
-                        st_id = jit_ir_emit(fe->fn, bb_id,
-                                            (rhs_t == JT_F64) ? JIR_HV_STORE_DYN_NV : JIR_HV_STORE_DYN_IV,
-                                            JT_VOID, container_val, cur_vals[kv]);
+                        if (fe->fn->vars[kv].flags & JIT_VAR_LOOP_ITER) {
+                            dk_u32 = JIT_DYN_KEY_RUNTIME;
+                        }
+                        else {
+                            I32 dk_slot = fe_add_dyn_key_var(fe, (U16)kv);
+                            if (dk_slot < 0) return FALSE;
+                            dk_u32 = (U32)dk_slot;
+                        }
+                        st_id = jit_ir_emit(fe->fn, bb_id, st_op, JT_VOID,
+                                            container_val, cur_vals[kv]);
                         if (st_id < 0) return FALSE;
                         fe->fn->insns[st_id].op3     = rhs;
-                        fe->fn->insns[st_id].imm_u32 = (U32)dk_slot;
+                        fe->fn->insns[st_id].imm_u32 = dk_u32;
                     }
                 }
                 else {
                     I32 idx_val = JIT_VAL_NONE;
+                    JitIrOp st_op = (rhs_t == JT_F64) ? JIR_AV_STORE_NV
+                                  : ((rhs_t == JT_SV) ? JIR_AV_STORE_SV
+                                                      : JIR_AV_STORE_IV);
                     if (st->is_const_idx) {
                         idx_val = jit_ir_emit_const_i64(fe->fn, bb_id, (I64)st->av_const_idx);
                         if (idx_val < 0) return FALSE;
@@ -1656,9 +1723,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         }
                         idx_val = cur_vals[iv];
                     }
-                    st_id = jit_ir_emit(fe->fn, bb_id,
-                                        (rhs_t == JT_F64) ? JIR_AV_STORE_NV : JIR_AV_STORE_IV,
-                                        JT_VOID, container_val, idx_val);
+                    st_id = jit_ir_emit(fe->fn, bb_id, st_op, JT_VOID, container_val, idx_val);
                     if (st_id < 0) return FALSE;
                     fe->fn->insns[st_id].op3 = rhs;
                 }

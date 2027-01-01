@@ -388,14 +388,23 @@ fe_decode_multideref(pTHX_ const OP *op, MderefPlan *plan)
 {
     UNOP_AUX_item *items;
     UV actions;
+    U8 want;
+    bool is_delete;
 
     if (!op || op->op_type != OP_MULTIDEREF) {
         return FALSE;
     }
-    if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR) {
+    want      = (op->op_flags & OPf_WANT);
+    is_delete = (op->op_private & OPpMULTIDEREF_DELETE) ? TRUE : FALSE;
+    if (is_delete) {
+        if (want != OPf_WANT_VOID && want != OPf_WANT_SCALAR) {
+            return FALSE;
+        }
+    }
+    else if (want != OPf_WANT_SCALAR) {
         return FALSE;
     }
-    if (op->op_private & (OPpLVAL_INTRO | OPpMULTIDEREF_DELETE)) {
+    if (op->op_private & OPpLVAL_INTRO) {
         return FALSE;
     }
 
@@ -408,7 +417,11 @@ fe_decode_multideref(pTHX_ const OP *op, MderefPlan *plan)
     plan->is_defer  = (op->op_private & OPpLVAL_DEFER) ? TRUE : FALSE;
     plan->is_mod    = (op->op_flags & OPf_MOD) ? TRUE : FALSE;
     plan->is_exists = (op->op_private & OPpMULTIDEREF_EXISTS) ? TRUE : FALSE;
-    if (plan->is_exists && (plan->is_mod || plan->is_defer)) {
+    plan->is_delete = is_delete;
+    if ((plan->is_exists || plan->is_delete) && (plan->is_mod || plan->is_defer)) {
+        return FALSE;
+    }
+    if (plan->is_exists && plan->is_delete) {
         return FALSE;
     }
 
@@ -522,7 +535,7 @@ fe_decode_multideref(pTHX_ const OP *op, MderefPlan *plan)
     if (plan->num_steps == 0) {
         return FALSE;
     }
-    if (plan->is_exists) {
+    if (plan->is_exists || plan->is_delete) {
         MderefStepKind lk = plan->steps[plan->num_steps - 1].kind;
         if (lk != MSTEP_RV_HV && lk != MSTEP_PAD_HV) {
             return FALSE;
@@ -781,9 +794,6 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
                         if (fe_add_dyn_key_var(fe, (U16)v) < 0) {
                             return FALSE;
                         }
-                    }
-                    else if ((op->op_flags & OPf_MOD) && !plan.is_exists) {
-                        return FALSE;
                     }
                 }
             }
@@ -1501,11 +1511,13 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
 
             case OP_MULTIDEREF: {
                 MderefPlan mp;
-                if (tsp < JIT_MAX_STACK_LIVE) {
-                    tstk[tsp] = (fe_decode_multideref(aTHX_ op, &mp) && mp.is_exists)
-                                ? JT_BOOL : JT_SV;
-                    lval_pad[tsp] = 0;
-                    tsp++;
+                if (fe_decode_multideref(aTHX_ op, &mp)) {
+                    if (!(mp.is_delete && (op->op_flags & OPf_WANT) == OPf_WANT_VOID)
+                        && tsp < JIT_MAX_STACK_LIVE) {
+                        tstk[tsp] = mp.is_exists ? JT_BOOL : JT_SV;
+                        lval_pad[tsp] = 0;
+                        tsp++;
+                    }
                 }
                 break;
             }

@@ -481,6 +481,44 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_AV_STORE_SV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_AV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)
+                    || !jit_ir_valid_val(fn, ins->op3, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_STORE_CONST_SV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_STORE_DYN_SV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op3, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_DELETE_CONST:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_HV_DELETE_DYN:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_RV_TO_HV:
             case JIR_RV_TO_AV:
             case JIR_UNBOX_IV:
@@ -723,6 +761,11 @@ jit_ir_op_name(JitIrOp op)
     case JIR_AV_PUSH_IV:         return "av_push_iv";
     case JIR_AV_PUSH_NV:         return "av_push_nv";
     case JIR_AV_PUSH_SV:         return "av_push_sv";
+    case JIR_AV_STORE_SV:        return "av_store_sv";
+    case JIR_HV_STORE_CONST_SV:  return "hv_store_const_sv";
+    case JIR_HV_STORE_DYN_SV:    return "hv_store_dyn_sv";
+    case JIR_HV_DELETE_CONST:    return "hv_delete_const";
+    case JIR_HV_DELETE_DYN:      return "hv_delete_dyn";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
@@ -811,14 +854,16 @@ jit_ir_gvn(JitFunc *fn)
             || op == JIR_SV_APPEND_SV || op == JIR_SV_MULTICONCAT) {
             has_sv_mut = TRUE;
         }
-        else if (op == JIR_AV_STORE_IV || op == JIR_AV_STORE_NV) {
+        else if (op == JIR_AV_STORE_IV || op == JIR_AV_STORE_NV || op == JIR_AV_STORE_SV) {
             has_av_mut = TRUE;
             has_sv_mut = TRUE;
         }
         else if (op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
             has_av_mut = TRUE;
         }
-        else if (op >= JIR_HV_STORE_CONST_IV && op <= JIR_HV_STORE_DYN_NV) {
+        else if ((op >= JIR_HV_STORE_CONST_IV && op <= JIR_HV_STORE_DYN_NV)
+                 || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
+                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN) {
             has_hv_mut = TRUE;
             has_sv_mut = TRUE;
         }

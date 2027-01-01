@@ -986,10 +986,35 @@ jit_av_store_nv(pTHX_ AV *av, IV idx, NV val, AV *iter_av)
 }
 
 bool
+jit_av_store_sv(pTHX_ AV *av, IV idx, SV *val, AV *iter_av)
+{
+    if (!av || !val || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT
+        || idx < 0 || idx > (IV)0x0FFFFFFF || SvGMAGICAL(val)) {
+        return FALSE;
+    }
+    if (av == iter_av && idx > AvFILLp(av)) {
+        return FALSE;
+    }
+    if (idx <= AvFILLp(av) && AvARRAY(av) && AvARRAY(av)[idx]
+        && AvARRAY(av)[idx] != &PL_sv_undef) {
+        return jit_sv_store_sv_safe(aTHX_ AvARRAY(av)[idx], val);
+    }
+    {
+        SV *nsv = newSVsv(val);
+        if (!av_store(av, idx, nsv)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
 jit_hv_store_iv(pTHX_ HV *hv, SV *keysv, U32 hash, IV val)
 {
     HE *he;
-    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT) {
+    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv)) {
         return FALSE;
     }
     he = hv_fetch_ent(hv, keysv, 0, hash);
@@ -1010,7 +1035,8 @@ bool
 jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val)
 {
     HE *he;
-    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT) {
+    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv)) {
         return FALSE;
     }
     he = hv_fetch_ent(hv, keysv, 0, hash);
@@ -1023,6 +1049,61 @@ jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val)
             SvREFCNT_dec(nsv);
             return FALSE;
         }
+    }
+    return TRUE;
+}
+
+bool
+jit_hv_store_sv(pTHX_ HV *hv, SV *keysv, U32 hash, SV *val)
+{
+    HE *he;
+    if (!hv || !keysv || !val || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv) || SvGMAGICAL(val)) {
+        return FALSE;
+    }
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    if (he && HeVAL(he) && HeVAL(he) != &PL_sv_undef) {
+        return jit_sv_store_sv_safe(aTHX_ HeVAL(he), val);
+    }
+    {
+        SV *nsv = newSVsv(val);
+        if (!hv_store_ent(hv, keysv, nsv, hash)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_hv_delete_safe(pTHX_ HV *hv, SV *keysv, U32 hash, bool want_val, SV **out_sv)
+{
+    HE *he;
+    SV *ret;
+    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv)
+        || (want_val && !out_sv)) {
+        return FALSE;
+    }
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    if (!he) {
+        if (want_val) {
+            *out_sv = &PL_sv_undef;
+        }
+        return TRUE;
+    }
+    {
+        SV *v = HeVAL(he);
+        if (v && v != &PL_sv_undef) {
+            if (SvROK(v) || SvOBJECT(v) || SvMAGICAL(v) || SvREADONLY(v)
+                || (SvFLAGS(v) & SVf_PROTECT) || SvTYPE(v) > SVt_PVMG) {
+                return FALSE;
+            }
+        }
+    }
+    ret = hv_delete_ent(hv, keysv, want_val ? 0 : G_DISCARD, hash);
+    if (want_val) {
+        *out_sv = ret ? ret : &PL_sv_undef;
     }
     return TRUE;
 }

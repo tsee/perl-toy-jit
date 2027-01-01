@@ -944,7 +944,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             JitIrOp op = fn.insns[iu].op;
             if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
                 || op == JIR_SV_STORE_SV || op == JIR_SV_APPEND_SV
-                || op == JIR_SV_MULTICONCAT) {
+                || op == JIR_SV_MULTICONCAT
+                || op == JIR_AV_STORE_SV
+                || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
+                || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN) {
                 fn_has_mem_store = TRUE;
                 break;
             }
@@ -1559,7 +1562,17 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                             &fn.snaps[ins->snap_id], live_buf, val_map);
                     ir_IF_FALSE(if_fail);
-                    val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                    {
+                        ir_ref res_sv = ir_LOAD_A(scratch_sv_slot);
+                        if (ins->imm_u8) {
+                            ir_ref if_undef = ir_IF(ir_EQ(res_sv, JIT_PL_ADDR(thx_ref, sv_undef)));
+                            ir_IF_TRUE_cold(if_undef);
+                            jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                    &fn.snaps[ins->snap_id], live_buf, val_map);
+                            ir_IF_FALSE(if_undef);
+                        }
+                        val_map[cur] = res_sv;
+                    }
                 }
                 else {
                     ir_ref dk_ptr = ir_ADD_OFFSET(dyn_key_buf, (intptr_t)(ins->imm_u32 * sizeof(JitDynKey)));
@@ -1895,6 +1908,109 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 break;
             }
 
+            case JIR_AV_STORE_SV: {
+                ir_ref iav = (fn.kind == JIT_LOOP_PATTERN_B) ? iter_av : ir_CONST_ADDR(NULL);
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_av_store_sv),
+                               thx_ref, val_map[ins->op1], val_map[ins->op2],
+                               val_map[ins->op3], iav);
+#else
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_av_store_sv),
+                               val_map[ins->op1], val_map[ins->op2],
+                               val_map[ins->op3], iav);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                break;
+            }
+
+            case JIR_HV_STORE_CONST_SV:
+            case JIR_HV_STORE_DYN_SV: {
+                bool is_dyn = (ins->op == JIR_HV_STORE_DYN_SV);
+                ir_ref hv   = val_map[ins->op1];
+                ir_ref val  = is_dyn ? val_map[ins->op3] : val_map[ins->op2];
+                ir_ref key_sv, hash_u32, ok, if_fail;
+                if (is_dyn) {
+                    key_sv = val_map[ins->op2];
+                    if (ins->imm_u32 == JIT_DYN_KEY_RUNTIME) {
+                        hash_u32 = ir_CONST_U32(0);
+                    }
+                    else {
+                        ir_ref dk_ptr = ir_ADD_OFFSET(dyn_key_buf,
+                                                      (intptr_t)(ins->imm_u32 * sizeof(JitDynKey)));
+                        hash_u32 = ir_LOAD_U32(ir_ADD_OFFSET(dk_ptr,
+                                                             (intptr_t)offsetof(JitDynKey, hash)));
+                    }
+                }
+                else {
+                    SV *ksv = (SV *)ins->imm_ptr;
+                    HEK *hek = SvSHARED_HEK_FROM_PV(SvPVX_const(ksv));
+                    key_sv   = ir_CONST_ADDR(ksv);
+                    hash_u32 = ir_CONST_U32(hek->hek_hash);
+                }
+#ifdef MULTIPLICITY
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_store_sv),
+                               thx_ref, hv, key_sv, hash_u32, val);
+#else
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_store_sv),
+                               hv, key_sv, hash_u32, val);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                break;
+            }
+
+            case JIR_HV_DELETE_CONST:
+            case JIR_HV_DELETE_DYN: {
+                bool is_dyn   = (ins->op == JIR_HV_DELETE_DYN);
+                bool want_val = (ins->imm_u8 != 0);
+                ir_ref hv     = val_map[ins->op1];
+                ir_ref key_sv, hash_u32, ok, if_fail;
+                if (is_dyn) {
+                    key_sv = val_map[ins->op2];
+                    if (ins->imm_u32 == JIT_DYN_KEY_RUNTIME) {
+                        hash_u32 = ir_CONST_U32(0);
+                    }
+                    else {
+                        ir_ref dk_ptr = ir_ADD_OFFSET(dyn_key_buf,
+                                                      (intptr_t)(ins->imm_u32 * sizeof(JitDynKey)));
+                        hash_u32 = ir_LOAD_U32(ir_ADD_OFFSET(dk_ptr,
+                                                             (intptr_t)offsetof(JitDynKey, hash)));
+                    }
+                }
+                else {
+                    SV *ksv = (SV *)ins->imm_ptr;
+                    HEK *hek = SvSHARED_HEK_FROM_PV(SvPVX_const(ksv));
+                    key_sv   = ir_CONST_ADDR(ksv);
+                    hash_u32 = ir_CONST_U32(hek->hek_hash);
+                }
+#ifdef MULTIPLICITY
+                ok = ir_CALL_6(IR_BOOL, ir_CONST_ADDR(jit_hv_delete_safe),
+                               thx_ref, hv, key_sv, hash_u32,
+                               ir_CONST_BOOL(want_val ? 1 : 0), scratch_sv_slot);
+#else
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_delete_safe),
+                               hv, key_sv, hash_u32,
+                               ir_CONST_BOOL(want_val ? 1 : 0), scratch_sv_slot);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                if (want_val) {
+                    val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                }
+                break;
+            }
+
             case JIR_HV_STORE_CONST_IV:
             case JIR_HV_STORE_CONST_NV:
             case JIR_HV_STORE_DYN_IV:
@@ -1905,6 +2021,23 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_ref val  = is_dyn ? val_map[ins->op3] : val_map[ins->op2];
                 ir_ref key_sv, target_hek, hash_u32, hv_arr, if_no_arr;
                 ir_ref end_hit[4], end_fb1, end_fb2;
+                if (is_dyn && ins->imm_u32 == JIT_DYN_KEY_RUNTIME) {
+                    void *helper = is_nv ? (void *)jit_hv_store_nv : (void *)jit_hv_store_iv;
+                    ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                    ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(helper),
+                                   thx_ref, hv, val_map[ins->op2], ir_CONST_U32(0), val);
+#else
+                    ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(helper),
+                                   hv, val_map[ins->op2], ir_CONST_U32(0), val);
+#endif
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &fn.snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_fail);
+                    break;
+                }
                 if (is_dyn) {
                     ir_ref dk_ptr = ir_ADD_OFFSET(dyn_key_buf, (intptr_t)(ins->imm_u32 * sizeof(JitDynKey)));
                     key_sv     = val_map[ins->op2];

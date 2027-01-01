@@ -136,6 +136,13 @@ typedef enum {
     JIR_AV_PUSH_NV,
     JIR_AV_PUSH_SV,
 
+    /* M6 SV container stores & hash delete */
+    JIR_AV_STORE_SV,
+    JIR_HV_STORE_CONST_SV,
+    JIR_HV_STORE_DYN_SV,
+    JIR_HV_DELETE_CONST,
+    JIR_HV_DELETE_DYN,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,

@@ -98,6 +98,7 @@ typedef struct {
     bool       is_defer;
     bool       is_mod;
     bool       is_exists;
+    bool       is_delete;
     MderefStep steps[JIT_MDEREF_MAX_STEPS];
 } MderefPlan;
 
