@@ -442,6 +442,21 @@ jit_rpeep_cb(pTHX_ OP *o)
                          && cur->op_next && cur->op_next->op_type == OP_AASSIGN) {
                     jit_table_register_candidate(aTHX_ cur);
                 }
+                else if (cur->op_type == OP_SHIFT
+                         && !(cur->op_flags & OPf_KIDS)
+                         && cur->op_next && cur->op_next->op_type == OP_PADSV_STORE
+                         && (cur->op_next->op_private & OPpLVAL_INTRO)) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
+                else if ((cur->op_type == OP_MULTIDEREF || cur->op_type == OP_AELEMFAST)
+                         && cur->op_next && cur->op_next->op_type == OP_LEAVESUB) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
+                else if (cur->op_type == OP_GV
+                         && cur->op_next && cur->op_next->op_type == OP_RV2AV
+                         && PL_curpad && cGVOPx_gv(cur) == PL_defgv) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
             }
         }
     }
@@ -457,6 +472,8 @@ jit_opfree_cb(pTHX_ OP *o)
     if (g_abi_ok
         && (o->op_type == OP_ENTERITER || o->op_type == OP_ENTERLOOP
             || o->op_type == OP_MULTIPARAM || o->op_type == OP_PADRANGE
+            || o->op_type == OP_SHIFT || o->op_type == OP_MULTIDEREF
+            || o->op_type == OP_GV || o->op_type == OP_AELEMFAST
             || o->op_type == OP_NULL)) {
         jit_table_evict_op(aTHX_ o);
     }
@@ -2549,14 +2566,16 @@ jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av)
 }
 
 bool
-jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args, IV *out_depth_rem)
+jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
+                    IV *out_depth_rem, IV *out_argc)
 {
     PERL_CONTEXT *cx;
     AV *av;
     U8 i;
     I32 depth;
+    SSize_t actual_argc;
 
-    if (!reg || !out_args || !out_depth_rem || cxstack_ix < 0) {
+    if (!reg || !out_args || !out_depth_rem || !out_argc || cxstack_ix < 0) {
         return FALSE;
     }
     cx = CX_CUR();
@@ -2578,24 +2597,46 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args, IV *out_dept
 
     av = GvAV(PL_defgv);
     if (!av
-        || (SvFLAGS(av) & (SVTYPEMASK | SVs_GMG | SVs_SMG | SVs_RMG | SVf_AMAGIC)) != SVt_PVAV
-        || AvFILLp(av) + 1 != (SSize_t)reg->sub_argc || !AvARRAY(av)) {
+        || (SvFLAGS(av) & (SVTYPEMASK | SVs_GMG | SVs_SMG | SVs_RMG | SVf_AMAGIC)) != SVt_PVAV) {
         return FALSE;
     }
+    actual_argc = AvFILLp(av) + 1;
+    if (actual_argc < 0) actual_argc = 0;
+    if (reg->sub_flags & JIT_SUB_VARIADIC) {
+        if (actual_argc < (SSize_t)reg->sub_min_argc) {
+            return FALSE;
+        }
+    }
+    else {
+        if (actual_argc != (SSize_t)reg->sub_argc) {
+            return FALSE;
+        }
+    }
+    if (actual_argc > 0 && !AvARRAY(av)) {
+        return FALSE;
+    }
+    *out_argc = (IV)actual_argc;
     for (i = 0; i < reg->sub_argc; i++) {
-        SV *arg = AvARRAY(av)[i];
+        SV *arg = ((SSize_t)i < actual_argc) ? AvARRAY(av)[i] : &PL_sv_undef;
         U8 pt = reg->sub_param_types[i];
-        if (!arg || SvGMAGICAL(arg)) {
+        if (!arg) {
+            arg = &PL_sv_undef;
+        }
+        if (SvGMAGICAL(arg)) {
             return FALSE;
         }
         if (pt == 1) { /* JT_I64 */
-            if ((SvFLAGS(arg) & JIT_SV_READ_IV_MASK) != JIT_SV_READ_IV_EXPECT
+            if ((SSize_t)i >= actual_argc
+                || (SvFLAGS(arg) & JIT_SV_READ_IV_MASK) != JIT_SV_READ_IV_EXPECT
                 || (SvFLAGS(arg) & SVf_NOK)) {
                 return FALSE;
             }
             out_args[i].iv = SvIVX(arg);
         }
         else if (pt == 2) { /* JT_F64 */
+            if ((SSize_t)i >= actual_argc) {
+                return FALSE;
+            }
             if ((SvFLAGS(arg) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
                 out_args[i].nv = SvNVX(arg);
             }

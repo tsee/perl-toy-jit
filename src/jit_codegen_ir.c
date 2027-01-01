@@ -740,7 +740,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 
     memset(&rej, 0, sizeof(rej));
     if (entry->entry_op->op_type == OP_MULTIPARAM
-        || entry->entry_op->op_type == OP_PADRANGE) {
+        || entry->entry_op->op_type == OP_PADRANGE
+        || entry->entry_op->op_type == OP_SHIFT
+        || entry->entry_op->op_type == OP_MULTIDEREF
+        || entry->entry_op->op_type == OP_GV
+        || entry->entry_op->op_type == OP_AELEMFAST) {
         return jit_compile_sub_entry(aTHX_ entry);
     }
     if (!jit_frontend_build_ir(aTHX_ entry->entry_op, &fn, &rej)) {

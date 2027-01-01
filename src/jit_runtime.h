@@ -136,10 +136,14 @@ struct JitRegion {
     GV            *sub_self_gv;
     U32            sub_gen;
     U8             sub_argc;
+    U8             sub_min_argc;
+    U8             sub_flags;
     U8             sub_param_types[4];
     U8             sub_ret_type;
     void          *sub_inner_fn;
 };
+
+#define JIT_SUB_VARIADIC 0x01
 
 typedef enum {
     JIT_STATE_PROFILING = 0,
@@ -273,7 +277,8 @@ bool jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists);
 bool jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av);
 bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);
 bool jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av);
-bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args, IV *out_depth_rem);
+bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
+                         IV *out_depth_rem, IV *out_argc);
 OP  *jit_sub_return_iv(pTHX_ IV val);
 OP  *jit_sub_return_nv(pTHX_ NV val);
 OP  *jit_sub_return_sv(pTHX_ SV *val);
