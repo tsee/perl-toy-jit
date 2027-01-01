@@ -4,12 +4,13 @@
 #include "EXTERN.h"
 #include "perl.h"
 
-#define JIT_MAX_ENTRY_DEOPTS 16
-#define JIT_MAX_MID_DEOPTS   16
-#define JIT_MAX_CALL_GUARDS  8
-#define JIT_MAX_CCLASS_SPECS 16
-#define JIT_MAX_TRANS_SPECS  16
-#define JIT_MAX_SUBST_SPECS  16
+#define JIT_MAX_ENTRY_DEOPTS   16
+#define JIT_MAX_MID_DEOPTS     16
+#define JIT_MAX_CALL_GUARDS    16
+#define JIT_MAX_CCLASS_SPECS   16
+#define JIT_MAX_TRANS_SPECS    16
+#define JIT_MAX_SUBST_SPECS    16
+#define JIT_MAX_SUB_CALL_SITES 16
 
 #define JIT_CCLASS_ANCHORED_1 0x01
 #define JIT_CCLASS_NON_ASCII  0x02
@@ -179,6 +180,10 @@ struct JitRegion {
     U16            num_subst_specs;
     SV           **pinned_svs;
     U16            num_pinned_svs;
+    JitRegion    **pinned_sub_regs;
+    U16            num_pinned_sub_regs;
+    U32            refcnt;
+    U8             sub_alive;
     CV            *sub_cv;
     GV            *sub_self_gv;
     U32            sub_gen;
@@ -190,7 +195,9 @@ struct JitRegion {
     void          *sub_inner_fn;
 };
 
-#define JIT_SUB_VARIADIC 0x01
+#define JIT_SUB_VARIADIC       0x01
+#define JIT_SUB_HAS_MEM_WRITE  0x02
+#define JIT_SUB_HAS_SCRATCH_SV 0x04
 
 typedef enum {
     JIT_STATE_PROFILING = 0,
@@ -331,6 +338,9 @@ bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);
 bool jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av);
 bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
                          IV *out_depth_rem, IV *out_argc);
+JitRegion *jit_runtime_lookup_sub_region(pTHX_ CV *cv);
+void jit_region_retain(JitRegion *reg);
+void jit_region_release(pTHX_ JitRegion *reg, bool release_svs);
 OP  *jit_sub_return_iv(pTHX_ IV val);
 OP  *jit_sub_return_nv(pTHX_ NV val);
 OP  *jit_sub_return_sv(pTHX_ SV *val);

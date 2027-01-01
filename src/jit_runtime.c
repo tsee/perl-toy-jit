@@ -139,11 +139,35 @@ jit_table_find_locked(const OP *op)
     return NULL;
 }
 
-static void
-jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
+void
+jit_region_retain(JitRegion *reg)
+{
+    if (reg) {
+        reg->refcnt++;
+    }
+}
+
+void
+jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
 {
     if (!reg) {
         return;
+    }
+    if (reg->refcnt > 1) {
+        reg->refcnt--;
+        return;
+    }
+    reg->sub_alive = 0;
+    if (reg->pinned_sub_regs) {
+        U16 i;
+        for (i = 0; i < reg->num_pinned_sub_regs; i++) {
+            if (reg->pinned_sub_regs[i]) {
+                jit_region_release(aTHX_ reg->pinned_sub_regs[i], release_svs);
+            }
+        }
+        free(reg->pinned_sub_regs);
+        reg->pinned_sub_regs = NULL;
+        reg->num_pinned_sub_regs = 0;
     }
     if (release_svs && !PL_dirty && reg->call_guards) {
         U16 i;
@@ -180,6 +204,48 @@ jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
     free(reg->subst_specs);
     free(reg->pinned_svs);
     free(reg);
+}
+
+static void
+jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
+{
+    if (reg) {
+        reg->sub_alive = 0;
+    }
+    jit_region_release(aTHX_ reg, release_svs);
+}
+
+JitRegion *
+jit_runtime_lookup_sub_region(pTHX_ CV *cv)
+{
+    OP *first;
+    JitEntry *e;
+    JitRegion *res = NULL;
+
+    if (!cv || SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
+        || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv) || !CvSTART(cv)) {
+        return NULL;
+    }
+    first = CvSTART(cv);
+    while (first && (first->op_type == OP_NEXTSTATE || first->op_type == OP_NULL)) {
+        first = first->op_next;
+    }
+    if (!first) {
+        return NULL;
+    }
+
+    JIT_LOCK();
+    e = jit_table_find_locked(first);
+    if (e && e->state == JIT_STATE_COMPILED && e->region
+        && e->region->sub_cv == cv
+        && e->region->sub_inner_fn != NULL
+        && e->region->sub_alive
+        && e->region->sub_gen == PL_sub_generation
+        && e->region->deopt_count < JIT_MAX_ENTRY_DEOPTS) {
+        res = e->region;
+    }
+    JIT_UNLOCK();
+    return res;
 }
 
 static void
@@ -277,6 +343,9 @@ jit_table_restore_all(pTHX)
                 if (e->entry_op && e->orig_ppaddr) {
                     e->entry_op->op_ppaddr = e->orig_ppaddr;
                 }
+                if (e->region) {
+                    e->region->sub_alive = 0;
+                }
             }
         }
     }
@@ -299,6 +368,9 @@ jit_table_rehook_all(pTHX)
                 }
                 if (e->state == JIT_STATE_COMPILED && e->region && e->region->code_fn) {
                     e->entry_op->op_ppaddr = e->region->code_fn;
+                    if (e->region->deopt_count < JIT_MAX_ENTRY_DEOPTS) {
+                        e->region->sub_alive = 1;
+                    }
                 }
                 else if (e->state == JIT_STATE_PROFILING) {
                     e->entry_op->op_ppaddr = jit_profile_trampoline;
@@ -896,6 +968,7 @@ jit_entry_bailout(pTHX_ JitRegion *reg)
     g_entry_bailouts++;
     if (!jit_atomic_load_u32(&g_disabled_threads)) {
         if (++reg->deopt_count >= JIT_MAX_ENTRY_DEOPTS) {
+            reg->sub_alive = 0;
             reg->entry_op->op_ppaddr = orig;
             g_regions_disabled++;
         }

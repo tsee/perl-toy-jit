@@ -441,8 +441,59 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 args[a_i] = stk[sp - ic->argc + a_i];
             }
             sp -= ic->argc;
-            if (!fe_lower_inline_callee(aTHX_ fe, &bb_id, ic, args, cur_vals, mf.snap_id,
-                                        &call_res, &has_res)) {
+            if (ic->is_sub_jit) {
+                JitRegion *sub_reg = ic->sub_reg;
+                U16 site_idx;
+                JitSubCallSite *site;
+                I32 call_id;
+                bool want_val = ((op->op_flags & OPf_WANT) != OPf_WANT_VOID) ? TRUE : FALSE;
+                if (!sub_reg || !sub_reg->sub_inner_fn
+                    || fe->fn->num_sub_call_sites >= JIT_MAX_SUB_CALL_SITES) {
+                    return FALSE;
+                }
+                if (ic->is_method) {
+                    I32 g_id;
+                    if (ic->argc < 1 || args[0].type != JT_SV) return FALSE;
+                    g_id = jit_ir_emit(fe->fn, bb_id, JIR_GUARD_OBJ_STASH, JT_VOID,
+                                       args[0].val_id, JIT_VAL_NONE);
+                    if (g_id < 0) return FALSE;
+                    fe->fn->insns[g_id].imm_ptr = (void *)ic->expected_stash;
+                    fe->fn->insns[g_id].snap_id = mf.snap_id;
+                }
+                site_idx = fe->fn->num_sub_call_sites++;
+                site     = &fe->fn->sub_call_sites[site_idx];
+                memset(site, 0, sizeof(*site));
+                site->callee_reg  = sub_reg;
+                site->actual_argc = ic->argc;
+                site->want_val    = want_val ? 1 : 0;
+                for (a_i = 0; a_i < ic->argc; a_i++) {
+                    JitType pt = (JitType)sub_reg->sub_param_types[a_i];
+                    JitType at = args[a_i].type;
+                    if (pt == JT_I64 && at != JT_I64 && at != JT_SV) return FALSE;
+                    if (pt == JT_F64 && at != JT_F64 && at != JT_I64 && at != JT_SV) return FALSE;
+                    if (pt == JT_SV && at != JT_SV && at != JT_I64 && at != JT_F64 && at != JT_BOOL) {
+                        return FALSE;
+                    }
+                    site->arg_vals[a_i]  = args[a_i].val_id;
+                    site->arg_types[a_i] = (U8)at;
+                }
+                call_id = jit_ir_emit(fe->fn, bb_id, JIR_CALL_SUB_JIT,
+                                      want_val ? (JitType)sub_reg->sub_ret_type : JT_VOID,
+                                      JIT_VAL_NONE, JIT_VAL_NONE);
+                if (call_id < 0) return FALSE;
+                fe->fn->insns[call_id].imm_u32 = site_idx;
+                fe->fn->insns[call_id].snap_id = mf.snap_id;
+                has_res = want_val;
+                if (want_val) {
+                    call_res.val_id      = call_id;
+                    call_res.type        = (JitType)sub_reg->sub_ret_type;
+                    call_res.is_pad_lval = FALSE;
+                    call_res.is_sv_lval  = FALSE;
+                    call_res.padix       = 0;
+                }
+            }
+            else if (!fe_lower_inline_callee(aTHX_ fe, &bb_id, ic, args, cur_vals, mf.snap_id,
+                                             &call_res, &has_res)) {
                 return FALSE;
             }
             fe->open_mark_snap = (mark_sp > 0) ? marks[0].snap_id : -1;

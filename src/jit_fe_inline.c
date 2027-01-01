@@ -616,7 +616,9 @@ fe_add_call_guard(FeCtx *fe, const JitCallGuard *cg)
 static SV *
 fe_sample_pad_sv(pTHX_ FeCtx *fe, PADOFFSET padix)
 {
-    if (fe->fn->kind == JIT_LOOP_PATTERN_B && padix == fe->fn->iter_padix) {
+    if (fe->fn->kind == JIT_LOOP_PATTERN_B
+        && ((padix != 0 && padix == fe->fn->iter_padix)
+            || (padix == 0 && fe->fn->iter_is_defgv))) {
         SV *ary_sv = (fe->fn->ary_padix != 0) ? PL_curpad[fe->fn->ary_padix] : NULL;
         if (!ary_sv && fe->lo_op && fe->lo_op->op_type == OP_RV2AV
             && cUNOPx(fe->lo_op)->op_first
@@ -632,7 +634,7 @@ fe_sample_pad_sv(pTHX_ FeCtx *fe, PADOFFSET padix)
         }
         return NULL;
     }
-    return PL_curpad[padix];
+    return (padix != 0) ? PL_curpad[padix] : NULL;
 }
 
 bool
@@ -692,12 +694,22 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
         return FALSE;
     }
     if (dispatch_op->op_type == OP_METHOD_NAMED) {
-        if (arg_cnt < 1 || !arg0 || arg0->op_type != OP_PADSV
-            || (arg0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
-            || arg0->op_targ == 0) {
+        if (arg_cnt < 1 || !arg0) {
             return FALSE;
         }
-        invocant_padix = arg0->op_targ;
+        if (arg0->op_type == OP_PADSV
+            && !(arg0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+            && arg0->op_targ != 0) {
+            invocant_padix = arg0->op_targ;
+        }
+        else if (arg0->op_type == OP_GVSV
+                 && fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
+                 && cGVOPx_gv(arg0) == PL_defgv) {
+            invocant_padix = 0;
+        }
+        else {
+            return FALSE;
+        }
     }
 
     memset(&cg, 0, sizeof(cg));
@@ -731,7 +743,7 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
         struct mro_meta *meta;
         const char *pname;
         STRLEN plen;
-        if (arg_cnt < 1 || invocant_padix == 0 || !meth_sv) return FALSE;
+        if (arg_cnt < 1 || !meth_sv) return FALSE;
         sample = fe_sample_pad_sv(aTHX_ fe, invocant_padix);
         if (!sample || !SvROK(sample) || !SvOBJECT(SvRV(sample))) return FALSE;
         stash = SvSTASH(SvRV(sample));
@@ -759,7 +771,42 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
     }
 
     if (!fe_validate_pure_leaf_callee(aTHX_ cv, (U8)arg_cnt, is_method, &ic.plan)) {
-        return FALSE;
+        /* Fallback to direct loop-to-sub-JIT call if callee is already sub-JIT compiled */
+        JitRegion *sub_reg = jit_runtime_lookup_sub_region(aTHX_ cv);
+        bool argc_ok;
+        if (!sub_reg || !sub_reg->sub_inner_fn || !sub_reg->sub_alive
+            || sub_reg->sub_argc > JIT_SUB_CALL_MAX_ARGS
+            || (sub_reg->sub_ret_type != JT_I64
+                && sub_reg->sub_ret_type != JT_F64
+                && sub_reg->sub_ret_type != JT_SV)) {
+            return FALSE;
+        }
+        argc_ok = (sub_reg->sub_flags & JIT_SUB_VARIADIC)
+                  ? (arg_cnt >= (int)sub_reg->sub_min_argc && arg_cnt <= (int)sub_reg->sub_argc)
+                  : (arg_cnt == (int)sub_reg->sub_argc);
+        if (!argc_ok) {
+            return FALSE;
+        }
+        gidx = fe_add_call_guard(fe, &cg);
+        if (gidx < 0) {
+            return FALSE;
+        }
+        ic.pushmark_op           = pushmark_op;
+        ic.dispatch_op           = dispatch_op;
+        ic.entersub_op           = entersub_op;
+        ic.is_method             = is_method;
+        ic.is_sub_jit            = TRUE;
+        ic.argc                  = (U8)arg_cnt;
+        ic.callee_cv             = cv;
+        ic.expected_stash        = stash;
+        ic.guard_idx             = (U16)gidx;
+        ic.sub_reg               = sub_reg;
+        ic.plan.returns_val      = TRUE;
+        ic.plan.ret_type         = (JitType)sub_reg->sub_ret_type;
+        ic.plan.ret_param_idx    = -1;
+        ic.plan.has_sv_mem_write = (sub_reg->sub_flags & JIT_SUB_HAS_MEM_WRITE) ? TRUE : FALSE;
+        fe->inline_calls[fe->num_inline_calls++] = ic;
+        return TRUE;
     }
     if ((entersub_op->op_flags & OPf_WANT) != OPf_WANT_VOID && !ic.plan.returns_val) {
         return FALSE;

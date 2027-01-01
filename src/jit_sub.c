@@ -3569,6 +3569,8 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
 
     reg = (JitRegion *)calloc(1, sizeof(JitRegion));
     if (!reg) return NULL;
+    reg->refcnt       = 1;
+    reg->sub_alive    = 1;
     reg->entry_op     = entry->entry_op;
     reg->orig_ppaddr  = entry->orig_ppaddr;
     reg->sub_cv       = cv;
@@ -3576,7 +3578,9 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
     reg->sub_gen      = PL_sub_generation;
     reg->sub_argc     = sc.argc;
     reg->sub_min_argc = sc.min_argc;
-    reg->sub_flags    = sc.is_variadic ? JIT_SUB_VARIADIC : 0;
+    reg->sub_flags    = (U8)((sc.is_variadic ? JIT_SUB_VARIADIC : 0)
+                             | (sc.has_container_write ? JIT_SUB_HAS_MEM_WRITE : 0)
+                             | (sc.has_scratch_sv ? JIT_SUB_HAS_SCRATCH_SV : 0));
     reg->sub_ret_type = (U8)sc.ret_type;
     for (i = 0; i < sc.argc; i++) {
         reg->sub_param_types[i] = (U8)sc.vars[i].type;

@@ -806,6 +806,25 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_CALL_SUB_JIT: {
+                const JitSubCallSite *sc;
+                U8 ai;
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 >= fn->num_sub_call_sites) {
+                    return FALSE;
+                }
+                sc = &fn->sub_call_sites[ins->imm_u32];
+                if (!sc->callee_reg || !sc->callee_reg->sub_inner_fn
+                    || sc->actual_argc > JIT_SUB_CALL_MAX_ARGS) {
+                    return FALSE;
+                }
+                for (ai = 0; ai < sc->actual_argc; ai++) {
+                    if (!jit_ir_valid_val(fn, sc->arg_vals[ai], (JitType)sc->arg_types[ai])) {
+                        return FALSE;
+                    }
+                }
+                break;
+            }
             case JIR_CURPM_PUSH:
             case JIR_CURPM_POP:
                 if (ins->imm_u8 >= 8) {
@@ -950,6 +969,7 @@ jit_ir_op_name(JitIrOp op)
     case JIR_SV_MATCH_CCLASS:    return "sv_match_cclass";
     case JIR_SV_TRANS:           return "sv_trans";
     case JIR_SV_SUBST:           return "sv_subst";
+    case JIR_CALL_SUB_JIT:       return "call_sub_jit";
     case JIR_CURPM_PUSH:         return "curpm_push";
     case JIR_CURPM_POP:          return "curpm_pop";
     case JIR_JMP:             return "jmp";
@@ -1052,6 +1072,14 @@ jit_ir_gvn(JitFunc *fn)
         }
         else if (op == JIR_SV_SUBST) {
             if (!(fn->subst_specs[fn->insns[u].imm_u32].flags & JIT_SUBST_NONDESTRUCT)) {
+                has_sv_mut = TRUE;
+            }
+        }
+        else if (op == JIR_CALL_SUB_JIT) {
+            const JitRegion *cr = fn->sub_call_sites[fn->insns[u].imm_u32].callee_reg;
+            if (cr && (cr->sub_flags & JIT_SUB_HAS_MEM_WRITE)) {
+                has_hv_mut = TRUE;
+                has_av_mut = TRUE;
                 has_sv_mut = TRUE;
             }
         }

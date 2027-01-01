@@ -166,6 +166,9 @@ typedef enum {
     JIR_SV_TRANS,
     JIR_SV_SUBST,
 
+    /* M11 direct loop-to-sub-JIT calls */
+    JIR_CALL_SUB_JIT,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -266,6 +269,19 @@ typedef struct {
     I32 var_vals[JIT_MAX_VARS];
 } JitRetSite;
 
+#define JIT_SUB_CALL_MAX_ARGS 4
+
+typedef struct {
+    JitRegion *callee_reg;
+    I32        arg_vals[JIT_SUB_CALL_MAX_ARGS];
+    U8         arg_types[JIT_SUB_CALL_MAX_ARGS];
+    U8         actual_argc;
+    U8         want_val;
+    U8         need_ret_copy;
+    SV        *box_svs[JIT_SUB_CALL_MAX_ARGS];
+    SV        *ret_copy_sv;
+} JitSubCallSite;
+
 typedef struct {
     JitLoopKind  kind;
     LOOP        *loop_op;
@@ -306,9 +322,11 @@ typedef struct {
     JitCclassSpec cclass_specs[JIT_MAX_CCLASS_SPECS];
     U16           num_trans_specs;
     JitTransSpec  trans_specs[JIT_MAX_TRANS_SPECS];
-    U16           num_subst_specs;
-    JitSubstSpec  subst_specs[JIT_MAX_SUBST_SPECS];
-    U16           num_ret_sites;
+    U16            num_subst_specs;
+    JitSubstSpec   subst_specs[JIT_MAX_SUBST_SPECS];
+    U16            num_sub_call_sites;
+    JitSubCallSite sub_call_sites[JIT_MAX_SUB_CALL_SITES];
+    U16            num_ret_sites;
     JitRetSite    ret_sites[JIT_MAX_RET_SITES];
 } JitFunc;
 

@@ -11,7 +11,7 @@
 #include "jit_frontend.h"
 
 #define JIT_FE_MAX_OPS       256
-#define JIT_MAX_INLINE_CALLS 8
+#define JIT_MAX_INLINE_CALLS 16
 #define JIT_MAX_PUSH_SITES   16
 #define JIT_MAX_COLD_EXITS   16
 #define JIT_MAX_MARK_DEPTH   4
@@ -63,10 +63,12 @@ typedef struct {
     OP          *dispatch_op;
     OP          *entersub_op;
     bool         is_method;
+    bool         is_sub_jit;
     U8           argc;
     CV          *callee_cv;
     HV          *expected_stash;
     U16          guard_idx;
+    JitRegion   *sub_reg;
     FeCalleePlan plan;
 } FeInlineCall;
 
