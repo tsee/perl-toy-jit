@@ -125,3 +125,10 @@ Revision history for Perl::JIT
       invocant support, and OP_PADRANGE call-argument fusion; speeds up
       c_oo_accessors 1.58x -> 10.24x and c_string_transforms 1.90x -> 6.44x;
       add t/23-m11-direct-sub-jit-calls.t.
+    - M12: add general Perl call-outs from JIT loops (JIR_CALL_PERL) with
+      pre-call unboxed pad spills, pass-by-reference pad arguments, JMPENV
+      exception unwind + Pattern B iter_av cleanup, post-call JIR_RELOAD_IV/NV
+      and iter_av stability guards, ternary value-stack PHI merges, IV/NV
+      stores into JT_SV pad variables, push @$a (OP_RV2AV), and list-context
+      push @a/@$a, perl_call(...); unlocks all 6 hot loops in JSON::PP
+      (string, white, number x2, object, array); add t/24-m12-perl-callouts.t.
