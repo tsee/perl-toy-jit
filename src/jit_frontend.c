@@ -291,7 +291,28 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     tgt = fe->latch_bb;
                 }
                 else {
-                    if (sp != 0) {
+                    if (sp == 1
+                        && (op->op_type == OP_AND || op->op_type == OP_OR
+                            || op->op_type == OP_COND_EXPR || op->op_type == OP_NOT)) {
+                        I32 bval;
+                        if (stk[0].type == JT_SV) {
+                            I32 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                                        cur_vals, stk, sp, -1);
+                            if (snap_id < 0) return FALSE;
+                            bval = jit_ir_emit(fe->fn, bb_id, JIR_SV_TRUTHY, JT_BOOL,
+                                               stk[0].val_id, JIT_VAL_NONE);
+                            if (bval < 0) return FALSE;
+                            fe->fn->insns[bval].snap_id = snap_id;
+                        }
+                        else {
+                            bval = fe_to_bool(fe, bb_id, stk[0].val_id, stk[0].type);
+                            if (bval < 0) return FALSE;
+                        }
+                        fe->has_in_stack_bool[tgt] = TRUE;
+                        fe->out_stack_bool[bb_id]  = bval;
+                        sp = 0;
+                    }
+                    else if (sp != 0) {
                         return FALSE;
                     }
                     fe->in_cop[tgt]    = cur_cop;
@@ -329,7 +350,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             break;
 
         case OP_ENTER:
-            if (bdepth >= 4) return FALSE;
+            if (bdepth >= 8) return FALSE;
             bdepth++;
             op = op->op_next;
             break;
@@ -2277,8 +2298,11 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             OP *nxt = op->op_next;
             I32 b_oth = fe_find_bmap(fe, oth);
             I32 b_nxt = fe_find_bmap(fe, nxt);
+            bool oth_cold = (b_oth < 0 && fe_is_cold_exit(fe, oth));
+            bool nxt_cold = (b_nxt < 0 && fe_is_cold_exit(fe, nxt));
             U16 oth_bb, nxt_bb, t_bb, f_bb;
-            if (sp != 1 || b_oth < 0) return FALSE;
+            if (sp != 1 || (!oth_cold && b_oth < 0)) return FALSE;
+            if ((oth_cold || nxt_cold) && mark_sp > 0) return FALSE;
             if (stk[0].type == JT_SV) {
                 I32 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                             cur_vals, stk, sp, -1);
@@ -2294,8 +2318,31 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             if (bval < 0) return FALSE;
             sp = 0;
 
-            oth_bb = fe->bmap[b_oth].bb_id;
-            nxt_bb = (b_nxt >= 0) ? fe->bmap[b_nxt].bb_id : fe->exit_bb;
+            if (oth_cold) {
+                I32 cbb = jit_ir_new_block(fe->fn, FALSE);
+                I32 csnap = fe_build_snap(fe, oth, cur_cop, bdepth, FALSE,
+                                          cur_vals, NULL, 0, -1);
+                if (cbb < 0 || csnap < 0) return FALSE;
+                fe->fn->snaps[csnap].deopt_reason = JIT_DEOPT_COLD_BRANCH;
+                if (!jit_ir_emit_deopt_cold(fe->fn, (U16)cbb, csnap)) return FALSE;
+                oth_bb = (U16)cbb;
+            }
+            else {
+                oth_bb = fe->bmap[b_oth].bb_id;
+            }
+
+            if (nxt_cold) {
+                I32 cbb = jit_ir_new_block(fe->fn, FALSE);
+                I32 csnap = fe_build_snap(fe, nxt, cur_cop, bdepth, FALSE,
+                                          cur_vals, NULL, 0, -1);
+                if (cbb < 0 || csnap < 0) return FALSE;
+                fe->fn->snaps[csnap].deopt_reason = JIT_DEOPT_COLD_BRANCH;
+                if (!jit_ir_emit_deopt_cold(fe->fn, (U16)cbb, csnap)) return FALSE;
+                nxt_bb = (U16)cbb;
+            }
+            else {
+                nxt_bb = (b_nxt >= 0) ? fe->bmap[b_nxt].bb_id : fe->exit_bb;
+            }
 
             if (t == OP_AND || t == OP_COND_EXPR) {
                 t_bb = oth_bb;
@@ -2306,23 +2353,19 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 f_bb = oth_bb;
             }
 
-            if (oth_bb != fe->exit_bb) {
+            if (!oth_cold && oth_bb != fe->exit_bb) {
                 fe->in_cop[oth_bb]    = cur_cop;
                 fe->in_bdepth[oth_bb] = bdepth;
             }
-            if (nxt_bb != fe->exit_bb) {
+            if (!nxt_cold && nxt_bb != fe->exit_bb) {
                 fe->in_cop[nxt_bb]    = cur_cop;
                 fe->in_bdepth[nxt_bb] = bdepth;
                 if ((t == OP_AND || t == OP_OR) && nxt
                     && (nxt->op_type == OP_AND || nxt->op_type == OP_OR
                         || nxt->op_type == OP_COND_EXPR || nxt->op_type == OP_NOT)) {
-                    U8 bval_out = (t == OP_OR) ? 1 : 0;
-                    if (fe->has_in_stack_bool[nxt_bb]
-                        && fe->in_stack_bool_val[nxt_bb] != bval_out) {
-                        return FALSE;
-                    }
                     fe->has_in_stack_bool[nxt_bb] = TRUE;
-                    fe->in_stack_bool_val[nxt_bb] = bval_out;
+                    fe->out_stack_bool[bb_id]     = (t == OP_OR)
+                                                    ? fe->const_true_val : fe->const_false_val;
                 }
             }
             if (t_bb == fe->header_bb || f_bb == fe->header_bb) {
@@ -2508,6 +2551,8 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
     fe.fn      = fn;
     fe.rej     = rej;
     for (i = 0; i < JIT_MAX_BLOCKS; i++) {
+        fe.in_stack_bool[i]  = JIT_VAL_NONE;
+        fe.out_stack_bool[i] = JIT_VAL_NONE;
         for (v = 0; v < JIT_MAX_VARS; v++) {
             fe.in_vals[i][v]  = JIT_VAL_NONE;
             fe.out_vals[i][v] = JIT_VAL_NONE;
@@ -2555,10 +2600,10 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
         if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
             OP *oth = cLOGOPx(op)->op_other;
             OP *nxt = op->op_next;
-            if (oth && oth != fe.leaveloop && oth != fe.exit_op) {
+            if (oth && oth != fe.leaveloop && oth != fe.exit_op && !fe_is_cold_exit(&fe, oth)) {
                 if (fe_add_leader(&fe, oth, FALSE) < 0) return FALSE;
             }
-            if (nxt && nxt != fe.leaveloop && nxt != fe.exit_op) {
+            if (nxt && nxt != fe.leaveloop && nxt != fe.exit_op && !fe_is_cold_exit(&fe, nxt)) {
                 if (fe_add_leader(&fe, nxt, FALSE) < 0) return FALSE;
             }
         }
@@ -2848,9 +2893,22 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
                     }
                 }
                 if (fe.has_in_stack_bool[bb_id]) {
-                    fe.in_stack_bool[bb_id] = jit_ir_emit_const_bool(
-                        fn, bb_id, fe.in_stack_bool_val[bb_id] ? TRUE : FALSE);
-                    if (fe.in_stack_bool[bb_id] < 0) return FALSE;
+                    if (bb->num_preds == 1) {
+                        I32 sb = fe.out_stack_bool[bb->preds[0]];
+                        if (sb < 0) return FALSE;
+                        fe.in_stack_bool[bb_id] = sb;
+                    }
+                    else {
+                        I32 sb_phi = jit_ir_emit_phi(fn, bb_id, JT_BOOL, bb->num_preds);
+                        U16 p;
+                        if (sb_phi < 0) return FALSE;
+                        for (p = 0; p < bb->num_preds; p++) {
+                            I32 sb = fe.out_stack_bool[bb->preds[p]];
+                            if (sb < 0) return FALSE;
+                            jit_ir_phi_set_arg(fn, sb_phi, p, bb->preds[p], sb);
+                        }
+                        fe.in_stack_bool[bb_id] = sb_phi;
+                    }
                 }
             }
 

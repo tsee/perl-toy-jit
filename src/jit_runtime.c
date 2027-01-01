@@ -54,6 +54,7 @@ static UV g_regions_rejected      = 0;
 static UV g_regions_disabled      = 0;
 static UV g_entry_bailouts        = 0;
 static UV g_mid_deopts            = 0;
+static UV g_cold_exits            = 0;
 static UV g_arena_bytes_mapped    = 0;
 static UV g_code_bytes_used       = 0;
 
@@ -687,6 +688,7 @@ jit_runtime_get_stats(JitStats *out)
     out->regions_disabled      = g_regions_disabled;
     out->entry_bailouts        = g_entry_bailouts;
     out->mid_deopts            = g_mid_deopts;
+    out->cold_exits            = g_cold_exits;
     out->arena_bytes_mapped    = g_arena_bytes_mapped;
     out->code_bytes_used       = g_code_bytes_used;
     JIT_UNLOCK();
@@ -1448,13 +1450,18 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         }
     }
 
-    g_mid_deopts++;
-    if (snap->region && snap->deopt_reason == JIT_DEOPT_TYPE_GUARD
-        && !jit_atomic_load_u32(&g_disabled_threads)) {
-        if (++snap->region->mid_deopt_count >= JIT_MAX_MID_DEOPTS) {
-            if (snap->region->entry_op->op_ppaddr != snap->region->orig_ppaddr) {
-                snap->region->entry_op->op_ppaddr = snap->region->orig_ppaddr;
-                g_regions_disabled++;
+    if (snap->deopt_reason == JIT_DEOPT_COLD_BRANCH) {
+        g_cold_exits++;
+    }
+    else {
+        g_mid_deopts++;
+        if (snap->region && snap->deopt_reason == JIT_DEOPT_TYPE_GUARD
+            && !jit_atomic_load_u32(&g_disabled_threads)) {
+            if (++snap->region->mid_deopt_count >= JIT_MAX_MID_DEOPTS) {
+                if (snap->region->entry_op->op_ppaddr != snap->region->orig_ppaddr) {
+                    snap->region->entry_op->op_ppaddr = snap->region->orig_ppaddr;
+                    g_regions_disabled++;
+                }
             }
         }
     }
@@ -1757,10 +1764,19 @@ jit_cclass_parse_atom(const char **pp, const char *end, U8 *out_ch)
             *pp = p;
             return TRUE;
         default:
+            /* Inside [...], backslash + any non-alphanumeric ASCII byte is literal */
+            if (esc < 0x80
+                && !(esc >= '0' && esc <= '9')
+                && !(esc >= 'A' && esc <= 'Z')
+                && !(esc >= 'a' && esc <= 'z')) {
+                *out_ch = esc;
+                *pp = p;
+                return TRUE;
+            }
             return FALSE;
         }
     }
-    if (c < 0x20 || c > 0x7E || c == '[' || c == ']') {
+    if (c >= 0x80 || c == '[' || c == ']') {
         return FALSE;
     }
     *out_ch = c;

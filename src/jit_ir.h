@@ -163,7 +163,8 @@ typedef enum {
     /* Terminators */
     JIR_JMP,
     JIR_BR,
-    JIR_RET_EXIT
+    JIR_RET_EXIT,
+    JIR_DEOPT_COLD
 } JitIrOp;
 
 #define JIT_VAR_READ         0x01
@@ -311,6 +312,7 @@ bool jit_ir_phi_set_arg(JitFunc *fn, I32 phi_id, U16 arg_idx, U16 pred_bb, I32 v
 bool jit_ir_emit_jmp(JitFunc *fn, U16 bb_id, U16 target_bb);
 bool jit_ir_emit_br(JitFunc *fn, U16 bb_id, I32 cond_id, U16 true_bb, U16 false_bb);
 bool jit_ir_emit_ret_exit(JitFunc *fn, U16 bb_id);
+bool jit_ir_emit_deopt_cold(JitFunc *fn, U16 bb_id, I32 snap_id);
 
 I32  jit_ir_add_snap(JitFunc *fn, const JitSnapSpec *spec);
 

@@ -710,7 +710,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     bool   has_written_obj_field = FALSE;
 #endif
     bool   fn_has_mem_store = FALSE;
-    bool   fn_has_container_access = FALSE;
+    bool   fn_use_rc_guard = FALSE;
     ir_ref var_svs[JIT_MAX_VARS];
     ir_ref var_entry_vals[JIT_MAX_VARS];
     ir_ref val_map[JIT_MAX_INSNS];
@@ -1017,7 +1017,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
     }
 #endif
-    fn_has_container_access = (fn.kind == JIT_LOOP_PATTERN_B || fn.kind == JIT_LOOP_PATTERN_LIST);
+    fn_use_rc_guard = (fn.kind == JIT_LOOP_PATTERN_B || fn.kind == JIT_LOOP_PATTERN_LIST);
     {
         U32 iu;
         for (iu = 0; iu < fn.num_insns; iu++) {
@@ -1030,16 +1030,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN) {
                 fn_has_mem_store = TRUE;
             }
-            if (op == JIR_RV_TO_HV || op == JIR_RV_TO_AV
-                || op == JIR_HV_FETCH_CONST || op == JIR_HV_FETCH_DYN
-                || op == JIR_AV_FETCH || op == JIR_OBJ_FIELD
-                || (op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
+            if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
                 || op == JIR_AV_STORE_SV
                 || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN
                 || op == JIR_AV_POP || op == JIR_AV_SHIFT
                 || op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
-                fn_has_container_access = TRUE;
+                fn_use_rc_guard = TRUE;
             }
         }
     }
@@ -1131,7 +1128,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_END_list(bail_list);
                 ir_IF_FALSE(if_f);
 
-                if (fn_has_container_access || (vi->flags & JIT_VAR_OBJECT_FIELD)) {
+                if (fn_use_rc_guard || (vi->flags & JIT_VAR_OBJECT_FIELD)) {
                     ir_ref rc = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
                     ir_ref exp_rc, if_rc;
 #ifdef PERL_RC_STACK
@@ -1184,7 +1181,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_IF_TRUE_cold(if_f);
             ir_END_list(bail_list);
             ir_IF_FALSE(if_f);
-            if (fn_has_mem_store && (fn_has_container_access || (vi->flags & JIT_VAR_OBJECT_FIELD))) {
+            if (fn_has_mem_store && (fn_use_rc_guard || (vi->flags & JIT_VAR_OBJECT_FIELD))) {
                 U32 base_rc = (vi->flags & JIT_VAR_OBJECT_FIELD) ? 2U : 1U;
                 ir_ref rc = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
                 ir_ref exp_rc, if_rc;
@@ -1209,7 +1206,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
 
     /* 3a. Pairwise distinctness for unboxed written/read vars when skipping refcnt==1 */
-    if (!fn_has_container_access) {
+    if (!fn_use_rc_guard) {
         U16 vi_a, vi_b;
         for (vi_a = 0; vi_a < fn.num_vars; vi_a++) {
             const JitVarInfo *va = &fn.vars[vi_a];
@@ -3263,8 +3260,30 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 break;
             }
 
+            case JIR_DEOPT_COLD:
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                break;
+
             default:
                 break;
+            }
+            if (!fn_use_rc_guard
+                && (ins->op == JIR_HV_FETCH_CONST || ins->op == JIR_HV_FETCH_DYN
+                    || ins->op == JIR_AV_FETCH || ins->op == JIR_OBJ_FIELD)) {
+                U16 av_i;
+                for (av_i = 0; av_i < fn.num_vars; av_i++) {
+                    if ((fn.vars[av_i].flags & JIT_VAR_WRITTEN)
+                        && fn.vars[av_i].loop_type != JT_SV
+                        && !(fn.vars[av_i].flags & JIT_VAR_OBJECT_FIELD)
+                        && var_svs[av_i] != IR_UNUSED) {
+                        ir_ref if_al = ir_IF(ir_EQ(val_map[cur], var_svs[av_i]));
+                        ir_IF_TRUE_cold(if_al);
+                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                &fn.snaps[ins->snap_id], live_buf, val_map);
+                        ir_IF_FALSE(if_al);
+                    }
+                }
             }
             cur = ins->next_in_block;
         }

@@ -43,9 +43,10 @@ typedef struct {
 } JitCallGuard;
 
 typedef enum {
-    JIT_DEOPT_ARITH_OVF  = 0,
-    JIT_DEOPT_SIGNAL     = 1,
-    JIT_DEOPT_TYPE_GUARD = 2
+    JIT_DEOPT_ARITH_OVF   = 0,
+    JIT_DEOPT_SIGNAL      = 1,
+    JIT_DEOPT_TYPE_GUARD  = 2,
+    JIT_DEOPT_COLD_BRANCH = 3
 } JitDeoptReason;
 
 typedef union {
@@ -166,6 +167,7 @@ typedef struct {
     UV   regions_disabled;
     UV   entry_bailouts;
     UV   mid_deopts;
+    UV   cold_exits;
     UV   arena_bytes_mapped;
     UV   code_bytes_used;
 } JitStats;

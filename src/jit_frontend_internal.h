@@ -13,6 +13,7 @@
 #define JIT_FE_MAX_OPS       256
 #define JIT_MAX_INLINE_CALLS 8
 #define JIT_MAX_PUSH_SITES   16
+#define JIT_MAX_COLD_EXITS   16
 #define JIT_MAX_MARK_DEPTH   4
 #define JIT_MAX_INLINE_ARGS  4
 #define JIT_MAX_CALLEE_OPS   32
@@ -155,6 +156,8 @@ typedef struct {
     U16            num_inline_calls;
     FePushSite     push_sites[JIT_MAX_PUSH_SITES];
     U16            num_push_sites;
+    OP            *cold_exits[JIT_MAX_COLD_EXITS];
+    U16            num_cold_exits;
 
     /* Leader / block mapping */
     BlockMapEntry  bmap[JIT_MAX_BLOCKS];
@@ -175,6 +178,7 @@ typedef struct {
     U8             in_bdepth[JIT_MAX_BLOCKS];
     bool           has_in_stack_bool[JIT_MAX_BLOCKS];
     I32            in_stack_bool[JIT_MAX_BLOCKS];
+    I32            out_stack_bool[JIT_MAX_BLOCKS];
     U8             in_stack_bool_val[JIT_MAX_BLOCKS];
 
     /* Backedges to header_bb: pred_bb -> out_vals */
@@ -197,6 +201,7 @@ I32         fe_add_dyn_key_var(FeCtx *fe, U16 var_idx);
 I32         fe_op_index(const FeCtx *fe, const OP *op);
 bool        fe_op_wants_f64(const FeCtx *fe, const OP *op);
 bool        fe_has_op(const FeCtx *fe, const OP *op);
+bool        fe_is_cold_exit(const FeCtx *fe, const OP *op);
 bool        fe_const_type(pTHX_ const OP *op, JitType *out_type, I64 *out_iv, double *out_nv);
 bool        fe_reject(FeCtx *fe, const char *stage, const char *reason, const OP *op);
 bool        fe_recognize_loop_shape(FeCtx *fe, OP *entry_op);

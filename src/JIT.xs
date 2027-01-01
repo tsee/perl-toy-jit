@@ -91,6 +91,7 @@ stats()
         (void)hv_stores(hv, "regions_disabled",      newSVuv(s.regions_disabled));
         (void)hv_stores(hv, "entry_bailouts",        newSVuv(s.entry_bailouts));
         (void)hv_stores(hv, "mid_deopts",            newSVuv(s.mid_deopts));
+        (void)hv_stores(hv, "cold_exits",            newSVuv(s.cold_exits));
         (void)hv_stores(hv, "arena_bytes_mapped",    newSVuv(s.arena_bytes_mapped));
         (void)hv_stores(hv, "code_bytes_used",       newSVuv(s.code_bytes_used));
         RETVAL = newRV_noinc((SV *)hv);

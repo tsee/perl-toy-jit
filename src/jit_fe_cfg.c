@@ -168,6 +168,19 @@ fe_has_op(const FeCtx *fe, const OP *op)
 }
 
 bool
+fe_is_cold_exit(const FeCtx *fe, const OP *op)
+{
+    U16 i;
+    if (!op) return FALSE;
+    for (i = 0; i < fe->num_cold_exits; i++) {
+        if (fe->cold_exits[i] == op) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+bool
 fe_const_type(pTHX_ const OP *op, JitType *out_type, I64 *out_iv, double *out_nv)
 {
     SV *sv;
@@ -1459,24 +1472,82 @@ fe_discover_call_span(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op, int dep
     return fe_reject(fe, "discover", "unterminated_call", pushmark_op);
 }
 
-bool
-fe_discover_ops(pTHX_ FeCtx *fe)
-{
-    OP *stack[JIT_FE_MAX_OPS];
-    U16 top = 0;
+typedef struct {
+    U16           num_ops;
+    U16           num_inline_calls;
+    U16           num_push_sites;
+    U16           num_cold_exits;
+    U16           num_vars;
+    JitVarInfo    vars[JIT_MAX_VARS];
+    U16           num_call_guards;
+    U16           num_dyn_keys;
+    JitRejectInfo rej;
+    bool          has_rej;
+} FeDiscoverSnap;
 
-    if (PL_curcop
-        && (CopHINTS_get(PL_curcop) & (HINT_BYTES | HINT_LOCALE))) {
-        return fe_reject(fe, "discover", "bytes_or_locale_pragma", fe->entry_op);
+static void
+fe_discover_save(const FeCtx *fe, FeDiscoverSnap *snap)
+{
+    snap->num_ops          = fe->num_ops;
+    snap->num_inline_calls = fe->num_inline_calls;
+    snap->num_push_sites   = fe->num_push_sites;
+    snap->num_cold_exits   = fe->num_cold_exits;
+    snap->num_vars         = fe->fn->num_vars;
+    memcpy(snap->vars, fe->fn->vars, (size_t)fe->fn->num_vars * sizeof(JitVarInfo));
+    snap->num_call_guards  = fe->fn->num_call_guards;
+    snap->num_dyn_keys     = fe->fn->num_dyn_keys;
+    snap->has_rej          = (fe->rej != NULL) ? TRUE : FALSE;
+    if (fe->rej) {
+        snap->rej = *fe->rej;
     }
-    stack[top++] = fe->cond_start;
-    while (top > 0) {
-        OP *op = stack[--top];
-        if (!op || op == fe->leaveloop || op == fe->exit_op) {
-            continue;
-        }
-        if (fe_has_op(fe, op)) {
-            continue;
+}
+
+static void
+fe_discover_restore(FeCtx *fe, const FeDiscoverSnap *snap, bool restore_rej)
+{
+    fe->num_ops             = snap->num_ops;
+    fe->num_inline_calls    = snap->num_inline_calls;
+    fe->num_push_sites      = snap->num_push_sites;
+    fe->num_cold_exits      = snap->num_cold_exits;
+    fe->fn->num_vars        = snap->num_vars;
+    memcpy(fe->fn->vars, snap->vars, (size_t)snap->num_vars * sizeof(JitVarInfo));
+    fe->fn->num_call_guards = snap->num_call_guards;
+    fe->fn->num_dyn_keys    = snap->num_dyn_keys;
+    if (restore_rej && snap->has_rej && fe->rej) {
+        *fe->rej = snap->rej;
+    }
+}
+
+static bool
+fe_can_be_cold_exit(const FeCtx *fe, const OP *tgt)
+{
+    if (!tgt || tgt == fe->cond_start || tgt == fe->body_start
+        || tgt == fe->continue_op || tgt == fe->leaveloop || tgt == fe->exit_op
+        || fe_has_op(fe, tgt)) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static bool
+fe_add_cold_exit(FeCtx *fe, OP *tgt)
+{
+    if (fe_is_cold_exit(fe, tgt)) {
+        return TRUE;
+    }
+    if (fe->num_cold_exits >= JIT_MAX_COLD_EXITS) {
+        return FALSE;
+    }
+    fe->cold_exits[fe->num_cold_exits++] = tgt;
+    return TRUE;
+}
+
+static bool
+fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
+{
+    while (op && op != fe->leaveloop && op != fe->exit_op) {
+        if (fe_has_op(fe, op) || fe_is_cold_exit(fe, op)) {
+            return TRUE;
         }
         if (fe->num_ops >= JIT_FE_MAX_OPS) {
             return fe_reject(fe, "discover", "max_ops", op);
@@ -1488,19 +1559,13 @@ fe_discover_ops(pTHX_ FeCtx *fe)
                 if (!fe_discover_call_span(aTHX_ fe, op, cons, 0)) {
                     return FALSE;
                 }
-                if (cons->op_next && cons->op_next != fe->leaveloop && cons->op_next != fe->exit_op) {
-                    if (top >= JIT_FE_MAX_OPS) return FALSE;
-                    stack[top++] = cons->op_next;
-                }
+                op = cons->op_next;
                 continue;
             }
             if (cons && cons->op_type == OP_PUSH
                 && fe_try_recognize_push_av(aTHX_ fe, op, cons)) {
                 fe->ops[fe->num_ops++] = op;
-                if (op->op_next && op->op_next != fe->leaveloop && op->op_next != fe->exit_op) {
-                    if (top >= JIT_FE_MAX_OPS) return FALSE;
-                    stack[top++] = op->op_next;
-                }
+                op = op->op_next;
                 continue;
             }
             return fe_reject(fe, "discover", "unsupported_op", op);
@@ -1511,24 +1576,81 @@ fe_discover_ops(pTHX_ FeCtx *fe)
         fe->ops[fe->num_ops++] = op;
 
         if (op->op_type == OP_NEXT) {
-            if (top >= JIT_FE_MAX_OPS) return FALSE;
-            stack[top++] = fe->continue_op;
+            op = fe->continue_op;
             continue;
         }
         if (op->op_type == OP_LAST) {
-            continue;
+            return TRUE;
         }
         if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
             OP *oth = cLOGOPx(op)->op_other;
-            if (oth && oth != fe->leaveloop && oth != fe->exit_op) {
-                if (top >= JIT_FE_MAX_OPS) return FALSE;
-                stack[top++] = oth;
+            OP *nxt = op->op_next;
+            bool is_stmt_branch = ((op->op_flags & OPf_WANT) == OPf_WANT_VOID);
+            if (branch_depth >= 16) {
+                return fe_reject(fe, "discover", "branch_depth", op);
+            }
+            if (!is_stmt_branch) {
+                if (!fe_discover_from(aTHX_ fe, nxt, (U16)(branch_depth + 1))) {
+                    return FALSE;
+                }
+                if (!fe_discover_from(aTHX_ fe, oth, (U16)(branch_depth + 1))) {
+                    return FALSE;
+                }
+                return TRUE;
+            }
+            {
+                FeDiscoverSnap snap;
+                bool ok_nxt, ok_oth;
+                bool nxt_cold = FALSE;
+
+                fe_discover_save(fe, &snap);
+                ok_nxt = fe_discover_from(aTHX_ fe, nxt, (U16)(branch_depth + 1));
+                if (!ok_nxt) {
+                    JitRejectInfo saved_fail_rej;
+                    bool have_fail_rej = (fe->rej != NULL) ? TRUE : FALSE;
+                    if (have_fail_rej) saved_fail_rej = *fe->rej;
+                    fe_discover_restore(fe, &snap, TRUE);
+                    if (fe_can_be_cold_exit(fe, nxt) && fe_add_cold_exit(fe, nxt)) {
+                        nxt_cold = TRUE;
+                    }
+                    else {
+                        if (have_fail_rej && fe->rej) *fe->rej = saved_fail_rej;
+                        return FALSE;
+                    }
+                }
+
+                fe_discover_save(fe, &snap);
+                ok_oth = fe_discover_from(aTHX_ fe, oth, (U16)(branch_depth + 1));
+                if (!ok_oth) {
+                    JitRejectInfo saved_fail_rej;
+                    bool have_fail_rej = (fe->rej != NULL) ? TRUE : FALSE;
+                    if (have_fail_rej) saved_fail_rej = *fe->rej;
+                    fe_discover_restore(fe, &snap, TRUE);
+                    if (!nxt_cold && fe_can_be_cold_exit(fe, oth) && fe_add_cold_exit(fe, oth)) {
+                        /* marked oth as cold exit */
+                    }
+                    else {
+                        if (have_fail_rej && fe->rej) *fe->rej = saved_fail_rej;
+                        return FALSE;
+                    }
+                }
+                return TRUE;
             }
         }
-        if (op->op_next && op->op_next != fe->leaveloop && op->op_next != fe->exit_op) {
-            if (top >= JIT_FE_MAX_OPS) return FALSE;
-            stack[top++] = op->op_next;
-        }
+        op = op->op_next;
+    }
+    return TRUE;
+}
+
+bool
+fe_discover_ops(pTHX_ FeCtx *fe)
+{
+    if (PL_curcop
+        && (CopHINTS_get(PL_curcop) & (HINT_BYTES | HINT_LOCALE))) {
+        return fe_reject(fe, "discover", "bytes_or_locale_pragma", fe->entry_op);
+    }
+    if (!fe_discover_from(aTHX_ fe, fe->cond_start, 0)) {
+        return FALSE;
     }
     return fe->num_ops > 0;
 }
