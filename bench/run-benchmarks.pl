@@ -13,14 +13,22 @@ use Getopt::Long qw(GetOptions);
 use JSON::PP ();
 use POSIX qw(strftime);
 
-my $perl_bin     = $^X;
+my $repo_root    = File::Spec->rel2abs(File::Spec->catdir(dirname($0), File::Spec->updir()));
+my $default_perl = File::Spec->catfile($repo_root, File::Spec->updir(),
+                                       'perl5-builds', '5.44-thr', 'bin', 'perl');
+my $perl_bin     = (-x $default_perl) ? $default_perl : $^X;
 my $local_lib    = '';
 my $tier_filter  = 'all';
+my @only_ids;
+my $match_re     = '';
+my $quick        = 0;
 my $threshold    = 50;
 my $ab_blocks    = 3;
 my $rel_prec     = 0.01;
 my $initial_runs = 20;
 my $json_out     = '';
+my $raw_json     = 0;
+my $compare_base = '';
 my $modes_str    = 'stock,jit';
 my $pin_cpu      = ($^O eq 'linux' && grep { -x "$_/taskset" } split(/:/, $ENV{PATH} // '')) ? 0 : -1;
 
@@ -28,6 +36,9 @@ GetOptions(
     'perl=s'         => \$perl_bin,
     'local-lib=s'    => \$local_lib,
     'tier=s'         => \$tier_filter,
+    'only=s@'        => \@only_ids,
+    'match=s'        => \$match_re,
+    'quick!'         => \$quick,
     'threshold=i'    => \$threshold,
     'ab-blocks=i'    => \$ab_blocks,
     'rel-prec=f'     => \$rel_prec,
@@ -35,7 +46,15 @@ GetOptions(
     'modes=s'        => \$modes_str,
     'pin-cpu=i'      => \$pin_cpu,
     'json-out=s'     => \$json_out,
-) or die "Usage: $0 [--perl BIN] [--local-lib DIR] [--tier A|B|C|D|E|all] [--threshold N] [--ab-blocks N] [--pin-cpu N] [--json-out FILE]\n";
+    'json!'          => \$raw_json,
+    'compare=s'      => \$compare_base,
+) or die "Usage: $0 [--perl BIN] [--tier A|B|C|D|E|all] [--only ID[,ID]] [--match RE] [--quick] [--threshold N] [--ab-blocks N] [--pin-cpu N] [--json-out FILE] [--json] [--compare BASE.json]\n";
+
+if ($quick) {
+    $ab_blocks    = 1 if $ab_blocks == 3;
+    $rel_prec     = 0.03 if $rel_prec == 0.01;
+    $initial_runs = 5 if $initial_runs == 20;
+}
 
 die "Perl binary not executable: $perl_bin\n" unless -x $perl_bin;
 
@@ -47,7 +66,6 @@ require Dumbbench;
 require Dumbbench::Instance::Cmd;
 
 my @modes = split /,/, $modes_str;
-my $repo_root = File::Spec->rel2abs(File::Spec->catdir(dirname($0), File::Spec->updir()));
 my $manifest_path = File::Spec->catfile($repo_root, 'bench', 'suite-manifest.json');
 die "Missing benchmark manifest: $manifest_path\n" unless -f $manifest_path;
 
@@ -56,10 +74,14 @@ my $manifest_raw = do { local $/; <$mfh> };
 close $mfh;
 my $suite = JSON::PP->new->decode($manifest_raw);
 
+my %only_set = map { $_ => 1 } map { split /,/, $_ } @only_ids;
 my @selected = grep {
-    $tier_filter eq 'all' || lc($_->{tier}) eq lc($tier_filter)
+    my $ok = ($tier_filter eq 'all' || lc($_->{tier}) eq lc($tier_filter));
+    $ok &&= $only_set{$_->{id}} if %only_set;
+    $ok &&= ($_->{id} =~ /$match_re/i) if $match_re ne '';
+    $ok;
 } @$suite;
-die "No benchmarks matched --tier $tier_filter\n" unless @selected;
+die "No benchmarks matched filters (--tier $tier_filter)\n" unless @selected;
 
 my $tmp_home = tempdir('perljit-bench-XXXXXX', TMPDIR => 1, CLEANUP => 1);
 my $meta     = collect_metadata($perl_bin, $repo_root);
@@ -159,8 +181,44 @@ if ($json_out) {
     open my $ofh, '>', $json_out or die "Cannot write $json_out: $!";
     print {$ofh} $json;
     close $ofh;
-} else {
+}
+
+if ($raw_json) {
     print $json;
+} else {
+    say sprintf("%-28s %4s %9s %9s %8s  %s",
+        'Benchmark', 'Tier', 'Stock(ms)', 'JIT(ms)', 'Speedup', 'comp/rej/bail/mid/cold  RSS(MB)');
+    say '-' x 96;
+    for my $item (@report_items) {
+        my $st_ms = defined($item->{modes}{stock}) ? sprintf('%.3f', $item->{modes}{stock}{median_s} * 1000) : '-';
+        my $jt_ms = defined($item->{modes}{jit})   ? sprintf('%.3f', $item->{modes}{jit}{median_s} * 1000)   : '-';
+        my $sp    = $item->{speedup} ? sprintf('%.2fx', $item->{speedup}{ratio}) : '-';
+        my $js    = $item->{modes}{jit} ? $item->{modes}{jit}{jit_stats} : undef;
+        my $stats_s = $js
+            ? sprintf('%d/%d/%d/%d/%d',
+                $js->{regions_compiled} // 0, $js->{regions_rejected} // 0,
+                $js->{entry_bailouts} // 0, $js->{mid_deopts} // 0, $js->{cold_exits} // 0)
+            : '-';
+        my $rss_s = ($item->{modes}{jit} && ($item->{modes}{jit}{max_rss_kb} // 0) > 0)
+            ? sprintf('%.1f', $item->{modes}{jit}{max_rss_kb} / 1024)
+            : '-';
+        say sprintf("%-28s %4s %9s %9s %8s  %-22s  %s",
+            $item->{id}, $item->{tier}, $st_ms, $jt_ms, $sp, $stats_s, $rss_s);
+    }
+    say "Saved JSON: $json_out" if $json_out;
+}
+
+if ($compare_base ne '') {
+    my $cand_path = $json_out;
+    if (!$cand_path) {
+        $cand_path = File::Spec->catfile($tmp_home, 'cand.json');
+        open my $cfh, '>', $cand_path or die "Cannot write $cand_path: $!";
+        print {$cfh} $json;
+        close $cfh;
+    }
+    say "";
+    my $cmp_script = File::Spec->catfile($repo_root, 'bench', 'compare-results.pl');
+    system($perl_bin, $cmp_script, $compare_base, $cand_path);
 }
 
 sub build_clean_env {
