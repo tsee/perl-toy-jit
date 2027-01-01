@@ -9,6 +9,7 @@
 #define JIT_MAX_CALL_GUARDS  8
 #define JIT_MAX_CCLASS_SPECS 16
 #define JIT_MAX_TRANS_SPECS  16
+#define JIT_MAX_SUBST_SPECS  16
 
 #define JIT_CCLASS_ANCHORED_1 0x01
 #define JIT_CCLASS_NON_ASCII  0x02
@@ -37,6 +38,33 @@ typedef struct {
     short  map[256];
     SV    *out_sv;
 } JitTransSpec;
+
+#define JIT_SUBST_LITERAL          0x01
+#define JIT_SUBST_CCLASS           0x02
+#define JIT_SUBST_GLOBAL           0x04
+#define JIT_SUBST_NONDESTRUCT      0x08
+#define JIT_SUBST_PLUS             0x10
+#define JIT_SUBST_ANCHOR_START     0x20
+#define JIT_SUBST_ANCHOR_END_Z     0x40
+#define JIT_SUBST_ANCHOR_END_DOLL  0x80
+
+#define JIT_SUBST_RET_VOID         0
+#define JIT_SUBST_RET_BOOL         1
+#define JIT_SUBST_RET_SV_COUNT     2
+#define JIT_SUBST_RET_SV_R         3
+
+typedef struct {
+    U8      flags;
+    U8      cclass_flags;
+    U8      ret_mode;
+    U8      lit_len;
+    U8      lit[64];
+    U64     lo_mask;
+    U64     hi_mask;
+    PMOP   *pm_op;
+    SV     *out_sv;
+    SV     *buf_sv;
+} JitSubstSpec;
 
 typedef struct JitRegion JitRegion;
 
@@ -147,6 +175,8 @@ struct JitRegion {
     U16            num_cclass_specs;
     JitTransSpec  *trans_specs;
     U16            num_trans_specs;
+    JitSubstSpec  *subst_specs;
+    U16            num_subst_specs;
     SV           **pinned_svs;
     U16            num_pinned_svs;
     CV            *sub_cv;
@@ -285,6 +315,9 @@ bool jit_sv_match_cclass_record(pTHX_ JitCclassSpec *spec, SV *sv, IV match_pos)
 bool jit_sv_match_cclass_scan(pTHX_ SV *sv, JitCclassSpec *spec, IV *out_match);
 bool jit_analyze_trans_op(pTHX_ const OP *op, JitTransSpec *spec);
 bool jit_sv_trans_ascii(pTHX_ SV *sv, JitTransSpec *spec, IV *out_count);
+bool jit_analyze_subst_op(pTHX_ const OP *op, JitSubstSpec *spec);
+bool jit_sv_subst_ascii(pTHX_ SV *sv, SV *repl_sv, JitSubstSpec *spec,
+                        SV **out_sv_ptr, IV *out_bool_ptr);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
                           U32 type_mask, U8 nargs);

@@ -164,6 +164,7 @@ typedef enum {
 
     /* M10 ASCII tr/// and s/// fast paths */
     JIR_SV_TRANS,
+    JIR_SV_SUBST,
 
     /* Terminators */
     JIR_JMP,
@@ -305,6 +306,8 @@ typedef struct {
     JitCclassSpec cclass_specs[JIT_MAX_CCLASS_SPECS];
     U16           num_trans_specs;
     JitTransSpec  trans_specs[JIT_MAX_TRANS_SPECS];
+    U16           num_subst_specs;
+    JitSubstSpec  subst_specs[JIT_MAX_SUBST_SPECS];
     U16           num_ret_sites;
     JitRetSite    ret_sites[JIT_MAX_RET_SITES];
 } JitFunc;

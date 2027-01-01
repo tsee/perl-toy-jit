@@ -518,6 +518,7 @@ jit_cg_free_region(pTHX_ JitRegion *reg)
     free(reg->call_guards);
     free(reg->cclass_specs);
     free(reg->trans_specs);
+    free(reg->subst_specs);
     free(reg->pinned_svs);
     free(reg);
 }
@@ -830,11 +831,23 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         reg->num_trans_specs = fn.num_trans_specs;
     }
 
-    /* Pin ext_svs (P0-3/P0-6) and allocate dedicated scratch SVs for inlined substr / tr///r. */
+    if (fn.num_subst_specs > 0) {
+        reg->subst_specs = (JitSubstSpec *)calloc(fn.num_subst_specs, sizeof(JitSubstSpec));
+        if (!reg->subst_specs) {
+            jit_cg_free_region(aTHX_ reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        memcpy(reg->subst_specs, fn.subst_specs,
+               (size_t)fn.num_subst_specs * sizeof(JitSubstSpec));
+        reg->num_subst_specs = fn.num_subst_specs;
+    }
+
+    /* Pin ext_svs (P0-3/P0-6) and allocate dedicated scratch SVs for inlined substr / tr///r / s///. */
     {
         U32 n_pin = 0;
         U32 iu;
-        U16 ti;
+        U16 ti, si;
         for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
             if (fn.vars[v_idx].ext_sv) n_pin++;
         }
@@ -846,6 +859,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         for (ti = 0; ti < reg->num_trans_specs; ti++) {
             if (reg->trans_specs[ti].flags & JIT_TRANS_IS_R) {
                 n_pin++;
+            }
+        }
+        for (si = 0; si < reg->num_subst_specs; si++) {
+            n_pin++; /* out_sv for /r, or buf_sv for in-place */
+            if (!(reg->subst_specs[si].flags & JIT_SUBST_NONDESTRUCT)
+                && reg->subst_specs[si].ret_mode == JIT_SUBST_RET_SV_COUNT) {
+                n_pin++; /* out_sv for scalar count SV */
             }
         }
         if (n_pin > 0) {
@@ -874,6 +894,23 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     SV *scratch = newSVpvn("", 0);
                     reg->pinned_svs[pi++]        = scratch;
                     reg->trans_specs[ti].out_sv  = scratch;
+                }
+            }
+            for (si = 0; si < reg->num_subst_specs; si++) {
+                if (reg->subst_specs[si].flags & JIT_SUBST_NONDESTRUCT) {
+                    SV *scratch = newSVpvn("", 0);
+                    reg->pinned_svs[pi++]       = scratch;
+                    reg->subst_specs[si].out_sv = scratch;
+                }
+                else {
+                    SV *buf = newSVpvn("", 0);
+                    reg->pinned_svs[pi++]       = buf;
+                    reg->subst_specs[si].buf_sv = buf;
+                    if (reg->subst_specs[si].ret_mode == JIT_SUBST_RET_SV_COUNT) {
+                        SV *cnt = newSViv(0);
+                        reg->pinned_svs[pi++]       = cnt;
+                        reg->subst_specs[si].out_sv = cnt;
+                    }
                 }
             }
             reg->num_pinned_svs = pi;
@@ -1122,6 +1159,12 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 U8 tf = fn.trans_specs[fn.insns[iu].imm_u32].flags;
                 if (!(tf & JIT_TRANS_IS_R)
                     && (!(tf & JIT_TRANS_IDENTICAL) || !(tf & JIT_TRANS_SIMPLE_LUT))) {
+                    fn_has_mem_store = TRUE;
+                    fn_use_rc_guard  = TRUE;
+                }
+            }
+            if (op == JIR_SV_SUBST) {
+                if (!(fn.subst_specs[fn.insns[iu].imm_u32].flags & JIT_SUBST_NONDESTRUCT)) {
                     fn_has_mem_store = TRUE;
                     fn_use_rc_guard  = TRUE;
                 }
@@ -3292,6 +3335,38 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 }
                 else if (want_cnt) {
                     val_map[cur] = ir_LOAD_I64(scratch_iv_slot);
+                }
+                break;
+            }
+
+            case JIR_SV_SUBST: {
+                JitSubstSpec *spec = &reg->subst_specs[ins->imm_u32];
+                ir_ref out_sv_p = (spec->ret_mode == JIT_SUBST_RET_SV_R
+                                   || spec->ret_mode == JIT_SUBST_RET_SV_COUNT)
+                                  ? scratch_sv_slot : ir_CONST_ADDR(NULL);
+                ir_ref out_b_p  = (spec->ret_mode == JIT_SUBST_RET_BOOL)
+                                  ? scratch_iv_slot : ir_CONST_ADDR(NULL);
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_6(IR_BOOL, ir_CONST_ADDR(jit_sv_subst_ascii),
+                               thx_ref, val_map[ins->op1], val_map[ins->op2],
+                               ir_CONST_ADDR(spec), out_sv_p, out_b_p);
+#else
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_sv_subst_ascii),
+                               val_map[ins->op1], val_map[ins->op2],
+                               ir_CONST_ADDR(spec), out_sv_p, out_b_p);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                if (spec->ret_mode == JIT_SUBST_RET_BOOL) {
+                    val_map[cur] = ir_NE(ir_LOAD_I64(scratch_iv_slot), ir_CONST_I64(0));
+                }
+                else if (spec->ret_mode == JIT_SUBST_RET_SV_R
+                         || spec->ret_mode == JIT_SUBST_RET_SV_COUNT) {
+                    val_map[cur] = ir_LOAD_A(scratch_sv_slot);
                 }
                 break;
             }

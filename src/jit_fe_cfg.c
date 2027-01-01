@@ -1334,6 +1334,45 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         return TRUE;
     }
 
+    case OP_SUBST: {
+        JitSubstSpec spec;
+        bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+        bool is_mut;
+        if (!jit_analyze_subst_op(aTHX_ op, &spec)) {
+            return FALSE;
+        }
+        is_mut = !(spec.flags & JIT_SUBST_NONDESTRUCT);
+        if (!is_stacked) {
+            if (op->op_targ == 0) {
+                if (!fe->fn->iter_is_defgv
+                    || fe->fn->kind == JIT_LOOP_PATTERN_A) {
+                    return FALSE;
+                }
+            }
+            else {
+                I32 v = fe_find_or_add_var(fe, op->op_targ,
+                                           is_mut ? (JIT_VAR_READ | JIT_VAR_WRITTEN) : JIT_VAR_READ);
+                if (v < 0) {
+                    return FALSE;
+                }
+                if (fe->fn->vars[v].flags & JIT_VAR_LOOP_ITER) {
+                    if (fe->fn->kind == JIT_LOOP_PATTERN_A) {
+                        return FALSE;
+                    }
+                }
+                else if (!(fe->fn->vars[v].flags & JIT_VAR_LOOP_LOCAL)) {
+                    if (fe->fn->vars[v].entry_type != JT_VOID
+                        && fe->fn->vars[v].entry_type != JT_SV) {
+                        return FALSE;
+                    }
+                    fe->fn->vars[v].entry_type = JT_SV;
+                    fe->fn->vars[v].loop_type  = JT_SV;
+                }
+            }
+        }
+        return TRUE;
+    }
+
     case OP_LT:
     case OP_LE:
     case OP_GT:
@@ -2421,6 +2460,31 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                         tstk[tsp] = JT_I64;
                         lval_pad[tsp] = 0;
                         tsp++;
+                    }
+                }
+                break;
+            }
+
+            case OP_SUBST: {
+                JitSubstSpec spec;
+                /* Replacement SV is always on top of stack; target SV below it if stacked. */
+                if (tsp >= 1) tsp--;
+                if ((op->op_flags & OPf_STACKED) && tsp >= 1) tsp--;
+                if (jit_analyze_subst_op(aTHX_ op, &spec)) {
+                    if (spec.ret_mode == JIT_SUBST_RET_BOOL) {
+                        if (tsp < JIT_MAX_STACK_LIVE) {
+                            tstk[tsp] = JT_BOOL;
+                            lval_pad[tsp] = 0;
+                            tsp++;
+                        }
+                    }
+                    else if (spec.ret_mode == JIT_SUBST_RET_SV_COUNT
+                             || spec.ret_mode == JIT_SUBST_RET_SV_R) {
+                        if (tsp < JIT_MAX_STACK_LIVE) {
+                            tstk[tsp] = JT_SV;
+                            lval_pad[tsp] = 0;
+                            tsp++;
+                        }
                     }
                 }
                 break;

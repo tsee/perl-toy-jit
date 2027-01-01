@@ -103,6 +103,10 @@ typedef struct {
     OP          *trans_ops[JIT_MAX_TRANS_SPECS];
     JitTransSpec trans_specs[JIT_MAX_TRANS_SPECS];
     U16          num_trans_specs;
+
+    OP          *subst_ops[JIT_MAX_SUBST_SPECS];
+    JitSubstSpec subst_specs[JIT_MAX_SUBST_SPECS];
+    U16          num_subst_specs;
 } SubCtx;
 
 static I32
@@ -697,6 +701,44 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             sc->num_trans_specs++;
             break;
         }
+        case OP_SUBST: {
+            bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+            JitSubstSpec spec;
+            if (sc->num_subst_specs >= JIT_MAX_SUBST_SPECS
+                || !jit_analyze_subst_op(aTHX_ op, &spec)) {
+                return FALSE;
+            }
+            /* In sub-JIT, PL_curpm is restored by cx_popsub on return and never read inside. */
+            spec.pm_op = NULL;
+            if (spec.flags & JIT_SUBST_NONDESTRUCT) {
+                if (!is_stacked) {
+                    I32 v;
+                    if (op->op_targ == 0) return FALSE;
+                    v = sub_find_var(sc, op->op_targ);
+                    if (v < 0) return FALSE;
+                    sc->vars[v].must_be_sv = TRUE;
+                }
+            }
+            else {
+                I32 v;
+                /* Mutating lexical s///: void or boolean only, copied into private out_sv. */
+                if (is_stacked || op->op_targ == 0
+                    || (spec.ret_mode != JIT_SUBST_RET_VOID
+                        && spec.ret_mode != JIT_SUBST_RET_BOOL)) {
+                    return FALSE;
+                }
+                v = sub_find_var(sc, op->op_targ);
+                if (v < 0) return FALSE;
+                spec.flags |= JIT_SUBST_NONDESTRUCT;
+                sc->vars[v].must_be_sv = TRUE;
+                sc->vars[v].written    = TRUE;
+            }
+            sc->has_scratch_sv = TRUE;
+            sc->subst_ops[sc->num_subst_specs]   = op;
+            sc->subst_specs[sc->num_subst_specs] = spec;
+            sc->num_subst_specs++;
+            break;
+        }
         case OP_SUBSTR:
         case OP_SUBSTR_LEFT: {
             int argc = sub_listop_argc(op);
@@ -1213,6 +1255,28 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                         }
                     }
                     break;
+                case OP_SUBST: {
+                    U16 si;
+                    if (tsp >= 1) tsp--;
+                    if ((op->op_flags & OPf_STACKED) && tsp >= 1) tsp--;
+                    for (si = 0; si < sc->num_subst_specs; si++) {
+                        if (sc->subst_ops[si] == op) {
+                            U8 rm = sc->subst_specs[si].ret_mode;
+                            if (rm == JIT_SUBST_RET_BOOL && tsp < JIT_SUB_MAX_STACK) {
+                                tstk[tsp] = JT_BOOL;
+                                lval_v[tsp] = -1;
+                                tsp++;
+                            }
+                            else if (rm == JIT_SUBST_RET_SV_R && tsp < JIT_SUB_MAX_STACK) {
+                                tstk[tsp] = JT_SV;
+                                lval_v[tsp] = -1;
+                                tsp++;
+                            }
+                            break;
+                        }
+                    }
+                    break;
+                }
                 case OP_SUBSTR:
                 case OP_SUBSTR_LEFT: {
                     int argc = sub_listop_argc(op);
@@ -2554,6 +2618,88 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 break;
             }
 
+            case OP_SUBST: {
+                U16 si, found = sc->num_subst_specs;
+                JitSubstSpec *spec;
+                bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+                I32 target_v = -1;
+                ir_ref repl_ref, src_ref, out_sv_p, out_b_p, ok, if_fail;
+
+                for (si = 0; si < sc->num_subst_specs; si++) {
+                    if (sc->subst_ops[si] == op) {
+                        found = si;
+                        break;
+                    }
+                }
+                if (found >= sc->num_subst_specs || !reg->subst_specs) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                spec = &reg->subst_specs[found];
+
+                if (sp < 1 || stk[sp - 1].type != JT_SV) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                repl_ref = stk[--sp].ref;
+
+                if (is_stacked) {
+                    if (sp < 1 || stk[sp - 1].type != JT_SV) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    src_ref = stk[--sp].ref;
+                }
+                else {
+                    target_v = sub_find_var(sc, op->op_targ);
+                    if (target_v < 0 || cur_vars[target_v] == IR_UNUSED
+                        || sc->vars[target_v].type != JT_SV) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    src_ref = cur_vars[target_v];
+                }
+
+                out_sv_p = (spec->ret_mode == JIT_SUBST_RET_SV_R)
+                           ? scratch_slot : ir_CONST_ADDR(NULL);
+                out_b_p  = (spec->ret_mode == JIT_SUBST_RET_BOOL)
+                           ? scratch_slot : ir_CONST_ADDR(NULL);
+#ifdef MULTIPLICITY
+                ok = ir_CALL_6(IR_BOOL, ir_CONST_ADDR(jit_sv_subst_ascii),
+                               thx_ref, src_ref, repl_ref,
+                               ir_CONST_ADDR(spec), out_sv_p, out_b_p);
+#else
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_sv_subst_ascii),
+                               src_ref, repl_ref,
+                               ir_CONST_ADDR(spec), out_sv_p, out_b_p);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                ir_RETURN(ir_CONST_BOOL(0));
+                ir_IF_FALSE(if_fail);
+
+                if (spec->ret_mode != JIT_SUBST_RET_SV_R && target_v >= 0) {
+                    cur_vars[target_v] = ir_CONST_ADDR(spec->out_sv);
+                }
+                if (spec->ret_mode == JIT_SUBST_RET_SV_R) {
+                    if (sp >= JIT_SUB_MAX_STACK) { ir_free(ctx); return NULL; }
+                    stk[sp].ref      = ir_LOAD_A(scratch_slot);
+                    stk[sp].type     = JT_SV;
+                    stk[sp].is_lval  = FALSE;
+                    stk[sp].lval_var = -1;
+                    sp++;
+                }
+                else if (spec->ret_mode == JIT_SUBST_RET_BOOL) {
+                    if (sp >= JIT_SUB_MAX_STACK) { ir_free(ctx); return NULL; }
+                    stk[sp].ref      = ir_NE(ir_LOAD_I64(scratch_slot), ir_CONST_I64(0));
+                    stk[sp].type     = JT_BOOL;
+                    stk[sp].is_lval  = FALSE;
+                    stk[sp].lval_var = -1;
+                    sp++;
+                }
+                break;
+            }
+
             case OP_SUBSTR:
             case OP_SUBSTR_LEFT: {
                 int argc = sub_listop_argc(op);
@@ -3447,8 +3593,20 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
         reg->num_trans_specs = sc.num_trans_specs;
     }
 
+    if (sc.num_subst_specs > 0) {
+        reg->subst_specs = (JitSubstSpec *)calloc(sc.num_subst_specs, sizeof(JitSubstSpec));
+        if (!reg->subst_specs) {
+            free(reg->trans_specs);
+            free(reg);
+            return NULL;
+        }
+        memcpy(reg->subst_specs, sc.subst_specs,
+               (size_t)sc.num_subst_specs * sizeof(JitSubstSpec));
+        reg->num_subst_specs = sc.num_subst_specs;
+    }
+
     if (sc.has_scratch_sv) {
-        U16 n_pin = 0, oi, ti, pi = 0;
+        U16 n_pin = 0, oi, ti, si, pi = 0;
         for (oi = 0; oi < sc.num_ops; oi++) {
             OPCODE ot = sc.ops[oi]->op_type;
             if (ot == OP_UC || ot == OP_LC || ot == OP_SUBSTR || ot == OP_SUBSTR_LEFT) {
@@ -3460,9 +3618,11 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
                 n_pin++;
             }
         }
+        n_pin = (U16)(n_pin + reg->num_subst_specs);
         if (n_pin > 0) {
             reg->pinned_svs = (SV **)calloc(n_pin, sizeof(SV *));
             if (!reg->pinned_svs) {
+                free(reg->subst_specs);
                 free(reg->trans_specs);
                 free(reg);
                 return NULL;
@@ -3480,6 +3640,11 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
                     reg->trans_specs[ti].out_sv = s;
                 }
             }
+            for (si = 0; si < reg->num_subst_specs; si++) {
+                SV *s = newSVpvn("", 0);
+                reg->pinned_svs[pi++]       = s;
+                reg->subst_specs[si].out_sv = s;
+            }
             reg->num_pinned_svs = pi;
         }
     }
@@ -3492,6 +3657,7 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
                 if (reg->pinned_svs[oi]) SvREFCNT_dec(reg->pinned_svs[oi]);
             }
         }
+        free(reg->subst_specs);
         free(reg->trans_specs);
         free(reg->pinned_svs);
         free(reg);
@@ -3508,6 +3674,7 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
                 if (reg->pinned_svs[oi]) SvREFCNT_dec(reg->pinned_svs[oi]);
             }
         }
+        free(reg->subst_specs);
         free(reg->trans_specs);
         free(reg->pinned_svs);
         free(reg);
