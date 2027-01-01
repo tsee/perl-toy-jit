@@ -395,6 +395,7 @@ jit_ir_verify(const JitFunc *fn)
             case JIR_MUL_I64_OVF:
             case JIR_DIV_I64_GUARDED:
             case JIR_MOD_I64_GUARDED:
+            case JIR_MOD_PERL_I64:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps) {
                     return FALSE;
                 }
@@ -404,6 +405,53 @@ jit_ir_verify(const JitFunc *fn)
             case JIR_MUL_I64_WRAP:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_I64)
                     || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SELECT_I64:
+            case JIR_SELECT_F64:
+            case JIR_SELECT_SV: {
+                JitType st = (ins->op == JIR_SELECT_I64) ? JT_I64
+                           : ((ins->op == JIR_SELECT_F64) ? JT_F64 : JT_SV);
+                if (ins->type != st
+                    || !jit_ir_valid_val(fn, ins->op1, JT_BOOL)
+                    || !jit_ir_valid_val(fn, ins->op2, st)
+                    || !jit_ir_valid_val(fn, ins->op3, st)) {
+                    return FALSE;
+                }
+                break;
+            }
+            case JIR_ANONHASH:
+            case JIR_ANONLIST: {
+                const JitAnonSite *as;
+                U8 ai;
+                if (ins->type != JT_SV || ins->snap_id < 0
+                    || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 >= fn->num_anon_sites) {
+                    return FALSE;
+                }
+                as = &fn->anon_sites[ins->imm_u32];
+                if (as->nitems > JIT_ANON_MAX_ITEMS) {
+                    return FALSE;
+                }
+                if (ins->op == JIR_ANONHASH && (as->nitems & 1)) {
+                    return FALSE;
+                }
+                for (ai = 0; ai < as->nitems; ai++) {
+                    if (ins->op == JIR_ANONHASH && ((ai & 1) == 0)
+                        && as->const_keys[ai / 2] != NULL) {
+                        continue;
+                    }
+                    if (!jit_ir_valid_val(fn, as->item_vals[ai], (JitType)as->item_types[ai])) {
+                        return FALSE;
+                    }
+                }
+                break;
+            }
+            case JIR_BLESS:
+                if (ins->type != JT_SV || ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
                     return FALSE;
                 }
                 break;
@@ -1014,6 +1062,13 @@ jit_ir_op_name(JitIrOp op)
     case JIR_CALL_PERL:          return "call_perl";
     case JIR_RELOAD_IV:          return "reload_iv";
     case JIR_RELOAD_NV:          return "reload_nv";
+    case JIR_MOD_PERL_I64:       return "mod_perl_i64";
+    case JIR_SELECT_I64:         return "select_i64";
+    case JIR_SELECT_F64:         return "select_f64";
+    case JIR_SELECT_SV:          return "select_sv";
+    case JIR_ANONHASH:           return "anonhash";
+    case JIR_ANONLIST:           return "anonlist";
+    case JIR_BLESS:              return "bless";
     case JIR_CURPM_PUSH:         return "curpm_push";
     case JIR_CURPM_POP:          return "curpm_pop";
     case JIR_JMP:             return "jmp";
@@ -1298,6 +1353,16 @@ jit_ir_gvn(JitFunc *fn)
             }
             for (si = 0; si < pc->num_spills; si++) {
                 pc->spill_vals[si] = jit_ir_resolve_repl(repl, pc->spill_vals[si]);
+            }
+        }
+        else if ((fn->insns[u].op == JIR_ANONHASH || fn->insns[u].op == JIR_ANONLIST)
+                 && fn->insns[u].imm_u32 < fn->num_anon_sites) {
+            JitAnonSite *as = &fn->anon_sites[fn->insns[u].imm_u32];
+            U8 a;
+            for (a = 0; a < as->nitems; a++) {
+                if (as->item_vals[a] >= 0) {
+                    as->item_vals[a] = jit_ir_resolve_repl(repl, as->item_vals[a]);
+                }
             }
         }
     }

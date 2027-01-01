@@ -24,6 +24,7 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
     ir_ref scratch_sv_slot    = cg->scratch_sv_slot;
     ir_ref mc_val_buf         = cg->mc_val_buf;
     ir_ref pc_val_buf         = cg->pc_val_buf;
+    ir_ref anon_val_buf       = cg->anon_val_buf;
     ir_ref mut_iter_slot      = cg->mut_iter_slot;
     ir_ref curpad             = cg->curpad;
     ir_ref lo_ref             = cg->lo_ref;
@@ -56,6 +57,7 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
     (void)scratch_sv_slot;
     (void)mc_val_buf;
     (void)pc_val_buf;
+    (void)anon_val_buf;
     (void)mut_iter_slot;
     (void)curpad;
     (void)lo_ref;
@@ -177,6 +179,122 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             case JIR_NEG_I64_WRAP:
                 val_map[cur] = ir_NEG_I64(val_map[ins->op1]);
                 break;
+
+            case JIR_MOD_PERL_I64: {
+                ir_ref a = val_map[ins->op1];
+                ir_ref b = val_map[ins->op2];
+                ir_ref if_z = ir_IF(ir_EQ(b, ir_CONST_I64(0)));
+                ir_ref if_nn, end_fast, end_neg, val_fast, val_neg;
+                ir_IF_TRUE_cold(if_z);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_z);
+                /* Fast path: a >= 0 && b > 0 (since b != 0, (a | b) >= 0) */
+                if_nn = ir_IF(ir_GE(ir_OR_I64(a, b), ir_CONST_I64(0)));
+                ir_IF_TRUE(if_nn);
+                val_fast = ir_MOD_I64(a, b);
+                end_fast = ir_END();
+                ir_IF_FALSE_cold(if_nn);
+                {
+                    ir_ref min_v = ir_CONST_I64(INT64_MIN);
+                    ir_ref if_min = ir_IF(ir_OR_B(ir_EQ(a, min_v), ir_EQ(b, min_v)));
+                    ir_ref if_m1, em1_0, em1_1, vm1_0, vm1_1;
+                    ir_IF_TRUE_cold(if_min);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_min);
+                    if_m1 = ir_IF(ir_EQ(b, ir_CONST_I64(-1)));
+                    ir_IF_TRUE(if_m1);
+                    vm1_0 = ir_CONST_I64(0);
+                    em1_0 = ir_END();
+                    ir_IF_FALSE(if_m1);
+                    {
+                        ir_ref rem = ir_MOD_I64(a, b);
+                        ir_ref adj = ir_AND_B(ir_NE(rem, ir_CONST_I64(0)),
+                                              ir_LT(ir_XOR_I64(a, b), ir_CONST_I64(0)));
+                        vm1_1 = ir_COND(IR_I64, adj, ir_ADD_I64(rem, b), rem);
+                        em1_1 = ir_END();
+                    }
+                    ir_MERGE_2(em1_0, em1_1);
+                    val_neg = ir_PHI_2(IR_I64, vm1_0, vm1_1);
+                    end_neg = ir_END();
+                }
+                ir_MERGE_2(end_fast, end_neg);
+                val_map[cur] = ir_PHI_2(IR_I64, val_fast, val_neg);
+                break;
+            }
+
+            case JIR_SELECT_I64:
+                val_map[cur] = ir_COND(IR_I64, val_map[ins->op1],
+                                       val_map[ins->op2], val_map[ins->op3]);
+                break;
+
+            case JIR_SELECT_F64:
+                val_map[cur] = ir_COND(IR_DOUBLE, val_map[ins->op1],
+                                       val_map[ins->op2], val_map[ins->op3]);
+                break;
+
+            case JIR_SELECT_SV:
+                val_map[cur] = ir_COND(IR_ADDR, val_map[ins->op1],
+                                       val_map[ins->op2], val_map[ins->op3]);
+                break;
+
+            case JIR_ANONHASH:
+            case JIR_ANONLIST: {
+                const JitAnonSite *as = &cg->fn->anon_sites[ins->imm_u32];
+                const JitAnonRuntime *rt = &reg->anon_sites[ins->imm_u32];
+                void *helper = (ins->op == JIR_ANONHASH)
+                               ? (void *)jit_new_anonhash : (void *)jit_new_anonlist;
+                U8 ai;
+                for (ai = 0; ai < as->nitems; ai++) {
+                    if (as->item_vals[ai] < 0) {
+                        continue;
+                    }
+                    {
+                        ir_ref slot = ir_ADD_OFFSET(anon_val_buf, (intptr_t)(ai * sizeof(JitValue)));
+                        ir_ref vv   = val_map[as->item_vals[ai]];
+                        if (as->item_types[ai] == JT_BOOL) {
+                            vv = ir_ZEXT_I64(vv);
+                        }
+                        ir_STORE(slot, vv);
+                    }
+                }
+#ifdef MULTIPLICITY
+                val_map[cur] = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(helper),
+                                         thx_ref, ir_CONST_ADDR(rt), anon_val_buf);
+#else
+                val_map[cur] = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(helper),
+                                         ir_CONST_ADDR(rt), anon_val_buf);
+#endif
+                {
+                    ir_ref if_null = ir_IF(ir_EQ(val_map[cur], ir_CONST_ADDR(NULL)));
+                    ir_IF_TRUE_cold(if_null);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_null);
+                }
+                break;
+            }
+
+            case JIR_BLESS: {
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_bless),
+                               thx_ref, val_map[ins->op1], val_map[ins->op2],
+                               ir_CONST_ADDR(ins->imm_ptr));
+#else
+                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_bless),
+                               val_map[ins->op1], val_map[ins->op2],
+                               ir_CONST_ADDR(ins->imm_ptr));
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                val_map[cur] = val_map[ins->op1];
+                break;
+            }
 
             case JIR_DIV_I64_GUARDED:
             case JIR_MOD_I64_GUARDED: {

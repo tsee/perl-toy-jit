@@ -174,6 +174,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref scratch_sv_slot = IR_UNUSED;
     ir_ref mc_val_buf = IR_UNUSED;
     ir_ref pc_val_buf = IR_UNUSED;
+    ir_ref anon_val_buf = IR_UNUSED;
     ir_ref mut_iter_slot = IR_UNUSED;
     ir_ref perldb, dis_thr, cond_raw, if_raw, bail_raw_op;
 #ifdef PERL_RC_STACK
@@ -334,6 +335,35 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         reg->num_perl_call_sites = fn.num_perl_call_sites;
     }
 
+    if (fn.num_anon_sites > 0) {
+        U16 as_i;
+        reg->anon_sites = (JitAnonRuntime *)calloc(fn.num_anon_sites,
+                                                   sizeof(JitAnonRuntime));
+        if (!reg->anon_sites) {
+            jit_cg_free_region(aTHX_ reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        for (as_i = 0; as_i < fn.num_anon_sites; as_i++) {
+            const JitAnonSite *src_as = &fn.anon_sites[as_i];
+            JitAnonRuntime    *dst_as = &reg->anon_sites[as_i];
+            U8 p;
+            dst_as->is_hash     = src_as->is_hash;
+            dst_as->nitems      = src_as->nitems;
+            dst_as->bless_stash = src_as->bless_stash;
+            memcpy(dst_as->item_types, src_as->item_types, sizeof(dst_as->item_types));
+            for (p = 0; p < (U8)(src_as->nitems / 2); p++) {
+                SV *ksv = src_as->const_keys[p];
+                dst_as->const_keys[p] = ksv;
+                if (ksv && SvIsCOW_shared_hash(ksv)) {
+                    HEK *hek = SvSHARED_HEK_FROM_PV(SvPVX_const(ksv));
+                    dst_as->key_hashes[p] = hek->hek_hash;
+                }
+            }
+        }
+        reg->num_anon_sites = fn.num_anon_sites;
+    }
+
     /* Pin callee JitRegions referenced by JIR_CALL_SUB_JIT sites. */
     if (fn.num_sub_call_sites > 0) {
         U16 sc_i, j, n_uniq = 0;
@@ -408,6 +438,18 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             if (sc->need_ret_copy) n_pin++;
         }
         n_pin += fn.num_perl_call_sites;
+        for (iu = 0; iu < fn.num_anon_sites; iu++) {
+            U8 p;
+            if (fn.anon_sites[iu].bless_stash) n_pin++;
+            for (p = 0; p < (U8)(fn.anon_sites[iu].nitems / 2); p++) {
+                if (fn.anon_sites[iu].const_keys[p]) n_pin++;
+            }
+        }
+        for (iu = 0; iu < fn.num_insns; iu++) {
+            if (fn.insns[iu].op == JIR_BLESS && fn.insns[iu].imm_ptr) {
+                n_pin++;
+            }
+        }
         if (n_pin > 0) {
             U16 pi = 0;
             reg->pinned_svs = (SV **)calloc(n_pin, sizeof(SV *));
@@ -477,12 +519,34 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 }
             }
             {
-                U16 pc_i;
+                U16 pc_i, as_i;
                 for (pc_i = 0; pc_i < fn.num_perl_call_sites; pc_i++) {
                     SV *dsv = fn.perl_call_sites[pc_i].dispatch_sv;
                     if (dsv) {
                         SvREFCNT_inc_simple_void_NN(dsv);
                         reg->pinned_svs[pi++] = dsv;
+                    }
+                }
+                for (as_i = 0; as_i < fn.num_anon_sites; as_i++) {
+                    U8 p;
+                    if (fn.anon_sites[as_i].bless_stash) {
+                        SV *ssv = (SV *)fn.anon_sites[as_i].bless_stash;
+                        SvREFCNT_inc_simple_void_NN(ssv);
+                        reg->pinned_svs[pi++] = ssv;
+                    }
+                    for (p = 0; p < (U8)(fn.anon_sites[as_i].nitems / 2); p++) {
+                        SV *ksv = fn.anon_sites[as_i].const_keys[p];
+                        if (ksv) {
+                            SvREFCNT_inc_simple_void_NN(ksv);
+                            reg->pinned_svs[pi++] = ksv;
+                        }
+                    }
+                }
+                for (iu = 0; iu < fn.num_insns; iu++) {
+                    if (fn.insns[iu].op == JIR_BLESS && fn.insns[iu].imm_ptr) {
+                        SV *ssv = (SV *)fn.insns[iu].imm_ptr;
+                        SvREFCNT_inc_simple_void_NN(ssv);
+                        reg->pinned_svs[pi++] = ssv;
                     }
                 }
             }
@@ -521,6 +585,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     if (fn.num_perl_call_sites > 0) {
         pc_val_buf    = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_PERL_CALL_MAX_ARGS * sizeof(JitValue))));
         mut_iter_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
+    }
+    if (fn.num_anon_sites > 0) {
+        anon_val_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_ANON_MAX_ITEMS * sizeof(JitValue))));
     }
 
     /* 1. Fast prologue checks (no deopt_count write on failure) */
@@ -753,6 +820,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             if (op == JIR_CALL_PERL) {
                 fn_has_mem_store = TRUE;
                 fn_has_mortals   = TRUE;
+            }
+            if (op == JIR_ANONHASH || op == JIR_ANONLIST) {
+                fn_has_mortals = TRUE;
             }
             if ((((op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV) && fn.insns[iu].imm_u8 == 0)
                  || (op > JIR_SV_STORE_NV && op <= JIR_HV_STORE_DYN_NV))
@@ -1192,6 +1262,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 cg.scratch_sv_slot   = scratch_sv_slot;
                 cg.mc_val_buf        = mc_val_buf;
                 cg.pc_val_buf        = pc_val_buf;
+                cg.anon_val_buf      = anon_val_buf;
                 cg.mut_iter_slot     = mut_iter_slot;
                 cg.curpad            = curpad;
                 cg.lo_ref            = lo_ref;

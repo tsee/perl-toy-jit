@@ -405,14 +405,18 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             FeInlineCall *ic = fe_find_inline_call_by_pushmark(fe, op);
             FePushSite *ps = ic ? NULL : fe_find_push_site_by_pushmark(fe, op);
             OP *ret_cons = NULL;
+            OP *anon_cons = NULL;
             I32 snap_id;
-            if (!ic && !ps && mark_sp == 0) {
+            if (!ic && !ps) {
                 OP *c = fe_find_mark_consumer(op);
-                if (c && c->op_type == OP_RETURN) {
+                if (c && (c->op_type == OP_ANONHASH || c->op_type == OP_ANONLIST)) {
+                    anon_cons = c;
+                }
+                else if (mark_sp == 0 && c && c->op_type == OP_RETURN) {
                     ret_cons = c;
                 }
             }
-            if ((!ic && !ps && !ret_cons) || mark_sp >= JIT_MAX_MARK_DEPTH) {
+            if ((!ic && !ps && !ret_cons && !anon_cons) || mark_sp >= JIT_MAX_MARK_DEPTH) {
                 return FALSE;
             }
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
@@ -424,6 +428,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             marks[mark_sp].push_op       = ps ? ps->push_op : NULL;
             marks[mark_sp].push_rv2av_op = ps ? ps->rv2av_op : NULL;
             marks[mark_sp].return_op     = ret_cons;
+            marks[mark_sp].anon_op       = anon_cons;
             mark_sp++;
             fe->open_mark_snap = marks[0].snap_id;
             op = op->op_next;
@@ -897,13 +902,14 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         case OP_SUBTRACT:
         case OP_MULTIPLY:
         case OP_DIVIDE:
+        case OP_MODULO:
         case OP_I_ADD:
         case OP_I_SUBTRACT:
         case OP_I_MULTIPLY:
         case OP_I_DIVIDE:
         case OP_I_MODULO: {
-            bool is_int_op = (t == OP_I_ADD || t == OP_I_SUBTRACT || t == OP_I_MULTIPLY
-                              || t == OP_I_DIVIDE || t == OP_I_MODULO);
+            bool is_int_op = (t == OP_MODULO || t == OP_I_ADD || t == OP_I_SUBTRACT
+                              || t == OP_I_MULTIPLY || t == OP_I_DIVIDE || t == OP_I_MODULO);
             bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
             bool is_targ_my = (op->op_private & OPpTARGET_MY) ? TRUE : FALSE;
             bool is_sv_lval_stacked = (is_stacked && sp >= 2 && stk[sp - 2].is_sv_lval);
@@ -966,6 +972,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 else if (t == OP_I_SUBTRACT) ir_op = JIR_SUB_I64_WRAP;
                 else if (t == OP_I_MULTIPLY) ir_op = JIR_MUL_I64_WRAP;
                 else if (t == OP_I_DIVIDE)   ir_op = JIR_DIV_I64_GUARDED;
+                else if (t == OP_MODULO)     ir_op = JIR_MOD_PERL_I64;
                 else                         ir_op = JIR_MOD_I64_GUARDED;
             }
             else if (t == OP_DIVIDE || lhs.type == JT_F64 || rhs.type == JT_F64) {
@@ -986,7 +993,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
             if (ir_op == JIR_ADD_I64_OVF || ir_op == JIR_SUB_I64_OVF
                 || ir_op == JIR_MUL_I64_OVF || ir_op == JIR_DIV_I64_GUARDED
-                || ir_op == JIR_MOD_I64_GUARDED || ir_op == JIR_DIV_F64_GUARDED) {
+                || ir_op == JIR_MOD_I64_GUARDED || ir_op == JIR_MOD_PERL_I64
+                || ir_op == JIR_DIV_F64_GUARDED) {
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, is_stacked ? (sp - 2) : -1);
                 if (snap_id < 0) return FALSE;
@@ -2232,6 +2240,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 marks[mark_sp].push_op       = NULL;
                 marks[mark_sp].push_rv2av_op = NULL;
                 marks[mark_sp].return_op     = NULL;
+                marks[mark_sp].anon_op       = NULL;
                 mark_sp++;
                 fe->open_mark_snap = marks[0].snap_id;
                 for (k = 0; k < cnt; k++) {
@@ -2265,6 +2274,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 marks[mark_sp].push_op       = op->op_next;
                 marks[mark_sp].push_rv2av_op = NULL;
                 marks[mark_sp].return_op     = NULL;
+                marks[mark_sp].anon_op       = NULL;
                 mark_sp++;
                 fe->open_mark_snap = marks[0].snap_id;
                 stk[sp].val_id      = cur_vals[v0];
@@ -2281,6 +2291,100 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 op = op->op_next;
                 break;
             }
+        }
+
+        case OP_ANONHASH:
+        case OP_ANONLIST: {
+            FeMarkFrame mf;
+            int nitems, k;
+            U16 site_idx;
+            JitAnonSite *as;
+            I32 aid;
+            if (mark_sp <= 0 || marks[mark_sp - 1].anon_op != op
+                || fe->fn->num_anon_sites >= JIT_MAX_ANON_SITES) {
+                return FALSE;
+            }
+            mf = marks[--mark_sp];
+            nitems = sp - mf.stk_base;
+            if (nitems < 0 || nitems > JIT_ANON_MAX_ITEMS
+                || (t == OP_ANONHASH && (nitems & 1))) {
+                return FALSE;
+            }
+            site_idx = fe->fn->num_anon_sites++;
+            as = &fe->fn->anon_sites[site_idx];
+            memset(as, 0, sizeof(*as));
+            as->is_hash = (t == OP_ANONHASH) ? 1 : 0;
+            as->nitems  = (U8)nitems;
+            for (k = 0; k < nitems; k++) {
+                OpStackEntry e = stk[mf.stk_base + k];
+                if (e.type != JT_I64 && e.type != JT_F64
+                    && e.type != JT_BOOL && e.type != JT_SV) {
+                    return FALSE;
+                }
+                as->item_vals[k]  = e.val_id;
+                as->item_types[k] = (U8)e.type;
+                if (t == OP_ANONHASH && (k & 1) == 0
+                    && e.type == JT_SV && e.val_id >= 0
+                    && fe->fn->insns[e.val_id].op == JIR_CONST_SV) {
+                    SV *ksv = (SV *)fe->fn->insns[e.val_id].imm_ptr;
+                    if (ksv && SvPOK(ksv) && !SvGMAGICAL(ksv)) {
+                        as->const_keys[k / 2] = ksv;
+                        as->item_vals[k]      = JIT_VAL_NONE;
+                    }
+                }
+            }
+            sp = mf.stk_base;
+            aid = jit_ir_emit(fe->fn, bb_id,
+                              (t == OP_ANONHASH) ? JIR_ANONHASH : JIR_ANONLIST,
+                              JT_SV, JIT_VAL_NONE, JIT_VAL_NONE);
+            if (aid < 0) return FALSE;
+            fe->fn->insns[aid].imm_u32 = site_idx;
+            fe->fn->insns[aid].snap_id = (mark_sp > 0) ? marks[0].snap_id : mf.snap_id;
+            if (fe->fn->insns[aid].snap_id < 0) return FALSE;
+            fe->open_mark_snap = (mark_sp > 0) ? marks[0].snap_id : -1;
+            if (sp >= JIT_MAX_STACK_LIVE) return FALSE;
+            stk[sp].val_id      = aid;
+            stk[sp].type        = JT_SV;
+            stk[sp].is_pad_lval = FALSE;
+            stk[sp].is_sv_lval  = FALSE;
+            stk[sp].padix       = 0;
+            sp++;
+            op = op->op_next;
+            break;
+        }
+
+        case OP_BLESS: {
+            I32 snap_id, bid;
+            HV *hint_stash = NULL;
+            if (sp < 2 || stk[sp - 2].type != JT_SV || stk[sp - 1].type != JT_SV) {
+                return FALSE;
+            }
+            snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                    cur_vals, stk, sp, -1);
+            if (snap_id < 0) return FALSE;
+            if (stk[sp - 1].val_id >= 0
+                && fe->fn->insns[stk[sp - 1].val_id].op == JIR_CONST_SV) {
+                SV *csv = (SV *)fe->fn->insns[stk[sp - 1].val_id].imm_ptr;
+                if (csv && SvPOK(csv)) {
+                    hint_stash = gv_stashsv(csv, 0);
+                }
+            }
+            bid = jit_ir_emit(fe->fn, bb_id, JIR_BLESS, JT_SV,
+                              stk[sp - 2].val_id, stk[sp - 1].val_id);
+            if (bid < 0) return FALSE;
+            fe->fn->insns[bid].snap_id = snap_id;
+            fe->fn->insns[bid].imm_ptr = (void *)hint_stash;
+            sp -= 2;
+            if ((op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
+                stk[sp].val_id      = bid;
+                stk[sp].type        = JT_SV;
+                stk[sp].is_pad_lval = FALSE;
+                stk[sp].is_sv_lval  = FALSE;
+                stk[sp].padix       = 0;
+                sp++;
+            }
+            op = op->op_next;
+            break;
         }
 
         case OP_PUSH: {
@@ -2792,11 +2896,96 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             I32 bval;
             OP *oth = cLOGOPx(op)->op_other;
             OP *nxt = op->op_next;
+            OP *leaf_join = NULL;
             I32 b_oth = fe_find_bmap(fe, oth);
             I32 b_nxt = fe_find_bmap(fe, nxt);
             bool oth_cold = (b_oth < 0 && fe_is_cold_exit(fe, oth));
             bool nxt_cold = (b_nxt < 0 && fe_is_cold_exit(fe, nxt));
             U16 oth_bb, nxt_bb, t_bb, f_bb;
+
+            /* Inline leaf-select ternary (e.g. inside call args or push): cond ? a : b */
+            if (t == OP_COND_EXPR && b_oth < 0 && !oth_cold
+                && fe_is_leaf_select_cond(fe, op, &leaf_join)) {
+                OP *arms[2];
+                I32 avals[2];
+                JitType atypes[2];
+                int a;
+                JitType rt;
+                JitIrOp sop;
+                I32 sel_id;
+                if (sp < 1) return FALSE;
+                if (stk[sp - 1].type == JT_SV) {
+                    I32 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                                cur_vals, stk, sp, -1);
+                    if (snap_id < 0) return FALSE;
+                    bval = jit_ir_emit(fe->fn, bb_id, JIR_SV_TRUTHY, JT_BOOL,
+                                       stk[sp - 1].val_id, JIT_VAL_NONE);
+                    if (bval < 0) return FALSE;
+                    fe->fn->insns[bval].snap_id = snap_id;
+                }
+                else {
+                    bval = fe_to_bool(fe, bb_id, stk[sp - 1].val_id, stk[sp - 1].type);
+                }
+                if (bval < 0) return FALSE;
+                arms[0] = oth;
+                arms[1] = nxt;
+                for (a = 0; a < 2; a++) {
+                    if (arms[a]->op_type == OP_CONST) {
+                        I64 iv = 0;
+                        double nv = 0.0;
+                        if (!fe_const_type(aTHX_ arms[a], &atypes[a], &iv, &nv)) return FALSE;
+                        if (atypes[a] == JT_I64)      avals[a] = jit_ir_emit_const_i64(fe->fn, bb_id, iv);
+                        else if (atypes[a] == JT_F64) avals[a] = jit_ir_emit_const_f64(fe->fn, bb_id, nv);
+                        else {
+                            avals[a] = jit_ir_emit(fe->fn, bb_id, JIR_CONST_SV, JT_SV,
+                                                   JIT_VAL_NONE, JIT_VAL_NONE);
+                            if (avals[a] >= 0) fe->fn->insns[avals[a]].imm_ptr = (void *)cSVOPx_sv(arms[a]);
+                        }
+                        if (avals[a] < 0) return FALSE;
+                    }
+                    else if (arms[a]->op_type == OP_PADSV) {
+                        I32 vi = fe_find_var(fe, arms[a]->op_targ);
+                        if (vi < 0 || cur_vals[vi] < 0) return FALSE;
+                        avals[a]  = cur_vals[vi];
+                        atypes[a] = fe->fn->insns[cur_vals[vi]].type;
+                    }
+                    else if (arms[a]->op_type == OP_GVSV) {
+                        if (fe->iter_elem_var < 0 || cur_vals[fe->iter_elem_var] < 0) return FALSE;
+                        avals[a]  = cur_vals[fe->iter_elem_var];
+                        atypes[a] = fe->fn->insns[cur_vals[fe->iter_elem_var]].type;
+                    }
+                    else {
+                        return FALSE;
+                    }
+                }
+                if (atypes[0] == JT_I64 && atypes[1] == JT_I64) {
+                    rt = JT_I64; sop = JIR_SELECT_I64;
+                }
+                else if ((atypes[0] == JT_F64 || atypes[1] == JT_F64)
+                         && (atypes[0] == JT_I64 || atypes[0] == JT_F64)
+                         && (atypes[1] == JT_I64 || atypes[1] == JT_F64)) {
+                    avals[0] = fe_ensure_f64(fe, bb_id, avals[0], &atypes[0]);
+                    avals[1] = fe_ensure_f64(fe, bb_id, avals[1], &atypes[1]);
+                    rt = JT_F64; sop = JIR_SELECT_F64;
+                }
+                else if (atypes[0] == JT_SV && atypes[1] == JT_SV) {
+                    rt = JT_SV; sop = JIR_SELECT_SV;
+                }
+                else {
+                    return FALSE;
+                }
+                sel_id = jit_ir_emit(fe->fn, bb_id, sop, rt, bval, avals[0]);
+                if (sel_id < 0) return FALSE;
+                fe->fn->insns[sel_id].op3 = avals[1];
+                stk[sp - 1].val_id      = sel_id;
+                stk[sp - 1].type        = rt;
+                stk[sp - 1].is_pad_lval = FALSE;
+                stk[sp - 1].is_sv_lval  = FALSE;
+                stk[sp - 1].padix       = 0;
+                op = leaf_join;
+                break;
+            }
+
             if (sp != 1 || (!oth_cold && b_oth < 0)) return FALSE;
             if ((oth_cold || nxt_cold) && mark_sp > 0) return FALSE;
             if (stk[0].type == JT_SV) {

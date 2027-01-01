@@ -203,6 +203,7 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
     free(reg->trans_specs);
     free(reg->subst_specs);
     free(reg->perl_call_sites);
+    free(reg->anon_sites);
     free(reg->pinned_svs);
     free(reg);
 }
@@ -1410,7 +1411,8 @@ jit_unwind_tmps_above(pTHX_ SSize_t saved_ix, bool allow_destroy)
             SV *sv = PL_tmps_stack[k];
             if (sv && SvROK(sv) && SvREFCNT(sv) == 1) {
                 SV *rv = SvRV(sv);
-                if (rv && (SvOBJECT(rv) || SvTYPE(rv) > SVt_PVMG)) {
+                if (rv && SvREFCNT(rv) == 1
+                    && (SvOBJECT(rv) || SvTYPE(rv) > SVt_PVMG)) {
                     return;
                 }
             }

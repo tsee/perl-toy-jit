@@ -13,6 +13,8 @@
 #define JIT_MAX_SUB_CALL_SITES  16
 #define JIT_MAX_PERL_CALL_SITES 16
 #define JIT_PERL_CALL_MAX_ARGS  12
+#define JIT_MAX_ANON_SITES      16
+#define JIT_ANON_MAX_ITEMS      16
 
 #define JIT_CCLASS_ANCHORED_1 0x01
 #define JIT_CCLASS_NON_ASCII  0x02
@@ -79,6 +81,15 @@ typedef struct {
     U8         arg_types[JIT_PERL_CALL_MAX_ARGS];
     PADOFFSET  arg_padix[JIT_PERL_CALL_MAX_ARGS];
 } JitPerlCallRuntime;
+
+typedef struct {
+    U8   is_hash;
+    U8   nitems;
+    U8   item_types[JIT_ANON_MAX_ITEMS];
+    SV  *const_keys[JIT_ANON_MAX_ITEMS / 2];
+    U32  key_hashes[JIT_ANON_MAX_ITEMS / 2];
+    HV  *bless_stash;
+} JitAnonRuntime;
 
 typedef struct JitRegion JitRegion;
 
@@ -196,6 +207,8 @@ struct JitRegion {
     U16                 num_subst_specs;
     JitPerlCallRuntime *perl_call_sites;
     U16                 num_perl_call_sites;
+    JitAnonRuntime     *anon_sites;
+    U16                 num_anon_sites;
     SV                **pinned_svs;
     U16            num_pinned_svs;
     JitRegion    **pinned_sub_regs;
@@ -354,6 +367,9 @@ bool jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists);
 bool jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av);
 bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);
 bool jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av);
+SV  *jit_new_anonhash(pTHX_ const JitAnonRuntime *site, const JitValue *vals);
+SV  *jit_new_anonlist(pTHX_ const JitAnonRuntime *site, const JitValue *vals);
+bool jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash);
 bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
                          IV *out_depth_rem, IV *out_argc);
 JitRegion *jit_runtime_lookup_sub_region(pTHX_ CV *cv);

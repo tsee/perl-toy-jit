@@ -802,3 +802,130 @@ jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av)
     return TRUE;
 }
 
+static SV *
+jit_anon_make_sv(pTHX_ U8 vt, const JitValue *val)
+{
+    if (vt == 1) { /* JT_I64 */
+        return newSViv(val->iv);
+    }
+    if (vt == 2) { /* JT_F64 */
+        return newSVnv(val->nv);
+    }
+    if (vt == 3) { /* JT_BOOL */
+        return newSVsv(val->iv ? &PL_sv_yes : &PL_sv_no);
+    }
+    return newSVsv(val->sv ? val->sv : &PL_sv_undef);
+}
+
+SV *
+jit_new_anonhash(pTHX_ const JitAnonRuntime *site, const JitValue *vals)
+{
+    HV *hv;
+    U8 npairs = (U8)(site->nitems / 2);
+    U8 p;
+    SV *rv;
+
+    for (p = 0; p < npairs; p++) {
+        if (!site->const_keys[p] && site->item_types[p * 2] == 4) {
+            SV *ksv = vals[p * 2].sv;
+            if (ksv && (SvGMAGICAL(ksv) || SvAMAGIC(ksv))) {
+                return NULL;
+            }
+        }
+        if (site->item_types[p * 2 + 1] == 4) {
+            SV *vsv = vals[p * 2 + 1].sv;
+            if (vsv && SvGMAGICAL(vsv)) {
+                return NULL;
+            }
+        }
+    }
+
+    hv = newHV();
+    if (npairs > 0) {
+        hv_ksplit(hv, (IV)npairs);
+    }
+    for (p = 0; p < npairs; p++) {
+        SV *ksv = site->const_keys[p];
+        U32 hash = site->key_hashes[p];
+        SV *vsv = jit_anon_make_sv(aTHX_ site->item_types[p * 2 + 1], &vals[p * 2 + 1]);
+        if (!ksv) {
+            U8 kt = site->item_types[p * 2];
+            if (kt == 4 && vals[p * 2].sv) {
+                ksv = vals[p * 2].sv;
+                hash = 0;
+            }
+            else {
+                ksv = sv_2mortal(jit_anon_make_sv(aTHX_ kt, &vals[p * 2]));
+                hash = 0;
+            }
+        }
+        if (!hv_store_ent(hv, ksv, vsv, hash)) {
+            SvREFCNT_dec(vsv);
+        }
+    }
+    rv = sv_2mortal(newRV_noinc((SV *)hv));
+    if (site->bless_stash) {
+        sv_bless(rv, site->bless_stash);
+    }
+    return rv;
+}
+
+SV *
+jit_new_anonlist(pTHX_ const JitAnonRuntime *site, const JitValue *vals)
+{
+    AV *av;
+    U8 i;
+    for (i = 0; i < site->nitems; i++) {
+        if (site->item_types[i] == 4) {
+            SV *vsv = vals[i].sv;
+            if (vsv && SvGMAGICAL(vsv)) {
+                return NULL;
+            }
+        }
+    }
+    av = newAV();
+    if (site->nitems > 0) {
+        av_extend(av, (SSize_t)site->nitems - 1);
+        for (i = 0; i < site->nitems; i++) {
+            SV *vsv = jit_anon_make_sv(aTHX_ site->item_types[i], &vals[i]);
+            if (!av_store(av, (SSize_t)i, vsv)) {
+                SvREFCNT_dec(vsv);
+            }
+        }
+    }
+    return sv_2mortal(newRV_noinc((SV *)av));
+}
+
+bool
+jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash)
+{
+    HV *stash = NULL;
+    if (!rv || !SvROK(rv) || SvGMAGICAL(rv)) {
+        return FALSE;
+    }
+    if (class_sv && SvGMAGICAL(class_sv)) {
+        return FALSE;
+    }
+    if (hint_stash && class_sv && SvPOK(class_sv)) {
+        const char *hname = HvNAME(hint_stash);
+        STRLEN hlen = hname ? HvNAMELEN(hint_stash) : 0;
+        STRLEN clen = 0;
+        const char *cname = SvPV_const(class_sv, clen);
+        if (hname && clen == hlen && memcmp(cname, hname, hlen) == 0
+            && (bool)SvUTF8(class_sv) == (bool)HvNAMEUTF8(hint_stash)) {
+            stash = hint_stash;
+        }
+    }
+    if (!stash) {
+        if (!class_sv || !SvPOK(class_sv) || SvROK(class_sv) || SvCUR(class_sv) == 0) {
+            return FALSE;
+        }
+        stash = gv_stashsv(class_sv, GV_ADD);
+        if (!stash) {
+            return FALSE;
+        }
+    }
+    sv_bless(rv, stash);
+    return TRUE;
+}
+

@@ -40,6 +40,7 @@ typedef struct {
     ir_ref         scratch_sv_slot;
     ir_ref         mc_val_buf;
     ir_ref         pc_val_buf;
+    ir_ref         anon_val_buf;
     ir_ref         mut_iter_slot;
     ir_ref         curpad;
     ir_ref         lo_ref;

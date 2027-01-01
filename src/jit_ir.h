@@ -174,6 +174,15 @@ typedef enum {
     JIR_RELOAD_IV,
     JIR_RELOAD_NV,
 
+    /* M13a Perl floored modulo, leaf select, anon containers, and bless */
+    JIR_MOD_PERL_I64,
+    JIR_SELECT_I64,
+    JIR_SELECT_F64,
+    JIR_SELECT_SV,
+    JIR_ANONHASH,
+    JIR_ANONLIST,
+    JIR_BLESS,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -307,6 +316,15 @@ typedef struct {
 } JitPerlCallSpec;
 
 typedef struct {
+    U8   is_hash;
+    U8   nitems;
+    I32  item_vals[JIT_ANON_MAX_ITEMS];
+    U8   item_types[JIT_ANON_MAX_ITEMS];
+    SV  *const_keys[JIT_ANON_MAX_ITEMS / 2];
+    HV  *bless_stash;
+} JitAnonSite;
+
+typedef struct {
     JitLoopKind  kind;
     LOOP        *loop_op;
     OP          *exit_op;
@@ -352,6 +370,8 @@ typedef struct {
     JitSubCallSite  sub_call_sites[JIT_MAX_SUB_CALL_SITES];
     U16             num_perl_call_sites;
     JitPerlCallSpec perl_call_sites[JIT_MAX_PERL_CALL_SITES];
+    U16             num_anon_sites;
+    JitAnonSite     anon_sites[JIT_MAX_ANON_SITES];
     U16             num_ret_sites;
     JitRetSite    ret_sites[JIT_MAX_RET_SITES];
 } JitFunc;

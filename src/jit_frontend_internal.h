@@ -88,6 +88,7 @@ typedef struct {
     OP           *push_op;
     OP           *push_rv2av_op;
     OP           *return_op;
+    OP           *anon_op;
 } FeMarkFrame;
 
 typedef struct {
@@ -235,6 +236,7 @@ FePushSite *fe_find_push_site_by_push(FeCtx *fe, const OP *op);
 bool        fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op);
 int         fe_listop_argc(const OP *op);
 OP         *fe_find_mark_consumer(OP *pushmark_op);
+bool        fe_is_leaf_select_cond(const FeCtx *fe, const OP *op, OP **out_join);
 bool        fe_discover_ops(pTHX_ FeCtx *fe);
 bool        fe_init_var_types(pTHX_ FeCtx *fe);
 bool        fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt);
