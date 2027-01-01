@@ -195,12 +195,13 @@ if ($do_hermetic) {
 
 if ($do_valgrind) {
     run_stage('valgrind', sub {
+        my $vg_thresh = defined($threshold) ? $threshold : 1;
         my @cmd = (
             $perl_bin,
             File::Spec->catfile($repo_root, 'tools', 'run-valgrind.pl'),
             '--perl', $perl_bin,
             '--jobs', $vg_jobs,
-            (defined($threshold) ? ('--threshold', $threshold) : ()),
+            '--threshold', $vg_thresh,
             @tests,
         );
         return system(@cmd) == 0;

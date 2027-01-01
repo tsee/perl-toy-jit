@@ -181,3 +181,18 @@ Revision history for Perl::JIT
       propagation for `return cond ? a : b`, implicit-return OP_OR/OP_AND,
       non-boolean OP_REF, broader first-op OP_MULTIDEREF/OP_AELEMFAST
       registration, and t/29-m14-json-pp-and-cpan-subs.t.
+    - M14 soundness audit: harden JT_BOOL consumer checks, exclude dualvars/
+      booleans/SVf_FAKE from PV-only copies and read-only loop IV/NV unboxing,
+      require isGV_with_GP + gp_cvgen==0 for inline direct-CV guards, validate
+      substr->store fusion adjacency/aliasing, fix non-threaded CopFILE
+      -Werror=address, and zero sentinel cfg_blocks[0] in vendor/ir to fix a
+      Valgrind uninitialized read in ir_gcm_find_lca.
+    - Tooling & diagnostics: wire PERL_JIT_TRACE (compile,reject,deopt,bailout,
+      ir,ir_low,asm,perf,all) and PERL_JIT_FILTER, fix stateful-sub telemetry
+      and profile JSON counters (cold_exits, arena/code bytes), add
+      tools/jit-inspect.pl, tools/dev-check.pl, and tools/compare-corpus.pl,
+      upgrade bench/run-benchmarks.pl and bench/compare-results.pl with
+      --only/--match/--quick/--compare and summary tables, add incremental
+      caching to tools/run-hermetic-tests.pl and tools/run-cpan-corpus.pl
+      (plus --jit-only and JSON/PP filter fix), and honor PERL_JIT_THRESHOLD
+      overrides across t/10-t/19 and CI Valgrind (--threshold 1).
