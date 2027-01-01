@@ -156,6 +156,9 @@ typedef enum {
     JIR_AV_POP,
     JIR_AV_SHIFT,
 
+    /* M8 undef, ASCII char-class regex, and cold-path exits */
+    JIR_SV_SET_UNDEF,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,

@@ -227,6 +227,7 @@ bool jit_sv_cmp_str(pTHX_ SV *a, SV *b, IV *out_cmp);
 bool jit_sv_ord(pTHX_ SV *sv, IV *out_ord);
 bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out_pos);
 bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
+bool jit_sv_set_undef_safe(pTHX_ SV *dst);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
                           U32 type_mask, U8 nargs);

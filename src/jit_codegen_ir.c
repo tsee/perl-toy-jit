@@ -969,7 +969,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             JitIrOp op = fn.insns[iu].op;
             if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
                 || op == JIR_SV_STORE_SV || op == JIR_SV_APPEND_SV
-                || op == JIR_SV_MULTICONCAT
+                || op == JIR_SV_MULTICONCAT || op == JIR_SV_SET_UNDEF
                 || op == JIR_AV_STORE_SV
                 || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN) {
@@ -2453,6 +2453,23 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #else
                 ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_store_sv_safe),
                                val_map[ins->op1], val_map[ins->op2]);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                break;
+            }
+
+            case JIR_SV_SET_UNDEF: {
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_set_undef_safe),
+                               thx_ref, val_map[ins->op1]);
+#else
+                ok = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_sv_set_undef_safe),
+                               val_map[ins->op1]);
 #endif
                 if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
                 ir_IF_TRUE_cold(if_fail);

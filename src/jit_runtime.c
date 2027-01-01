@@ -1610,6 +1610,21 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
 }
 
 bool
+jit_sv_set_undef_safe(pTHX_ SV *dst)
+{
+    if (!dst || dst == &PL_sv_undef || SvREADONLY(dst)
+        || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
+        || SvROK(dst) || SvTYPE(dst) > SVt_PVMG) {
+        return FALSE;
+    }
+    if (SvPADMY(dst) && !SvPADTMP(dst)) {
+        SvPADSTALE_off(dst);
+    }
+    sv_set_undef(dst);
+    return TRUE;
+}
+
+bool
 jit_sv_append_sv(pTHX_ SV *dst, SV *src)
 {
     if (!dst || !src || dst == &PL_sv_undef || SvREADONLY(dst)

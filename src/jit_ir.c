@@ -722,6 +722,12 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_SV_SET_UNDEF:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_BR:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_BOOL)) {
                     return FALSE;
@@ -840,6 +846,7 @@ jit_ir_op_name(JitIrOp op)
     case JIR_SV_SUBSTR:          return "sv_substr";
     case JIR_AV_POP:             return "av_pop";
     case JIR_AV_SHIFT:           return "av_shift";
+    case JIR_SV_SET_UNDEF:       return "sv_set_undef";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
@@ -925,7 +932,8 @@ jit_ir_gvn(JitFunc *fn)
     for (u = 0; u < fn->num_insns; u++) {
         JitIrOp op = fn->insns[u].op;
         if (op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV || op == JIR_SV_STORE_SV
-            || op == JIR_SV_APPEND_SV || op == JIR_SV_MULTICONCAT) {
+            || op == JIR_SV_APPEND_SV || op == JIR_SV_MULTICONCAT
+            || op == JIR_SV_SET_UNDEF) {
             has_sv_mut = TRUE;
         }
         else if (op == JIR_AV_STORE_IV || op == JIR_AV_STORE_NV || op == JIR_AV_STORE_SV) {

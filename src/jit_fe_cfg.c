@@ -1086,8 +1086,36 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_I_PREINC:
     case OP_I_PREDEC:
     case OP_I_POSTINC:
-    case OP_I_POSTDEC:
-        return (op->op_flags & OPf_WANT) == OPf_WANT_VOID;
+    case OP_I_POSTDEC: {
+        U8 want = (op->op_flags & OPf_WANT);
+        return (want == OPf_WANT_VOID || want == OPf_WANT_SCALAR)
+            && !(op->op_flags & OPf_MOD);
+    }
+
+    case OP_UNDEF: {
+        U8 want = (op->op_flags & OPf_WANT);
+        I32 v;
+        if (!(op->op_private & OPpTARGET_MY)
+            || (op->op_private & OPpLVAL_INTRO)
+            || op->op_targ == 0
+            || (want != OPf_WANT_VOID && want != OPf_WANT_SCALAR)) {
+            return FALSE;
+        }
+        if ((fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
+             || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
+            && !fe->fn->iter_is_defgv
+            && op->op_targ == fe->fn->iter_padix) {
+            return FALSE;
+        }
+        v = fe_find_or_add_var(fe, op->op_targ, JIT_VAR_READ | JIT_VAR_WRITTEN);
+        if (v < 0) return FALSE;
+        if (fe->fn->vars[v].entry_type != JT_VOID && fe->fn->vars[v].entry_type != JT_SV) {
+            return FALSE;
+        }
+        fe->fn->vars[v].entry_type = JT_SV;
+        fe->fn->vars[v].loop_type  = JT_SV;
+        return TRUE;
+    }
 
     case OP_LT:
     case OP_LE:
@@ -1457,6 +1485,7 @@ fe_op_propagates_f64(U16 t)
     case OP_MULTIPLY:
     case OP_DIVIDE:
     case OP_NEGATE:
+    case OP_PREINC: case OP_PREDEC: case OP_POSTINC: case OP_POSTDEC:
     case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
     case OP_SASSIGN:
     case OP_PADSV_STORE:
@@ -1959,7 +1988,29 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_I_POSTINC:
             case OP_I_POSTDEC:
                 if (tsp >= 1) {
-                    tsp--;
+                    if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                        bool is_int = (t == OP_I_PREINC || t == OP_I_PREDEC
+                                       || t == OP_I_POSTINC || t == OP_I_POSTDEC);
+                        if (is_int) {
+                            if (tstk[tsp - 1] == JT_F64) return FALSE;
+                            tstk[tsp - 1] = JT_I64;
+                        }
+                        else if (tstk[tsp - 1] == JT_SV) {
+                            tstk[tsp - 1] = JT_I64;
+                        }
+                        lval_pad[tsp - 1] = 0;
+                    }
+                    else {
+                        tsp--;
+                    }
+                }
+                break;
+
+            case OP_UNDEF:
+                if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR && tsp < JIT_MAX_STACK_LIVE) {
+                    tstk[tsp] = JT_SV;
+                    lval_pad[tsp] = 0;
+                    tsp++;
                 }
                 break;
 
