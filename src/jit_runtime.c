@@ -1672,7 +1672,9 @@ jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
     }
 
     if (!is_append) {
-        SvPADSTALE_off(dst);
+        if (SvPADMY(dst) && !SvPADTMP(dst)) {
+            SvPADSTALE_off(dst);
+        }
         sv_setpvn(dst, "", 0);
         SvUTF8_off(dst);
     }
