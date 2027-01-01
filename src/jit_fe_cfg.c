@@ -830,12 +830,19 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         if (fe_find_push_site_by_padav(fe, op) != NULL) {
             return TRUE;
         }
-        if (op->op_targ == 0 || (op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
-            || (op->op_flags & OPf_MOD)) {
+        if (op->op_targ == 0 || (op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))) {
             return FALSE;
         }
-        if ((op->op_flags & OPf_REF)
-            && op->op_next && op->op_next->op_type == OP_AV2ARYLEN) {
+        if ((op->op_flags & OPf_REF) && (op->op_flags & OPf_MOD)
+            && op->op_next
+            && (op->op_next->op_type == OP_POP || op->op_next->op_type == OP_SHIFT)) {
+            /* pop @arr / shift @arr */
+        }
+        else if (op->op_flags & OPf_MOD) {
+            return FALSE;
+        }
+        else if ((op->op_flags & OPf_REF)
+                 && op->op_next && op->op_next->op_type == OP_AV2ARYLEN) {
             /* $#arr */
         }
         else if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
@@ -850,6 +857,42 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         fe->fn->vars[v].entry_type = JT_AV;
         fe->fn->vars[v].loop_type  = JT_AV;
         return TRUE;
+    }
+
+    case OP_POP:
+    case OP_SHIFT: {
+        U8 want = (op->op_flags & OPf_WANT);
+        return (want == OPf_WANT_VOID || want == OPf_WANT_SCALAR)
+            && (op->op_flags & OPf_KIDS)
+            && !(op->op_flags & OPf_MOD)
+            && cUNOPx(op)->op_first
+            && cUNOPx(op)->op_first->op_type == OP_PADAV;
+    }
+
+    case OP_UC:
+    case OP_LC:
+        return (op->op_flags & OPf_WANT) == OPf_WANT_SCALAR
+            && (op->op_flags & OPf_KIDS)
+            && !(op->op_flags & OPf_MOD)
+            && !(op->op_private & OPpTARGET_MY)
+            && op->op_targ != 0;
+
+    case OP_SUBSTR: {
+        int argc = 0;
+        OP *kid;
+        if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+            || !(op->op_flags & OPf_KIDS)
+            || (op->op_flags & OPf_MOD)
+            || (op->op_private & (OPpSUBSTR_REPL_FIRST | OPpTARGET_MY))
+            || op->op_targ == 0) {
+            return FALSE;
+        }
+        for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
+            if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) {
+                argc++;
+            }
+        }
+        return (argc == 2 || argc == 3) ? TRUE : FALSE;
     }
 
     case OP_RV2AV:
@@ -1588,13 +1631,52 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_PADAV:
                 if (tsp < JIT_MAX_STACK_LIVE) {
                     bool is_av_ref = (((op->op_flags & OPf_REF)
-                                       && op->op_next && op->op_next->op_type == OP_AV2ARYLEN)
+                                       && op->op_next
+                                       && (op->op_next->op_type == OP_AV2ARYLEN
+                                           || op->op_next->op_type == OP_POP
+                                           || op->op_next->op_type == OP_SHIFT))
                                       || fe_find_push_site_by_padav(fe, op) != NULL);
                     tstk[tsp] = is_av_ref ? JT_AV : JT_I64;
                     lval_pad[tsp] = 0;
                     tsp++;
                 }
                 break;
+
+            case OP_POP:
+            case OP_SHIFT:
+                if (tsp >= 1) {
+                    if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                        tstk[tsp - 1] = JT_SV;
+                        lval_pad[tsp - 1] = 0;
+                    }
+                    else {
+                        tsp--;
+                    }
+                }
+                break;
+
+            case OP_UC:
+            case OP_LC:
+                if (tsp >= 1) {
+                    tstk[tsp - 1] = JT_SV;
+                    lval_pad[tsp - 1] = 0;
+                }
+                break;
+
+            case OP_SUBSTR: {
+                int argc = 0;
+                OP *kid;
+                for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
+                    if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) argc++;
+                }
+                if (tsp >= argc && (argc == 2 || argc == 3)) {
+                    tsp -= argc;
+                    tstk[tsp] = JT_SV;
+                    lval_pad[tsp] = 0;
+                    tsp++;
+                }
+                break;
+            }
 
             case OP_RV2AV:
             case OP_AV2ARYLEN:

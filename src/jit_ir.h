@@ -149,6 +149,13 @@ typedef enum {
     JIR_SELECT_DEFINED_IV,
     JIR_SELECT_DEFINED_NV,
 
+    /* M7 string & array builtins */
+    JIR_SV_UC,
+    JIR_SV_LC,
+    JIR_SV_SUBSTR,
+    JIR_AV_POP,
+    JIR_AV_SHIFT,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,

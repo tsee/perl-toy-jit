@@ -1748,6 +1748,134 @@ jit_sv_ref_str(pTHX_ SV *sv, SV *targ, SV **out_sv)
 }
 
 bool
+jit_sv_case_fold(pTHX_ SV *src, bool is_uc, SV *targ, SV **out_sv)
+{
+    const char *pv;
+    STRLEN len, i;
+    char *dst;
+
+    if (!src || !targ || !out_sv || src == targ
+        || SvGMAGICAL(src) || SvROK(src) || !SvPOK(src) || SvUTF8(src)) {
+        return FALSE;
+    }
+    if (SvREADONLY(targ) || (SvFLAGS(targ) & SVf_PROTECT)
+        || SvMAGICAL(targ) || SvROK(targ) || SvTYPE(targ) > SVt_PVMG) {
+        return FALSE;
+    }
+    pv  = SvPVX_const(src);
+    len = SvCUR(src);
+    for (i = 0; i < len; i++) {
+        if ((unsigned char)pv[i] >= 0x80) {
+            return FALSE;
+        }
+    }
+    if (SvPADMY(targ) && !SvPADTMP(targ)) {
+        SvPADSTALE_off(targ);
+    }
+    sv_setpvn(targ, "", 0);
+    SvUTF8_off(targ);
+    dst = SvGROW(targ, len + 1);
+    if (is_uc) {
+        for (i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)pv[i];
+            dst[i] = (char)((c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c);
+        }
+    }
+    else {
+        for (i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)pv[i];
+            dst[i] = (char)((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+        }
+    }
+    dst[len] = '\0';
+    SvCUR_set(targ, len);
+    SvPOK_only(targ);
+    *out_sv = targ;
+    return TRUE;
+}
+
+bool
+jit_sv_substr(pTHX_ SV *src, IV off, IV len, bool has_len, SV *targ, SV **out_sv)
+{
+    const char *pv;
+    IV slen, start, take;
+
+    if (!src || !targ || !out_sv || src == targ
+        || SvGMAGICAL(src) || SvROK(src) || !SvPOK(src) || SvUTF8(src)) {
+        return FALSE;
+    }
+    if (SvREADONLY(targ) || (SvFLAGS(targ) & SVf_PROTECT)
+        || SvMAGICAL(targ) || SvROK(targ) || SvTYPE(targ) > SVt_PVMG) {
+        return FALSE;
+    }
+    pv   = SvPVX_const(src);
+    slen = (IV)SvCUR(src);
+    if (off < -slen || off > slen) {
+        return FALSE;
+    }
+    start = (off < 0) ? (slen + off) : off;
+    if (!has_len) {
+        take = slen - start;
+    }
+    else if (len >= 0) {
+        take = (len > slen - start) ? (slen - start) : len;
+    }
+    else {
+        IV end = slen + len;
+        take = (end <= start) ? 0 : (end - start);
+    }
+    if (SvPADMY(targ) && !SvPADTMP(targ)) {
+        SvPADSTALE_off(targ);
+    }
+    sv_setpvn(targ, pv + start, (STRLEN)take);
+    SvUTF8_off(targ);
+    *out_sv = targ;
+    return TRUE;
+}
+
+bool
+jit_av_pop_shift(pTHX_ AV *av, AV *iter_av, bool is_shift, bool want_val, SV **out_sv)
+{
+    SV *ret;
+    if (!av || av == iter_av
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT
+        || (want_val && !out_sv)) {
+        return FALSE;
+    }
+    if (AvFILLp(av) < 0) {
+        if (want_val) {
+            *out_sv = &PL_sv_undef;
+        }
+        return TRUE;
+    }
+    if (AvARRAY(av)) {
+        SV *v = AvARRAY(av)[is_shift ? 0 : AvFILLp(av)];
+        if (v && v != &PL_sv_undef) {
+            if (SvOBJECT(v) || SvMAGICAL(v) || SvREADONLY(v)
+                || (SvFLAGS(v) & SVf_PROTECT) || SvTYPE(v) > SVt_PVMG) {
+                return FALSE;
+            }
+            if (SvROK(v) && (!want_val || SvOBJECT(SvRV(v)))) {
+                return FALSE;
+            }
+        }
+    }
+    ret = is_shift ? av_shift(av) : av_pop(av);
+    if (!ret || ret == &PL_sv_undef) {
+        if (want_val) {
+            *out_sv = &PL_sv_undef;
+        }
+    }
+    else if (!want_val) {
+        SvREFCNT_dec_NN(ret);
+    }
+    else {
+        *out_sv = sv_2mortal(ret);
+    }
+    return TRUE;
+}
+
+bool
 jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists)
 {
     if (!hv || !keysv || !out_exists || SvGMAGICAL(keysv) || !SvOK(keysv) || SvROK(keysv)) {

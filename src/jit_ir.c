@@ -696,6 +696,32 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_SV_UC:
+            case JIR_SV_LC:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 == 0
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_SUBSTR:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 == 0
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                if (ins->op3 != JIT_VAL_NONE && !jit_ir_valid_val(fn, ins->op3, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_AV_POP:
+            case JIR_AV_SHIFT:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_AV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_BR:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_BOOL)) {
                     return FALSE;
@@ -809,6 +835,11 @@ jit_ir_op_name(JitIrOp op)
     case JIR_SV_SELECT_DEFINED:  return "sv_select_defined";
     case JIR_SELECT_DEFINED_IV:  return "select_defined_iv";
     case JIR_SELECT_DEFINED_NV:  return "select_defined_nv";
+    case JIR_SV_UC:              return "sv_uc";
+    case JIR_SV_LC:              return "sv_lc";
+    case JIR_SV_SUBSTR:          return "sv_substr";
+    case JIR_AV_POP:             return "av_pop";
+    case JIR_AV_SHIFT:           return "av_shift";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
@@ -903,6 +934,10 @@ jit_ir_gvn(JitFunc *fn)
         }
         else if (op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
             has_av_mut = TRUE;
+        }
+        else if (op == JIR_AV_POP || op == JIR_AV_SHIFT) {
+            has_av_mut = TRUE;
+            has_sv_mut = TRUE;
         }
         else if ((op >= JIR_HV_STORE_CONST_IV && op <= JIR_HV_STORE_DYN_NV)
                  || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV

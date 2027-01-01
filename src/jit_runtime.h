@@ -231,6 +231,9 @@ bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
                           U32 type_mask, U8 nargs);
 bool jit_sv_ref_str(pTHX_ SV *sv, SV *targ, SV **out_sv);
+bool jit_sv_case_fold(pTHX_ SV *src, bool is_uc, SV *targ, SV **out_sv);
+bool jit_sv_substr(pTHX_ SV *src, IV off, IV len, bool has_len, SV *targ, SV **out_sv);
+bool jit_av_pop_shift(pTHX_ AV *av, AV *iter_av, bool is_shift, bool want_val, SV **out_sv);
 bool jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists);
 bool jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av);
 bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);

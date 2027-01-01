@@ -2797,6 +2797,87 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 break;
             }
 
+            case JIR_SV_UC:
+            case JIR_SV_LC: {
+                ir_ref targ = ir_LOAD_A(ir_ADD_OFFSET(curpad,
+                                                      (intptr_t)(ins->imm_u32 * sizeof(SV *))));
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_sv_case_fold),
+                               thx_ref, val_map[ins->op1],
+                               ir_CONST_BOOL(ins->op == JIR_SV_UC ? 1 : 0),
+                               targ, scratch_sv_slot);
+#else
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_case_fold),
+                               val_map[ins->op1],
+                               ir_CONST_BOOL(ins->op == JIR_SV_UC ? 1 : 0),
+                               targ, scratch_sv_slot);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                break;
+            }
+
+            case JIR_SV_SUBSTR: {
+                ir_ref targ    = ir_LOAD_A(ir_ADD_OFFSET(curpad,
+                                                         (intptr_t)(ins->imm_u32 * sizeof(SV *))));
+                bool has_len   = (ins->op3 != JIT_VAL_NONE);
+                ir_ref len_ref = has_len ? val_map[ins->op3] : ir_CONST_I64(0);
+                ir_ref cargs[7];
+                uint32_t na = 0;
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                cargs[na++] = thx_ref;
+#endif
+                cargs[na++] = val_map[ins->op1];
+                cargs[na++] = val_map[ins->op2];
+                cargs[na++] = len_ref;
+                cargs[na++] = ir_CONST_BOOL(has_len ? 1 : 0);
+                cargs[na++] = targ;
+                cargs[na++] = scratch_sv_slot;
+                ok = ir_CALL_N(IR_BOOL, ir_CONST_ADDR(jit_sv_substr), na, cargs);
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                break;
+            }
+
+            case JIR_AV_POP:
+            case JIR_AV_SHIFT: {
+                bool want_val = (ins->imm_u8 != 0);
+                ir_ref iav = (fn.kind == JIT_LOOP_PATTERN_B) ? iter_av : ir_CONST_ADDR(NULL);
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_6(IR_BOOL, ir_CONST_ADDR(jit_av_pop_shift),
+                               thx_ref, val_map[ins->op1], iav,
+                               ir_CONST_BOOL(ins->op == JIR_AV_SHIFT ? 1 : 0),
+                               ir_CONST_BOOL(want_val ? 1 : 0),
+                               scratch_sv_slot);
+#else
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_av_pop_shift),
+                               val_map[ins->op1], iav,
+                               ir_CONST_BOOL(ins->op == JIR_AV_SHIFT ? 1 : 0),
+                               ir_CONST_BOOL(want_val ? 1 : 0),
+                               scratch_sv_slot);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                if (want_val) {
+                    val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                }
+                break;
+            }
+
             case JIR_AV_PUSH_IV:
             case JIR_AV_PUSH_NV:
             case JIR_AV_PUSH_SV: {
