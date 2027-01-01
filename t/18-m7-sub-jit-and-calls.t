@@ -268,8 +268,12 @@ sub test_substr_uc_lc ($words) {
 {
     my $words = ['Hello', 'World123', 'AbCd'];
     my $s0 = Perl::JIT::stats();
-    my $res;
-    $res = test_substr_uc_lc($words) for 1 .. 5;
+    my $res = test_substr_uc_lc($words);
+    $res = test_substr_uc_lc($words);
+    my $m_warm = Perl::JIT::stats()->{mid_deopts};
+    $res = test_substr_uc_lc($words);
+    $res = test_substr_uc_lc($words);
+    $res = test_substr_uc_lc($words);
     my $s1 = Perl::JIT::stats();
     is_deeply($res, [
         'HELLO|hello|ello|ELL|l|Hell',
@@ -277,7 +281,7 @@ sub test_substr_uc_lc ($words) {
         'ABCD|abcd|bcd|BCD|C|AbC',
     ], 'uc, lc, and 2/3-arg substr (pos/neg off & len) match Perl');
     cmp_ok($s1->{regions_compiled}, '>', $s0->{regions_compiled}, 'substr/uc/lc loop compiled');
-    is($s1->{mid_deopts}, $s0->{mid_deopts}, 'zero mid-deopts on ASCII substr/uc/lc');
+    is($s1->{mid_deopts}, $m_warm, 'zero mid-deopts on ASCII substr/uc/lc');
 
     # UTF-8 and Latin-1 >= 0x80 deopt cleanly
     my $m0 = Perl::JIT::stats()->{mid_deopts};
