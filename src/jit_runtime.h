@@ -54,6 +54,7 @@ typedef struct {
     DeoptDestKind kind;
     U16           val_idx;
     PADOFFSET     padix;
+    U8            is_loop_local;
 } DeoptSlot;
 
 typedef enum {
@@ -76,6 +77,7 @@ typedef struct {
     U16              num_slots;
     const DeoptSlot *slots;
     U8               rebuild_loop_cx;
+    U8               block_depth;
     U8               check_signals;
     U8               loop_iter_is_defgv;
     U8               loop_is_reversed;
@@ -194,6 +196,7 @@ void jit_enteriter_pop_2_clean_ivs(pTHX);
 void jit_enteriter_pop_1_av(pTHX);
 void jit_enteriter_pop_2_clean_ivs_def(pTHX);
 void jit_enteriter_pop_1_av_def(pTHX);
+void jit_av_refcnt_dec(pTHX_ AV *av);
 void jit_enteriter_pop_list(pTHX);
 void jit_loop_exit_push_want(pTHX_ U8 want_mode, bool is_last);
 SV  *jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash);

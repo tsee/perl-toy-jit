@@ -161,6 +161,7 @@ typedef struct {
     OP           *resume_op;
     COP          *resume_cop;
     U8             rebuild_loop_cx;
+    U8             block_depth;
     U8             check_signals;
     U8             loop_iter_is_defgv;
     U8             loop_is_reversed;

@@ -251,6 +251,32 @@ jit_table_restore_all(pTHX)
     JIT_UNLOCK();
 }
 
+static void
+jit_table_rehook_all(pTHX)
+{
+    size_t i;
+    PERL_UNUSED_CONTEXT;
+
+    JIT_LOCK();
+    if (g_buckets) {
+        for (i = 0; i < g_num_buckets; i++) {
+            JitEntry *e;
+            for (e = g_buckets[i]; e != NULL; e = e->next) {
+                if (!e->entry_op) {
+                    continue;
+                }
+                if (e->state == JIT_STATE_COMPILED && e->region && e->region->code_fn) {
+                    e->entry_op->op_ppaddr = e->region->code_fn;
+                }
+                else if (e->state == JIT_STATE_PROFILING) {
+                    e->entry_op->op_ppaddr = jit_profile_trampoline;
+                }
+            }
+        }
+    }
+    JIT_UNLOCK();
+}
+
 #define JIT_OPSET_INLINE_CAP 256
 
 typedef struct JitOpSet {
@@ -599,6 +625,7 @@ jit_runtime_enable(pTHX)
         Perl_call_atexit(aTHX_ jit_atexit_cb, NULL);
     }
     g_enabled = TRUE;
+    jit_table_rehook_all(aTHX);
     return TRUE;
 }
 
@@ -815,7 +842,7 @@ void
 jit_enteriter_pop_1_av(pTHX)
 {
     (void)POPMARK;
-    rpp_popfree_1_NN();
+    (void)rpp_pop_1_norc();
 }
 
 void
@@ -830,7 +857,14 @@ void
 jit_enteriter_pop_1_av_def(pTHX)
 {
     (void)POPMARK;
-    rpp_popfree_2_NN();
+    rpp_popfree_1_NN();
+    (void)rpp_pop_1_norc();
+}
+
+void
+jit_av_refcnt_dec(pTHX_ AV *av)
+{
+    SvREFCNT_dec_NN((SV *)av);
 }
 
 void
@@ -1060,7 +1094,7 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         IV end_i = live_vals[snap->loop_end_val_idx].iv;
         PERL_CONTEXT *cx;
         SV **itervar_p = snap->loop_iter_is_defgv
-                         ? &GvSV(PL_defgv)
+                         ? &GvSVn(PL_defgv)
                          : &PL_curpad[snap->loop_iter_padix];
         SV *itersave;
 
@@ -1072,14 +1106,14 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                           PL_savestack_ix);
         itersave = *itervar_p;
         *itervar_p = newSViv(cur_i);
+        if (snap->loop_iter_is_defgv) {
+            SvREFCNT_inc_simple_void_NN((SV *)PL_defgv);
+        }
         cx_pushloop_for(cx,
                         snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
                         itersave);
         cx->blk_loop.state_u.lazyiv.cur = cur_i + 1;
         cx->blk_loop.state_u.lazyiv.end = end_i;
-        if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
-            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
-        }
     }
     else if (snap->rebuild_loop_cx == JIT_REBUILD_PLAIN
              || snap->rebuild_loop_cx == JIT_REBUILD_PLAIN_BLOCK) {
@@ -1090,16 +1124,13 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                           PL_stack_sp,
                           PL_savestack_ix);
         cx_pushloop_plain(cx);
-        if (snap->rebuild_loop_cx == JIT_REBUILD_PLAIN_BLOCK) {
-            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
-        }
     }
     else if (snap->rebuild_loop_cx == JIT_REBUILD_ARY
              || snap->rebuild_loop_cx == JIT_REBUILD_ARY_BLOCK
              || snap->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
         PERL_CONTEXT *cx;
         SV **itervar_p = snap->loop_iter_is_defgv
-                         ? &GvSV(PL_defgv)
+                         ? &GvSVn(PL_defgv)
                          : &PL_curpad[snap->loop_iter_padix];
         SV *itersave;
         AV *av = (AV *)live_vals[snap->loop_ary_val_idx].sv;
@@ -1112,28 +1143,35 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                           PL_stack_sp,
                           PL_savestack_ix);
         itersave = *itervar_p;
+        if (snap->loop_iter_is_defgv) {
+            SvREFCNT_inc_simple_void_NN((SV *)PL_defgv);
+        }
         if (snap->rebuild_loop_cx == JIT_REBUILD_ARY_ITER) {
             *itervar_p = newSV(0);
             cx_pushloop_for(cx,
                             snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
                             itersave);
-            cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
+            cx->blk_loop.state_u.ary.ary = av;
             cx->blk_loop.state_u.ary.ix  = snap->loop_is_reversed
                                            ? (cur_ix + 1) : (cur_ix - 1);
         }
         else {
             SV *elem = live_vals[snap->loop_elem_val_idx].sv;
-            *itervar_p =
-                (elem && SvPADTMP(elem)) ? newSVsv(elem)
-                                         : (elem ? SvREFCNT_inc_NN(elem) : newSV(0));
+            if (elem && SvPADTMP(elem)) {
+                *itervar_p = newSVsv(elem);
+            }
+            else if (elem) {
+                SvTEMP_off(elem);
+                *itervar_p = SvREFCNT_inc_NN(elem);
+            }
+            else {
+                *itervar_p = newSV(0);
+            }
             cx_pushloop_for(cx,
                             snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
                             itersave);
-            cx->blk_loop.state_u.ary.ary = (AV *)SvREFCNT_inc_simple_NN((SV *)av);
+            cx->blk_loop.state_u.ary.ary = av;
             cx->blk_loop.state_u.ary.ix  = cur_ix;
-        }
-        if (snap->rebuild_loop_cx == JIT_REBUILD_ARY_BLOCK) {
-            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
         }
     }
     else if (snap->rebuild_loop_cx == JIT_REBUILD_LIST
@@ -1142,7 +1180,7 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         PERL_CONTEXT *cx;
         I32 mark = POPMARK;
         SV **itervar_p = snap->loop_iter_is_defgv
-                         ? &GvSV(PL_defgv)
+                         ? &GvSVn(PL_defgv)
                          : &PL_curpad[snap->loop_iter_padix];
         SV *itersave;
         IV cur_ix = live_vals[snap->loop_cur_val_idx].iv;
@@ -1150,6 +1188,7 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         if (snap->loop_iter_is_defgv) {
             rpp_popfree_1_NN();
         }
+        rpp_extend(1);
         PL_op = (OP *)snap->loop_op;
         cx = cx_pushblock(CXt_LOOP_LIST | (snap->loop_iter_is_defgv
                                            ? (CXp_FOR_DEF | CXp_FOR_GV) : CXp_FOR_PAD),
@@ -1157,6 +1196,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                           PL_stack_sp,
                           PL_savestack_ix);
         itersave = *itervar_p;
+        if (snap->loop_iter_is_defgv) {
+            SvREFCNT_inc_simple_void_NN((SV *)PL_defgv);
+        }
         if (snap->rebuild_loop_cx == JIT_REBUILD_LIST_ITER) {
             *itervar_p = newSV(0);
             cx_pushloop_for(cx,
@@ -1168,17 +1210,27 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         }
         else {
             SV *elem = live_vals[snap->loop_elem_val_idx].sv;
-            *itervar_p =
-                (elem && SvPADTMP(elem)) ? newSVsv(elem)
-                                         : (elem ? SvREFCNT_inc_NN(elem) : newSV(0));
+            if (elem && SvPADTMP(elem)) {
+                *itervar_p = newSVsv(elem);
+            }
+            else if (elem) {
+                SvTEMP_off(elem);
+                *itervar_p = SvREFCNT_inc_NN(elem);
+            }
+            else {
+                *itervar_p = newSV(0);
+            }
             cx_pushloop_for(cx,
                             snap->loop_iter_is_defgv ? (void *)PL_defgv : (void *)itervar_p,
                             itersave);
             cx->blk_loop.state_u.stack.basesp = mark;
             cx->blk_loop.state_u.stack.ix     = mark + 1 + cur_ix;
         }
-        if (snap->rebuild_loop_cx == JIT_REBUILD_LIST_BLOCK) {
-            (void)cx_pushblock(CXt_BLOCK, GIMME_V, PL_stack_sp, PL_savestack_ix);
+    }
+    if (snap->block_depth > 0) {
+        U8 bd;
+        for (bd = 0; bd < snap->block_depth; bd++) {
+            (void)cx_pushblock(CXt_BLOCK, G_VOID, PL_stack_sp, PL_savestack_ix);
         }
     }
 
@@ -1192,12 +1244,24 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         const DeoptSlot *s = &snap->slots[i];
         switch (s->kind) {
         case DEOPT_DEST_PAD_IV:
+            if (s->is_loop_local) {
+                SvPADSTALE_off(PL_curpad[s->padix]);
+                save_clearsv(&PL_curpad[s->padix]);
+            }
             jit_sv_setiv_safe(aTHX_ PL_curpad[s->padix], live_vals[s->val_idx].iv);
             break;
         case DEOPT_DEST_PAD_NV:
+            if (s->is_loop_local) {
+                SvPADSTALE_off(PL_curpad[s->padix]);
+                save_clearsv(&PL_curpad[s->padix]);
+            }
             jit_sv_setnv_safe(aTHX_ PL_curpad[s->padix], live_vals[s->val_idx].nv);
             break;
         case DEOPT_DEST_PAD_SV:
+            if (s->is_loop_local) {
+                SvPADSTALE_off(PL_curpad[s->padix]);
+                save_clearsv(&PL_curpad[s->padix]);
+            }
             sv_setsv(PL_curpad[s->padix], live_vals[s->val_idx].sv);
             break;
         case DEOPT_DEST_STACK_IV:

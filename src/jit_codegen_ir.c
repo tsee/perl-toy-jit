@@ -374,6 +374,7 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             ds->resume_op          = sp->resume_op;
             ds->resume_cop         = sp->resume_cop;
             ds->rebuild_loop_cx    = sp->rebuild_loop_cx;
+            ds->block_depth        = sp->block_depth;
             ds->check_signals      = sp->check_signals;
             ds->loop_iter_is_defgv = sp->loop_iter_is_defgv;
             ds->loop_is_reversed   = sp->loop_is_reversed;
@@ -387,18 +388,20 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             for (k = 0; k < sp->num_pad_slots; k++) {
                 U16 vi = sp->pad_var_idx[k];
                 DeoptSlot *sl = &reg->slots_buf[slot_off++];
-                sl->padix   = fn->vars[vi].padix;
-                sl->val_idx = live_idx++;
-                sl->kind    = (fn->vars[vi].loop_type == JT_F64)
-                              ? DEOPT_DEST_PAD_NV
-                              : ((fn->vars[vi].loop_type == JT_SV)
-                                 ? DEOPT_DEST_PAD_SV : DEOPT_DEST_PAD_IV);
+                sl->padix         = fn->vars[vi].padix;
+                sl->val_idx       = live_idx++;
+                sl->is_loop_local = (fn->vars[vi].flags & JIT_VAR_LOOP_LOCAL) ? 1 : 0;
+                sl->kind          = (fn->vars[vi].loop_type == JT_F64)
+                                    ? DEOPT_DEST_PAD_NV
+                                    : ((fn->vars[vi].loop_type == JT_SV)
+                                       ? DEOPT_DEST_PAD_SV : DEOPT_DEST_PAD_IV);
             }
             for (k = 0; k < sp->num_stack_slots; k++) {
                 DeoptSlot *sl = &reg->slots_buf[slot_off++];
-                sl->kind    = sp->stack_kind[k];
-                sl->padix   = sp->stack_padix[k];
-                sl->val_idx = live_idx++;
+                sl->kind          = sp->stack_kind[k];
+                sl->padix         = sp->stack_padix[k];
+                sl->val_idx       = live_idx++;
+                sl->is_loop_local = 0;
             }
             if (sp->rebuild_loop_cx == JIT_REBUILD_LAZYIV
                 || sp->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK) {
@@ -898,7 +901,21 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
         const JitVarInfo *vi = &fn.vars[v_idx];
         ir_ref sv, f_sv, if_f;
-        if (vi->flags & (JIT_VAR_LOOP_LOCAL | JIT_VAR_LOOP_ITER)) {
+        if (vi->flags & JIT_VAR_LOOP_ITER) {
+            continue;
+        }
+        if (vi->flags & JIT_VAR_LOOP_LOCAL) {
+            ir_ref rc, if_bad_ll;
+            sv   = ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(vi->padix * sizeof(SV *))));
+            f_sv = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+            rc   = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
+            if_bad_ll = ir_IF(ir_OR_B(
+                ir_NE(ir_AND_U32(f_sv, ir_CONST_U32(SVs_GMG | SVs_SMG | SVs_RMG | SVf_READONLY | SVf_PROTECT)),
+                      ir_CONST_U32(0)),
+                ir_NE(rc, ir_CONST_U32(1))));
+            ir_IF_TRUE_cold(if_bad_ll);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_bad_ll);
             continue;
         }
         sv = ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(vi->padix * sizeof(SV *))));
@@ -2400,6 +2417,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
                         }
                     }
+                }
+                if (fn.kind == JIT_LOOP_PATTERN_B) {
+#ifdef MULTIPLICITY
+                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), thx_ref, iter_av);
+#else
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), iter_av);
+#endif
                 }
                 if (fn.kind == JIT_LOOP_PATTERN_LIST) {
 #ifdef MULTIPLICITY

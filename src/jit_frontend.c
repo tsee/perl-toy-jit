@@ -2362,6 +2362,7 @@ fe_build_snap(FeCtx *fe, OP *resume_op, COP *resume_cop, U8 block_depth,
     snap.resume_op          = resume_op;
     snap.resume_cop         = resume_cop;
     snap.rebuild_loop_cx    = fe_snap_rebuild_kind(fe, block_depth);
+    snap.block_depth        = block_depth;
     snap.check_signals      = check_sig ? 1 : 0;
     snap.loop_iter_is_defgv = fe->fn->iter_is_defgv ? 1 : 0;
     snap.loop_is_reversed   = fe->fn->is_reversed ? 1 : 0;
