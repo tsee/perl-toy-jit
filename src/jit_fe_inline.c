@@ -1618,13 +1618,27 @@ fe_lower_callee_span(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
             if (v_idx >= fe->fn->num_vars) { callee_ok = FALSE; break; }
             vt = fe->fn->vars[v_idx].loop_type;
             if (vt == JT_SV) {
-                I32 st_id;
                 if (rhs.type != JT_SV || cur_vals[v_idx] < 0) { callee_ok = FALSE; break; }
-                st_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_STORE_SV, JT_VOID,
-                                    cur_vals[v_idx], rhs.val_id);
-                if (st_id < 0) { callee_ok = FALSE; break; }
-                fe->fn->insns[st_id].snap_id = cur_call_snap;
-                out_val = cur_vals[v_idx];
+                if (rhs.val_id >= 0
+                    && fe->fn->insns[rhs.val_id].op == JIR_SV_SUBSTR
+                    && fe->fn->insns[rhs.val_id].imm_u8 == 1
+                    && fe->fn->insns[rhs.val_id].bb_id == bb_id
+                    && !(fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL)) {
+                    JitIns *sub_ins = &fe->fn->insns[rhs.val_id];
+                    sub_ins->imm_u8  = 2;
+                    sub_ins->imm_ptr = (fe->fn->vars[v_idx].flags & JIT_VAR_EXTERNAL_SV)
+                                       ? (void *)fe->fn->vars[v_idx].ext_sv : NULL;
+                    sub_ins->imm_u32 = (fe->fn->vars[v_idx].flags & JIT_VAR_EXTERNAL_SV)
+                                       ? 0 : (U32)fe->fn->vars[v_idx].padix;
+                    out_val = cur_vals[v_idx];
+                }
+                else {
+                    I32 st_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_STORE_SV, JT_VOID,
+                                            cur_vals[v_idx], rhs.val_id);
+                    if (st_id < 0) { callee_ok = FALSE; break; }
+                    fe->fn->insns[st_id].snap_id = cur_call_snap;
+                    out_val = cur_vals[v_idx];
+                }
             }
             else if (vt == JT_F64) {
                 I32 rv = rhs.val_id;

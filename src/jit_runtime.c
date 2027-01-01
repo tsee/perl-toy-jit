@@ -1362,10 +1362,19 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
             continue;
         }
         if (SvREFCNT(sv) == 1 && !SvROK(sv) && !SvMAGICAL(sv)) {
-            if (SvOK(sv)) {
-                sv_set_undef(sv);
+            if (!SvOBJECT(sv) && !SvREADONLY(sv) && !(SvFLAGS(sv) & SVf_PROTECT)
+                && SvTYPE(sv) <= SVt_PVMG
+                && !SvIsCOW(sv) && !SvOOK(sv)
+                && (SvTYPE(sv) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096)) {
+                SvOK_off(sv);
+                SvPADSTALE_on(sv);
             }
-            SvPADSTALE_on(sv);
+            else {
+                if (SvOK(sv)) {
+                    sv_set_undef(sv);
+                }
+                SvPADSTALE_on(sv);
+            }
         }
         else {
             any_slow = TRUE;

@@ -2035,6 +2035,38 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     }
                 }
             }
+            /* Fuse `$dst = substr($src, $off, $len)` directly into $dst when safe */
+            if (mark_sp == 0 && op->op_next && op->op_next->op_type == OP_PADSV_STORE
+                && !(op->op_next->op_private & OPpLVAL_INTRO)
+                && fe_find_bmap(fe, op->op_next) < 0) {
+                OP *st_op = op->op_next;
+                I32 v_idx = fe_find_var(fe, st_op->op_targ);
+                if (v_idx >= 0 && fe->fn->vars[v_idx].loop_type == JT_SV
+                    && !(fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL)
+                    && cur_vals[v_idx] >= 0) {
+                    res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_SUBSTR, JT_SV,
+                                         stk[sp - argc].val_id, off_id);
+                    if (res_id < 0) return FALSE;
+                    fe->fn->insns[res_id].op3     = len_id;
+                    fe->fn->insns[res_id].imm_u8  = 2;
+                    fe->fn->insns[res_id].imm_ptr = (fe->fn->vars[v_idx].flags & JIT_VAR_EXTERNAL_SV)
+                                                    ? (void *)fe->fn->vars[v_idx].ext_sv : NULL;
+                    fe->fn->insns[res_id].imm_u32 = (fe->fn->vars[v_idx].flags & JIT_VAR_EXTERNAL_SV)
+                                                    ? 0 : (U32)fe->fn->vars[v_idx].padix;
+                    fe->fn->insns[res_id].snap_id = snap_id;
+                    sp -= argc;
+                    if ((st_op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                        stk[sp].val_id      = cur_vals[v_idx];
+                        stk[sp].type        = JT_SV;
+                        stk[sp].is_pad_lval = FALSE;
+                        stk[sp].is_sv_lval  = FALSE;
+                        stk[sp].padix       = 0;
+                        sp++;
+                    }
+                    op = st_op->op_next;
+                    break;
+                }
+            }
             res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_SUBSTR, JT_SV,
                                  stk[sp - argc].val_id, off_id);
             if (res_id < 0) return FALSE;

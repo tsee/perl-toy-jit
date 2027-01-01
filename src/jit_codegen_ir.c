@@ -849,6 +849,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
                 || op == JIR_SV_STORE_SV || op == JIR_SV_APPEND_SV
                 || op == JIR_SV_MULTICONCAT || op == JIR_SV_SET_UNDEF
+                || (op == JIR_SV_SUBSTR && fn.insns[iu].imm_u8 == 2)
                 || op == JIR_AV_STORE_SV
                 || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN) {

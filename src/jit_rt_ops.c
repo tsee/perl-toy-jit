@@ -422,8 +422,10 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
         SvPADSTALE_off(dst);
     }
     if (dst != src) {
-        if ((SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+        if (SvTYPE(dst) >= SVt_PV
+            && !(SvFLAGS(dst) & (SVf_IsCOW | SVf_OOK))
             && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK
+            && SvPVX(dst) != NULL
             && SvCUR(src) < SvLEN(dst)) {
             STRLEN slen = SvCUR(src);
             char *dpv = SvPVX(dst);
@@ -480,6 +482,15 @@ jit_sv_clear_padlocal(pTHX_ SV *sv)
     if (!sv || SvREFCNT(sv) > 1) {
         return;
     }
+    if (!SvROK(sv) && !SvMAGICAL(sv) && !SvOBJECT(sv)
+        && !SvREADONLY(sv) && !(SvFLAGS(sv) & SVf_PROTECT)
+        && SvTYPE(sv) <= SVt_PVMG
+        && !SvIsCOW(sv) && !SvOOK(sv)
+        && (SvTYPE(sv) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096)) {
+        SvOK_off(sv);
+        SvPADSTALE_on(sv);
+        return;
+    }
     if (SvOK(sv) || SvROK(sv)) {
         sv_set_undef(sv);
     }
@@ -497,16 +508,23 @@ jit_sv_append_sv(pTHX_ SV *dst, SV *src)
         return FALSE;
     }
     if (dst != src
-        && (SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+        && (SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW | SVf_OOK)) == SVf_POK
         && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK) {
         STRLEN dcur = SvCUR(dst);
         STRLEN scur = SvCUR(src);
         if (dcur + scur < SvLEN(dst)) {
             char *dpv = SvPVX(dst);
-            memcpy(dpv + dcur, SvPVX_const(src), scur);
-            dcur += scur;
-            SvCUR_set(dst, dcur);
-            dpv[dcur] = '\0';
+            if (scur == 1) {
+                dpv[dcur]     = SvPVX_const(src)[0];
+                dpv[dcur + 1] = '\0';
+                SvCUR_set(dst, dcur + 1);
+            }
+            else if (scur > 0) {
+                memcpy(dpv + dcur, SvPVX_const(src), scur);
+                dcur += scur;
+                SvCUR_set(dst, dcur);
+                dpv[dcur] = '\0';
+            }
             SvPOK_only(dst);
             return TRUE;
         }
@@ -701,9 +719,14 @@ jit_sv_substr(pTHX_ SV *src, IV off, IV len, bool has_len, SV *targ, SV **out_sv
         IV end = slen + len;
         take = (end <= start) ? 0 : (end - start);
     }
-    if ((SvFLAGS(targ) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+    if (SvTYPE(targ) >= SVt_PV
+        && !(SvFLAGS(targ) & (SVf_IsCOW | SVf_OOK))
+        && SvPVX(targ) != NULL
         && (STRLEN)take < SvLEN(targ)) {
         char *dpv = SvPVX(targ);
+        if (SvPADMY(targ) && !SvPADTMP(targ)) {
+            SvPADSTALE_off(targ);
+        }
         if (take == 1) {
             dpv[0] = pv[start];
             dpv[1] = '\0';
