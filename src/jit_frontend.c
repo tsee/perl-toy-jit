@@ -1951,7 +1951,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     else {
                         I32 kv = fe_find_var(fe, st->idx_padix);
                         U32 dk_u32;
-                        if (kv < 0 || cur_vals[kv] < 0) return FALSE;
+                        if (kv < 0 || cur_vals[kv] < 0
+                            || fe->fn->insns[cur_vals[kv]].type != JT_SV) return FALSE;
                         if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                             dk_u32 = JIT_DYN_KEY_RUNTIME;
                         }
@@ -2027,7 +2028,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 else {
                     I32 kv = fe_find_var(fe, st->idx_padix);
                     U32 dk_u32;
-                    if (kv < 0 || cur_vals[kv] < 0) return FALSE;
+                    if (kv < 0 || cur_vals[kv] < 0
+                        || fe->fn->insns[cur_vals[kv]].type != JT_SV) return FALSE;
                     if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                         dk_u32 = JIT_DYN_KEY_RUNTIME;
                     }
@@ -2090,7 +2092,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 else {
                     I32 kv = fe_find_var(fe, st->idx_padix);
                     U32 dk_u32;
-                    if (kv < 0 || cur_vals[kv] < 0) return FALSE;
+                    if (kv < 0 || cur_vals[kv] < 0
+                        || fe->fn->insns[cur_vals[kv]].type != JT_SV) return FALSE;
                     if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                         dk_u32 = JIT_DYN_KEY_RUNTIME;
                     }
@@ -2170,7 +2173,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         JitIrOp st_op = (rhs_t == JT_F64) ? JIR_HV_STORE_DYN_NV
                                       : ((rhs_t == JT_SV) ? JIR_HV_STORE_DYN_SV
                                                           : JIR_HV_STORE_DYN_IV);
-                        if (kv < 0 || cur_vals[kv] < 0) return FALSE;
+                        if (kv < 0 || cur_vals[kv] < 0
+                            || fe->fn->insns[cur_vals[kv]].type != JT_SV) return FALSE;
                         if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                             dk_u32 = JIT_DYN_KEY_RUNTIME;
                         }

@@ -52,8 +52,11 @@ typedef struct {
     ir_ref  out_end;
     ir_ref  out_branch_end[2];
     ir_ref  out_vars[JIT_SUB_MAX_VARS];
-    bool    has_in_bool;
-    U8      in_bool_val;
+    ir_ref  out_val;
+    ir_ref  out_branch_val[2];
+    JitType in_val_type;
+    JitType infer_out_type;
+    JitType infer_branch_type[2];
     bool    is_reachable;
 } SubBlock;
 
@@ -78,7 +81,6 @@ typedef struct {
     OP      *entry_op;
     OP      *body_start;
     JitType  ret_type;
-    bool     wants_f64;
 
     SubVar   vars[JIT_SUB_MAX_VARS];
     U16      num_vars;
@@ -333,8 +335,23 @@ static bool
 sub_parse_prologue(pTHX_ SubCtx *sc, OP *entry_op, CV *cv)
 {
     U8 i;
+    OP *first;
     sc->cv       = cv;
     sc->entry_op = entry_op;
+
+    /* Ensure entry_op is the very first executing op of cv (P0-12). */
+    first = CvSTART(cv);
+    while (first && (first->op_type == OP_NEXTSTATE || first->op_type == OP_NULL)) {
+        if (first->op_type == OP_NEXTSTATE
+            && (CopHINTS_get((const COP *)first) & (HINT_BYTES | HINT_LOCALE))) {
+            return FALSE;
+        }
+        first = first->op_next;
+    }
+    if (first != entry_op) {
+        return FALSE;
+    }
+
     if (entry_op->op_type == OP_MULTIPARAM) {
         struct op_multiparam_aux *aux =
             (struct op_multiparam_aux *)cUNOP_AUXx(entry_op)->op_aux;
@@ -426,7 +443,6 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
                 || !sub_const_info(aTHX_ op, &ct, NULL, NULL, NULL)) {
                 return FALSE;
             }
-            if (ct == JT_F64) sc->wants_f64 = TRUE;
             break;
         }
         case OP_PADSV: {
@@ -480,7 +496,6 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
         case OP_I_ADD: case OP_I_SUBTRACT: case OP_I_MULTIPLY:
         case OP_I_DIVIDE: case OP_I_MODULO:
             if (op->op_private & OPpTARGET_MY) return FALSE;
-            if (t == OP_DIVIDE) sc->wants_f64 = TRUE;
             break;
         case OP_NEGATE:
         case OP_I_NEGATE:
@@ -522,7 +537,6 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             if (rhs->op_type == OP_CONST) {
                 JitType ct = JT_VOID;
                 if (!sub_const_info(aTHX_ rhs, &ct, NULL, NULL, NULL)) return FALSE;
-                if (ct == JT_F64) sc->wants_f64 = TRUE;
             }
             else if (rhs->op_type == OP_PADSV) {
                 if ((rhs->op_flags & OPf_MOD)
@@ -716,6 +730,37 @@ sub_build_cfg_and_rpo(SubCtx *sc, U16 *rpo_rev, U16 *out_rpo_cnt)
 }
 
 static bool
+sub_op_is_bool_consumer(const OP *op)
+{
+    if (!op) return FALSE;
+    return op->op_type == OP_AND || op->op_type == OP_OR
+           || op->op_type == OP_COND_EXPR || op->op_type == OP_NOT;
+}
+
+static bool
+sub_op_clears_stack(const OP *op)
+{
+    if (!op) return FALSE;
+    return op->op_type == OP_NEXTSTATE || op->op_type == OP_UNSTACK
+           || op->op_type == OP_ENTER || op->op_type == OP_LEAVE;
+}
+
+static JitType
+sub_merge_val_types(JitType a, JitType b, bool bool_ctx)
+{
+    if (a == JT_VOID) return b;
+    if (b == JT_VOID) return a;
+    if (bool_ctx) return JT_BOOL;
+    if (a == b) return a;
+    if ((a == JT_I64 && b == JT_F64) || (a == JT_F64 && b == JT_I64)) return JT_F64;
+    if ((a == JT_SV && (b == JT_I64 || b == JT_F64))
+        || (b == JT_SV && (a == JT_I64 || a == JT_F64))) {
+        return (a == JT_SV) ? b : a;
+    }
+    return JT_VOID;
+}
+
+static bool
 sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
 {
     AV *args_av = GvAV(PL_defgv);
@@ -741,7 +786,6 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
         }
         else if ((SvFLAGS(arg) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
             sc->vars[i].type = JT_F64;
-            sc->wants_f64 = TRUE;
         }
         else {
             sc->vars[i].type = JT_SV;
@@ -750,27 +794,93 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
 
     sc->ret_type = JT_VOID;
 
-    for (iter = 0; iter < 6 && changed; iter++) {
+    for (iter = 0; iter < 8 && changed; iter++) {
         I32 r_i;
         changed = FALSE;
 
         for (r_i = (I32)rpo_cnt - 1; r_i >= 0; r_i--) {
             U16 bb = rpo_rev[r_i];
-            OP *start = sc->blocks[bb].leader_op;
+            SubBlock *blk = &sc->blocks[bb];
+            OP *start = blk->leader_op;
             OP *op;
             JitType tstk[JIT_SUB_MAX_STACK];
             I32 lval_v[JIT_SUB_MAX_STACK];
             int tsp = 0;
+            bool terminated = FALSE;
+
+            blk->in_val_type = JT_VOID;
+            if (bb != 0 && !sub_op_clears_stack(start)) {
+                U16 p_i;
+                bool bool_ctx = sub_op_is_bool_consumer(start);
+                bool any_val = FALSE, any_void = FALSE;
+                JitType merged = JT_VOID;
+                for (p_i = 0; p_i < blk->num_preds; p_i++) {
+                    const SubBlock *pb = &sc->blocks[blk->preds[p_i]];
+                    U8 k;
+                    if (!pb->is_reachable) continue;
+                    if (pb->num_succs == 1 && pb->succ[0] == bb) {
+                        if (pb->infer_out_type == JT_VOID) any_void = TRUE;
+                        else {
+                            any_val = TRUE;
+                            merged = sub_merge_val_types(merged, pb->infer_out_type, bool_ctx);
+                        }
+                    }
+                    else if (pb->num_succs == 2) {
+                        for (k = 0; k < 2; k++) {
+                            if (pb->succ[k] != bb) continue;
+                            if (pb->infer_branch_type[k] == JT_VOID) any_void = TRUE;
+                            else {
+                                any_val = TRUE;
+                                merged = sub_merge_val_types(merged, pb->infer_branch_type[k], bool_ctx);
+                            }
+                        }
+                    }
+                }
+                if (any_val && !any_void && merged != JT_VOID) {
+                    blk->in_val_type = merged;
+                    tstk[0]   = merged;
+                    lval_v[0] = -1;
+                    tsp = 1;
+                }
+            }
 
             for (op = start; op != NULL; op = op->op_next) {
                 OPCODE t;
-                if (op != start && sub_find_block(sc, op) >= 0) break;
+                if (op != start && sub_find_block(sc, op) >= 0) {
+                    JitType ot = (tsp == 1) ? tstk[0] : JT_VOID;
+                    if (blk->infer_out_type != ot) {
+                        blk->infer_out_type = ot;
+                        changed = TRUE;
+                    }
+                    terminated = TRUE;
+                    break;
+                }
                 t = op->op_type;
                 switch (t) {
                 case OP_NEXTSTATE: case OP_UNSTACK: case OP_ENTER: case OP_LEAVE:
-                case OP_AND: case OP_OR: case OP_COND_EXPR:
                     tsp = 0;
                     break;
+                case OP_AND: case OP_OR: case OP_COND_EXPR: {
+                    JitType b0 = JT_VOID, b1 = JT_VOID;
+                    if (tsp == 1 && (op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                        if (t == OP_AND) {
+                            OP *nxt = op->op_next;
+                            b1 = sub_op_is_bool_consumer(nxt) ? JT_BOOL : tstk[0];
+                        }
+                        else if (t == OP_OR) {
+                            OP *nxt = op->op_next;
+                            b0 = sub_op_is_bool_consumer(nxt) ? JT_BOOL : tstk[0];
+                        }
+                    }
+                    if (blk->infer_branch_type[0] != b0 || blk->infer_branch_type[1] != b1) {
+                        blk->infer_branch_type[0] = b0;
+                        blk->infer_branch_type[1] = b1;
+                        changed = TRUE;
+                    }
+                    tsp = 0;
+                    terminated = TRUE;
+                    break;
+                }
                 case OP_CONST: {
                     JitType ct = JT_I64;
                     if (tsp < JIT_SUB_MAX_STACK
@@ -810,7 +920,7 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                         bool is_i_op = (t == OP_I_ADD || t == OP_I_SUBTRACT
                                         || t == OP_I_MULTIPLY || t == OP_I_DIVIDE
                                         || t == OP_I_MODULO);
-                        if (!is_i_op && (t == OP_DIVIDE || lt == JT_F64 || rt == JT_F64 || sc->wants_f64)) {
+                        if (!is_i_op && (t == OP_DIVIDE || lt == JT_F64 || rt == JT_F64)) {
                             res_t = JT_F64;
                         }
                         else {
@@ -834,7 +944,7 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                 case OP_NEGATE:
                 case OP_I_NEGATE:
                     if (tsp >= 1) {
-                        JitType res_t = (t == OP_NEGATE && (tstk[tsp - 1] == JT_F64 || sc->wants_f64))
+                        JitType res_t = (t == OP_NEGATE && tstk[tsp - 1] == JT_F64)
                                         ? JT_F64 : JT_I64;
                         tstk[tsp - 1] = res_t;
                         lval_v[tsp - 1] = -1;
@@ -920,8 +1030,7 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                     break;
                 case OP_ENTERSUB:
                     if (tsp >= sc->argc) {
-                        JitType rt = (sc->ret_type != JT_VOID)
-                                     ? sc->ret_type : (sc->wants_f64 ? JT_F64 : JT_I64);
+                        JitType rt = (sc->ret_type != JT_VOID) ? sc->ret_type : JT_I64;
                         tsp -= sc->argc;
                         tstk[tsp] = rt;
                         lval_v[tsp] = -1;
@@ -946,12 +1055,12 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                             }
                         }
                     }
+                    terminated = TRUE;
                     break;
                 default:
                     break;
                 }
-                if (t == OP_AND || t == OP_OR || t == OP_COND_EXPR
-                    || t == OP_RETURN || t == OP_LEAVESUB) {
+                if (terminated) {
                     break;
                 }
             }
@@ -974,14 +1083,27 @@ sub_jit_to_ir_type(JitType t)
 {
     if (t == JT_I64) return IR_I64;
     if (t == JT_F64) return IR_DOUBLE;
+    if (t == JT_BOOL) return IR_BOOL;
     return IR_ADDR;
+}
+
+static ir_ref
+sub_emit_i64_to_f64_exact(ir_ctx *ctx, ir_ref iv)
+{
+    ir_ref too_big = ir_OR_B(ir_GT(iv, ir_CONST_I64(9007199254740992LL)),
+                             ir_LT(iv, ir_CONST_I64(-9007199254740992LL)));
+    ir_ref if_big = ir_IF(too_big);
+    ir_IF_TRUE_cold(if_big);
+    ir_RETURN(ir_CONST_BOOL(0));
+    ir_IF_FALSE(if_big);
+    return ir_INT2FP(IR_DOUBLE, iv);
 }
 
 static ir_ref
 sub_emit_unbox_iv(ir_ctx *ctx, ir_ref sv)
 {
     ir_ref f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
-    ir_ref if_bad = ir_IF(ir_NE(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
+    ir_ref if_bad = ir_IF(ir_NE(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_NOK)),
                                 ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
     ir_IF_TRUE_cold(if_bad);
     ir_RETURN(ir_CONST_BOOL(0));
@@ -1007,10 +1129,12 @@ sub_emit_unbox_nv(ir_ctx *ctx, ir_ref sv)
     {
         ir_ref if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
                                    ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
+        ir_ref iv;
         ir_IF_TRUE(if_iv);
-        vals[1] = ir_INT2FP(IR_DOUBLE, ir_LOAD_I64(ir_ADD_OFFSET(
+        iv = ir_LOAD_I64(ir_ADD_OFFSET(
             ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-            (intptr_t)JIT_OFF_XPVIV_IV)));
+            (intptr_t)JIT_OFF_XPVIV_IV));
+        vals[1] = sub_emit_i64_to_f64_exact(ctx, iv);
         ends[1] = ir_END();
         ir_IF_FALSE_cold(if_iv);
         ir_RETURN(ir_CONST_BOOL(0));
@@ -1036,7 +1160,8 @@ sub_emit_sv_truthy(ir_ctx *ctx, ir_ref thx_ref, ir_ref sv)
 
     f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
 
-    if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
+    /* Exclude SVf_POK/SVf_NOK on IV fast path so dualvars use PV truthiness (P0-9). */
+    if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK | SVf_NOK)),
                         ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
     ir_IF_TRUE(if_iv);
     ok_vals[1] = ir_NE(ir_LOAD_I64(ir_ADD_OFFSET(
@@ -1045,7 +1170,7 @@ sub_emit_sv_truthy(ir_ctx *ctx, ir_ref thx_ref, ir_ref sv)
     ok_ends[1] = ir_END();
     ir_IF_FALSE(if_iv);
 
-    if_nv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_NV_MASK)),
+    if_nv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_NV_MASK | SVf_POK | SVf_IOK)),
                         ir_CONST_U32(JIT_SV_READ_NV_EXPECT)));
     ir_IF_TRUE(if_nv);
     ok_vals[2] = ir_NE(ir_LOAD_D(ir_ADD_OFFSET(
@@ -1401,43 +1526,68 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
             }
         }
         else {
-            ir_ref pred_ends[JIT_SUB_MAX_PREDS];
+            ir_ref pred_ends[JIT_SUB_MAX_PREDS * 2];
+            ir_ref pred_vals[JIT_SUB_MAX_PREDS * 2];
+            U16    pred_blks[JIT_SUB_MAX_PREDS * 2];
             U16 n_in = 0;
             U16 p_i;
+            bool all_have_val = (bb->in_val_type != JT_VOID);
             for (p_i = 0; p_i < bb->num_preds; p_i++) {
                 U16 pid = bb->preds[p_i];
                 const SubBlock *pb = &sc->blocks[pid];
-                ir_ref pe = IR_UNUSED;
                 if (pb->num_succs == 1 && pb->succ[0] == b_idx) {
-                    pe = pb->out_end;
+                    if (pb->out_end != IR_UNUSED && n_in < JIT_SUB_MAX_PREDS * 2) {
+                        pred_ends[n_in] = pb->out_end;
+                        pred_vals[n_in] = pb->out_val;
+                        pred_blks[n_in] = pid;
+                        if (pb->out_val == IR_UNUSED) all_have_val = FALSE;
+                        n_in++;
+                    }
                 }
                 else if (pb->num_succs == 2) {
-                    if (pb->succ[0] == b_idx) pe = pb->out_branch_end[0];
-                    else if (pb->succ[1] == b_idx) pe = pb->out_branch_end[1];
-                }
-                if (pe != IR_UNUSED) {
-                    pred_ends[n_in++] = pe;
+                    U8 k;
+                    for (k = 0; k < 2; k++) {
+                        if (pb->succ[k] == b_idx && pb->out_branch_end[k] != IR_UNUSED
+                            && n_in < JIT_SUB_MAX_PREDS * 2) {
+                            pred_ends[n_in] = pb->out_branch_end[k];
+                            pred_vals[n_in] = pb->out_branch_val[k];
+                            pred_blks[n_in] = pid;
+                            if (pb->out_branch_val[k] == IR_UNUSED) all_have_val = FALSE;
+                            n_in++;
+                        }
+                    }
                 }
             }
             if (n_in == 0) {
                 ir_free(ctx);
                 return NULL;
             }
+            if (bb->in_val_type != JT_VOID && !all_have_val) {
+                ir_free(ctx);
+                return NULL;
+            }
             if (n_in == 1) {
-                U16 pid = bb->preds[0];
+                U16 pid = pred_blks[0];
                 ir_BEGIN(pred_ends[0]);
                 for (v = 0; v < sc->num_vars; v++) {
                     cur_vars[v] = sc->blocks[pid].out_vars[v];
+                }
+                if (bb->in_val_type != JT_VOID) {
+                    stk[0].ref      = pred_vals[0];
+                    stk[0].type     = bb->in_val_type;
+                    stk[0].is_lval  = FALSE;
+                    stk[0].lval_var = -1;
+                    sp = 1;
                 }
             }
             else {
                 ir_MERGE_N(n_in, pred_ends);
                 for (v = 0; v < sc->num_vars; v++) {
-                    ir_ref phi_in[JIT_SUB_MAX_PREDS];
+                    ir_ref phi_in[JIT_SUB_MAX_PREDS * 2];
                     bool all_def = TRUE;
                     bool same = TRUE;
-                    for (p_i = 0; p_i < bb->num_preds; p_i++) {
-                        ir_ref pv = sc->blocks[bb->preds[p_i]].out_vars[v];
+                    for (p_i = 0; p_i < n_in; p_i++) {
+                        ir_ref pv = sc->blocks[pred_blks[p_i]].out_vars[v];
                         if (pv == IR_UNUSED) {
                             all_def = FALSE;
                             break;
@@ -1450,20 +1600,68 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                             : ir_PHI_N(sub_jit_to_ir_type(sc->vars[v].type), n_in, phi_in);
                     }
                 }
+                if (bb->in_val_type != JT_VOID) {
+                    bool same = TRUE;
+                    for (p_i = 1; p_i < n_in; p_i++) {
+                        if (pred_vals[p_i] != pred_vals[0]) { same = FALSE; break; }
+                    }
+                    stk[0].ref = same ? pred_vals[0]
+                        : ir_PHI_N(sub_jit_to_ir_type(bb->in_val_type), n_in, pred_vals);
+                    stk[0].type     = bb->in_val_type;
+                    stk[0].is_lval  = FALSE;
+                    stk[0].lval_var = -1;
+                    sp = 1;
+                }
             }
-        }
-
-        if (bb->has_in_bool) {
-            stk[sp].ref      = ir_CONST_BOOL(bb->in_bool_val ? 1 : 0);
-            stk[sp].type     = JT_BOOL;
-            stk[sp].is_lval  = FALSE;
-            stk[sp].lval_var = -1;
-            sp++;
         }
 
         for (op = bb->leader_op; op != NULL; op = op->op_next) {
             OPCODE t;
             if (op != bb->leader_op && sub_find_block(sc, op) >= 0) {
+                I32 tgt_b = sub_find_block(sc, op);
+                JitType tgt_t = (tgt_b >= 0) ? sc->blocks[tgt_b].in_val_type : JT_VOID;
+                if (mark_sp != 0) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                if (tgt_t != JT_VOID) {
+                    ir_ref ov;
+                    JitType ot;
+                    if (sp != 1) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    ov = stk[0].ref;
+                    ot = stk[0].type;
+                    if (tgt_t == JT_BOOL) {
+                        if (ot == JT_BOOL)     ;
+                        else if (ot == JT_I64) ov = ir_NE(ov, ir_CONST_I64(0));
+                        else if (ot == JT_F64) ov = ir_NE(ov, ir_CONST_DOUBLE(0.0));
+                        else if (ot == JT_SV)  ov = sub_emit_sv_truthy(ctx, thx_ref, ov);
+                        else { ir_free(ctx); return NULL; }
+                    }
+                    else if (tgt_t == JT_I64 && ot == JT_SV) {
+                        ov = sub_emit_unbox_iv(ctx, ov);
+                    }
+                    else if (tgt_t == JT_F64 && ot == JT_SV) {
+                        ov = sub_emit_unbox_nv(ctx, ov);
+                    }
+                    else if (tgt_t == JT_F64 && ot == JT_I64) {
+                        ov = sub_emit_i64_to_f64_exact(ctx, ov);
+                    }
+                    else if (ot != tgt_t) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    bb->out_val = ov;
+                }
+                else {
+                    if (sp != 0 && !sub_op_clears_stack(op)) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    bb->out_val = IR_UNUSED;
+                }
                 bb->out_end = ir_END();
                 terminated = TRUE;
                 break;
@@ -1532,7 +1730,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     rt = JT_F64;
                 }
                 else if (dt == JT_F64 && rt == JT_I64) {
-                    rv = ir_INT2FP(IR_DOUBLE, rv);
+                    rv = sub_emit_i64_to_f64_exact(ctx, rv);
                     rt = JT_F64;
                 }
                 if (rt != dt) {
@@ -1570,7 +1768,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 dt = sc->vars[lv].type;
                 if (dt == JT_I64 && rt == JT_SV)      { rv = sub_emit_unbox_iv(ctx, rv); rt = JT_I64; }
                 else if (dt == JT_F64 && rt == JT_SV) { rv = sub_emit_unbox_nv(ctx, rv); rt = JT_F64; }
-                else if (dt == JT_F64 && rt == JT_I64){ rv = ir_INT2FP(IR_DOUBLE, rv);   rt = JT_F64; }
+                else if (dt == JT_F64 && rt == JT_I64){ rv = sub_emit_i64_to_f64_exact(ctx, rv); rt = JT_F64; }
                 if (rt != dt) {
                     ir_free(ctx);
                     return NULL;
@@ -1801,9 +1999,8 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 v_r = stk[sp - 1].ref;
                 vt  = stk[sp - 1].type;
                 if (vt == JT_SV) {
-                    v_r = (t == OP_NEGATE && sc->wants_f64)
-                          ? sub_emit_unbox_nv(ctx, v_r) : sub_emit_unbox_iv(ctx, v_r);
-                    vt  = (t == OP_NEGATE && sc->wants_f64) ? JT_F64 : JT_I64;
+                    v_r = sub_emit_unbox_iv(ctx, v_r);
+                    vt  = JT_I64;
                 }
                 if (vt == JT_F64) {
                     stk[sp - 1].ref = ir_NEG_D(v_r);
@@ -1839,8 +2036,8 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 if (!is_i_op && (lt == JT_F64 || rt == JT_F64)) {
                     if (lt == JT_SV)  { lv = sub_emit_unbox_nv(ctx, lv); lt = JT_F64; }
                     if (rt == JT_SV)  { rv = sub_emit_unbox_nv(ctx, rv); rt = JT_F64; }
-                    if (lt == JT_I64) { lv = ir_INT2FP(IR_DOUBLE, lv);   lt = JT_F64; }
-                    if (rt == JT_I64) { rv = ir_INT2FP(IR_DOUBLE, rv);   rt = JT_F64; }
+                    if (lt == JT_I64) { lv = sub_emit_i64_to_f64_exact(ctx, lv); lt = JT_F64; }
+                    if (rt == JT_I64) { rv = sub_emit_i64_to_f64_exact(ctx, rv); rt = JT_F64; }
                     if (lt != JT_F64 || rt != JT_F64) { ir_free(ctx); return NULL; }
                     cres = sub_emit_cmp_f64(ctx, t, lv, rv);
                 }
@@ -2081,7 +2278,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     ir_ref av = as->ref;
                     if (pt == JT_I64 && as->type == JT_SV)      av = sub_emit_unbox_iv(ctx, av);
                     else if (pt == JT_F64 && as->type == JT_SV) av = sub_emit_unbox_nv(ctx, av);
-                    else if (pt == JT_F64 && as->type == JT_I64) av = ir_INT2FP(IR_DOUBLE, av);
+                    else if (pt == JT_F64 && as->type == JT_I64) av = sub_emit_i64_to_f64_exact(ctx, av);
                     else if (as->type != pt) { ir_free(ctx); return NULL; }
                     call_args[na++] = av;
                 }
@@ -2121,7 +2318,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 rt    = stk[sp - 1].type;
                 if (sc->ret_type == JT_I64 && rt == JT_SV)      ret_v = sub_emit_unbox_iv(ctx, ret_v);
                 else if (sc->ret_type == JT_F64 && rt == JT_SV) ret_v = sub_emit_unbox_nv(ctx, ret_v);
-                else if (sc->ret_type == JT_F64 && rt == JT_I64) ret_v = ir_INT2FP(IR_DOUBLE, ret_v);
+                else if (sc->ret_type == JT_F64 && rt == JT_I64) ret_v = sub_emit_i64_to_f64_exact(ctx, ret_v);
                 else if (rt != sc->ret_type) { ir_free(ctx); return NULL; }
                 ir_STORE(out_ret_ref, ret_v);
                 ir_RETURN(ir_CONST_BOOL(1));
@@ -2132,37 +2329,78 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
             case OP_AND:
             case OP_OR:
             case OP_COND_EXPR: {
-                ir_ref bv, if_n;
+                ir_ref bv, if_n, lhs_ref;
+                JitType lhs_t;
                 OP *nxt = op->op_next;
                 I32 b_nxt = nxt ? sub_find_block(sc, nxt) : -1;
                 if (sp != 1 || mark_sp != 0 || bb->num_succs != 2) {
                     ir_free(ctx);
                     return NULL;
                 }
-                if (stk[0].type == JT_BOOL)     bv = stk[0].ref;
-                else if (stk[0].type == JT_I64) bv = ir_NE(stk[0].ref, ir_CONST_I64(0));
-                else if (stk[0].type == JT_F64) bv = ir_NE(stk[0].ref, ir_CONST_DOUBLE(0.0));
-                else if (stk[0].type == JT_SV)  bv = sub_emit_sv_truthy(ctx, thx_ref, stk[0].ref);
+                lhs_ref = stk[0].ref;
+                lhs_t   = stk[0].type;
+                if (lhs_t == JT_BOOL)     bv = lhs_ref;
+                else if (lhs_t == JT_I64) bv = ir_NE(lhs_ref, ir_CONST_I64(0));
+                else if (lhs_t == JT_F64) bv = ir_NE(lhs_ref, ir_CONST_DOUBLE(0.0));
+                else if (lhs_t == JT_SV)  bv = sub_emit_sv_truthy(ctx, thx_ref, lhs_ref);
                 else { ir_free(ctx); return NULL; }
                 sp = 0;
 
-                if ((t == OP_AND || t == OP_OR) && b_nxt >= 0 && nxt
-                    && (nxt->op_type == OP_AND || nxt->op_type == OP_OR
-                        || nxt->op_type == OP_COND_EXPR || nxt->op_type == OP_NOT)) {
-                    U8 bval_out = (t == OP_OR) ? 1 : 0;
-                    if (sc->blocks[b_nxt].has_in_bool
-                        && sc->blocks[b_nxt].in_bool_val != bval_out) {
-                        ir_free(ctx);
-                        return NULL;
-                    }
-                    sc->blocks[b_nxt].has_in_bool = TRUE;
-                    sc->blocks[b_nxt].in_bool_val = bval_out;
-                }
+                bb->out_branch_val[0] = IR_UNUSED;
+                bb->out_branch_val[1] = IR_UNUSED;
 
                 if_n = ir_IF(bv);
                 ir_IF_TRUE(if_n);
+                if (t == OP_OR && b_nxt >= 0 && sc->blocks[b_nxt].in_val_type != JT_VOID) {
+                    JitType tgt_t = sc->blocks[b_nxt].in_val_type;
+                    ir_ref sv_out;
+                    if (tgt_t == JT_BOOL) {
+                        sv_out = ir_CONST_BOOL(1);
+                    }
+                    else if (tgt_t == JT_I64 && lhs_t == JT_SV) {
+                        sv_out = sub_emit_unbox_iv(ctx, lhs_ref);
+                    }
+                    else if (tgt_t == JT_F64 && lhs_t == JT_SV) {
+                        sv_out = sub_emit_unbox_nv(ctx, lhs_ref);
+                    }
+                    else if (tgt_t == JT_F64 && lhs_t == JT_I64) {
+                        sv_out = sub_emit_i64_to_f64_exact(ctx, lhs_ref);
+                    }
+                    else if (lhs_t == tgt_t) {
+                        sv_out = lhs_ref;
+                    }
+                    else {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    bb->out_branch_val[0] = sv_out;
+                }
                 bb->out_branch_end[0] = ir_END();
                 ir_IF_FALSE(if_n);
+                if (t == OP_AND && b_nxt >= 0 && sc->blocks[b_nxt].in_val_type != JT_VOID) {
+                    JitType tgt_t = sc->blocks[b_nxt].in_val_type;
+                    ir_ref sv_out;
+                    if (tgt_t == JT_BOOL) {
+                        sv_out = ir_CONST_BOOL(0);
+                    }
+                    else if (tgt_t == JT_I64 && lhs_t == JT_SV) {
+                        sv_out = sub_emit_unbox_iv(ctx, lhs_ref);
+                    }
+                    else if (tgt_t == JT_F64 && lhs_t == JT_SV) {
+                        sv_out = sub_emit_unbox_nv(ctx, lhs_ref);
+                    }
+                    else if (tgt_t == JT_F64 && lhs_t == JT_I64) {
+                        sv_out = sub_emit_i64_to_f64_exact(ctx, lhs_ref);
+                    }
+                    else if (lhs_t == tgt_t) {
+                        sv_out = lhs_ref;
+                    }
+                    else {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    bb->out_branch_val[1] = sv_out;
+                }
                 bb->out_branch_end[1] = ir_END();
                 terminated = TRUE;
                 break;
@@ -2226,6 +2464,7 @@ sub_compile_wrapper(pTHX_ const SubCtx *sc, JitRegion *reg, void *inner_fn)
     perldb   = ir_LOAD_U32(JIT_SUB_PL_ADDR(thx_ref, perldb));
     dis_thr  = ir_LOAD_U32(ir_CONST_ADDR(jit_runtime_disabled_threads_addr()));
     cond_raw = ir_OR_U32(perldb, dis_thr);
+    cond_raw = ir_OR_U32(cond_raw, ir_BITCAST_U32(ir_LOAD_I32(JIT_SUB_PL_ADDR(thx_ref, sig_pending))));
 #ifndef NO_TAINT_SUPPORT
     cond_raw = ir_OR_U32(cond_raw, ir_ZEXT_U32(ir_LOAD_U8(JIT_SUB_PL_ADDR(thx_ref, tainting))));
 #endif
@@ -2295,12 +2534,24 @@ sub_compile_wrapper(pTHX_ const SubCtx *sc, JitRegion *reg, void *inner_fn)
     ok    = ir_CALL_N(IR_BOOL, ir_CONST_ADDR(inner_fn), na, call_args);
     if_ok = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
     ir_IF_TRUE_cold(if_ok);
+    {
+        /* Do not charge pending signals against deopt_count (P2-3). */
+        ir_ref sig_now = ir_LOAD_I32(JIT_SUB_PL_ADDR(thx_ref, sig_pending));
+        ir_ref if_sig  = ir_IF(ir_NE(sig_now, ir_CONST_I32(0)));
+        ir_IF_TRUE_cold(if_sig);
 #ifdef MULTIPLICITY
-    bail_op = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), thx_ref, ir_CONST_ADDR(reg));
+        ir_RETURN(ir_CALL_1(IR_ADDR, ir_CONST_ADDR(reg->orig_ppaddr), thx_ref));
 #else
-    bail_op = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), ir_CONST_ADDR(reg));
+        ir_RETURN(ir_CALL(IR_ADDR, ir_CONST_ADDR(reg->orig_ppaddr)));
 #endif
-    ir_RETURN(bail_op);
+        ir_IF_FALSE(if_sig);
+#ifdef MULTIPLICITY
+        bail_op = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), thx_ref, ir_CONST_ADDR(reg));
+#else
+        bail_op = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(jit_entry_bailout), ir_CONST_ADDR(reg));
+#endif
+        ir_RETURN(bail_op);
+    }
     ir_IF_FALSE(if_ok);
 
     if (sc->ret_type == JT_I64) {

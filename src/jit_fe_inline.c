@@ -709,6 +709,7 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
         memcpy(cg.pkg_name, pname, plen);
         cg.pkg_name[plen] = '\0';
         cg.pkg_len   = plen;
+        cg.pkg_utf8  = HvNAMEUTF8(stash) ? 1 : 0;
         cg.pkg_gen   = meta->pkg_gen;
         cg.cache_gen = meta->cache_gen;
         cg.sub_gen   = PL_sub_generation;

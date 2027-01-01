@@ -1505,7 +1505,7 @@ jit_check_method_gen(pTHX_ const JitCallGuard *cg)
     if (!cg || !cg->stash || cg->pkg_len == 0) {
         return FALSE;
     }
-    cur = gv_stashpvn(cg->pkg_name, cg->pkg_len, 0);
+    cur = gv_stashpvn(cg->pkg_name, cg->pkg_len, cg->pkg_utf8 ? SVf_UTF8 : 0);
     if (cur != cg->stash) {
         return FALSE;
     }
@@ -2530,18 +2530,20 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args, IV *out_dept
 OP *
 jit_sub_return_iv(pTHX_ IV val)
 {
-    PERL_CONTEXT *cx = CX_CUR();
+    I32 cxix = cxstack_ix;
+    PERL_CONTEXT *cx = &cxstack[cxix];
     U8 gimme = cx->blk_gimme;
     OP *retop = cx->blk_sub.retop;
-    SV **newsp = PL_stack_base + cx->blk_oldsp;
 
+    rpp_popfree_to(PL_stack_base + cx->blk_oldsp);
     if (PL_savestack_ix > cx->blk_oldsaveix) {
         LEAVE_SCOPE(cx->blk_oldsaveix);
+        cx = &cxstack[cxix];
     }
     cx_popsub(cx);
+    cx = &cxstack[cxix];
     cx_popblock(cx);
     cxstack_ix--;
-    rpp_popfree_to(newsp);
     if (gimme != G_VOID) {
         rpp_extend(1);
         rpp_push_1(sv_2mortal(newSViv(val)));
@@ -2552,18 +2554,20 @@ jit_sub_return_iv(pTHX_ IV val)
 OP *
 jit_sub_return_nv(pTHX_ NV val)
 {
-    PERL_CONTEXT *cx = CX_CUR();
+    I32 cxix = cxstack_ix;
+    PERL_CONTEXT *cx = &cxstack[cxix];
     U8 gimme = cx->blk_gimme;
     OP *retop = cx->blk_sub.retop;
-    SV **newsp = PL_stack_base + cx->blk_oldsp;
 
+    rpp_popfree_to(PL_stack_base + cx->blk_oldsp);
     if (PL_savestack_ix > cx->blk_oldsaveix) {
         LEAVE_SCOPE(cx->blk_oldsaveix);
+        cx = &cxstack[cxix];
     }
     cx_popsub(cx);
+    cx = &cxstack[cxix];
     cx_popblock(cx);
     cxstack_ix--;
-    rpp_popfree_to(newsp);
     if (gimme != G_VOID) {
         rpp_extend(1);
         rpp_push_1(sv_2mortal(newSVnv(val)));
@@ -2574,25 +2578,27 @@ jit_sub_return_nv(pTHX_ NV val)
 OP *
 jit_sub_return_sv(pTHX_ SV *val)
 {
-    PERL_CONTEXT *cx = CX_CUR();
+    I32 cxix = cxstack_ix;
+    PERL_CONTEXT *cx = &cxstack[cxix];
     U8 gimme = cx->blk_gimme;
     OP *retop = cx->blk_sub.retop;
-    SV **newsp = PL_stack_base + cx->blk_oldsp;
     SV *copy = NULL;
 
     if (gimme != G_VOID) {
-        copy = newSVsv(val ? val : &PL_sv_undef);
+        copy = sv_mortalcopy(val ? val : &PL_sv_undef);
     }
+    rpp_popfree_to(PL_stack_base + cx->blk_oldsp);
     if (PL_savestack_ix > cx->blk_oldsaveix) {
         LEAVE_SCOPE(cx->blk_oldsaveix);
+        cx = &cxstack[cxix];
     }
     cx_popsub(cx);
+    cx = &cxstack[cxix];
     cx_popblock(cx);
     cxstack_ix--;
-    rpp_popfree_to(newsp);
     if (gimme != G_VOID) {
         rpp_extend(1);
-        rpp_push_1(sv_2mortal(copy));
+        rpp_push_1(copy);
     }
     return retop;
 }

@@ -2894,7 +2894,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     if_def = ir_IF(ir_NE(ir_AND_U32(f, ir_CONST_U32(SVf_OK)), ir_CONST_U32(0)));
                     ir_IF_TRUE(if_def);
                     {
-                        ir_ref if_not_iv = ir_IF(ir_NE(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
+                        ir_ref if_not_iv = ir_IF(ir_NE(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_NOK)),
                                                        ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
                         ir_IF_TRUE_cold(if_not_iv);
                         jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,

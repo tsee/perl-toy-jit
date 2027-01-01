@@ -466,9 +466,16 @@ jit_ir_verify(const JitFunc *fn)
                 }
                 break;
             case JIR_HV_EXISTS_CONST:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_HV_EXISTS_DYN:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
-                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)) {
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
                     return FALSE;
                 }
                 break;
@@ -549,9 +556,16 @@ jit_ir_verify(const JitFunc *fn)
                 }
                 break;
             case JIR_HV_FETCH_CONST:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_HV_FETCH_DYN:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
-                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)) {
+                    || !jit_ir_valid_val(fn, ins->op1, JT_HV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
                     return FALSE;
                 }
                 break;
@@ -594,6 +608,7 @@ jit_ir_verify(const JitFunc *fn)
                 break;
             case JIR_HV_STORE_CONST_IV:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr
                     || !jit_ir_valid_val(fn, ins->op1, JT_HV)
                     || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
                     return FALSE;
@@ -601,6 +616,7 @@ jit_ir_verify(const JitFunc *fn)
                 break;
             case JIR_HV_STORE_CONST_NV:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr
                     || !jit_ir_valid_val(fn, ins->op1, JT_HV)
                     || !jit_ir_valid_val(fn, ins->op2, JT_F64)) {
                     return FALSE;

@@ -37,6 +37,7 @@ typedef struct {
     HV              *stash;
     char             pkg_name[128];
     STRLEN           pkg_len;
+    U8               pkg_utf8;
     U32              pkg_gen;
     U32              cache_gen;
     U32              sub_gen;
