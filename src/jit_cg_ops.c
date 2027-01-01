@@ -1677,19 +1677,67 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             }
 
             case JIR_SV_APPEND_SV: {
-                ir_ref ok, if_fail;
+                ir_ref dst = val_map[ins->op1];
+                ir_ref src = val_map[ins->op2];
+                ir_ref df  = ir_LOAD_U32(ir_ADD_OFFSET(dst, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref sf  = ir_LOAD_U32(ir_ADD_OFFSET(src, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref ok_hdr = ir_AND_B(
+                    ir_AND_B(
+                        ir_NE(dst, src),
+                        ir_EQ(ir_AND_U32(sf, ir_CONST_U32(JIT_SV_READ_PV_MASK)),
+                              ir_CONST_U32(JIT_SV_READ_PV_EXPECT))),
+                    ir_AND_B(
+                        ir_EQ(ir_AND_U32(df, ir_CONST_U32(JIT_SV_WRITE_PV_MASK)),
+                              ir_CONST_U32(JIT_SV_WRITE_PV_EXPECT)),
+                        ir_ULE(ir_AND_U32(df, ir_CONST_U32(SVTYPEMASK)),
+                               ir_CONST_U32(SVt_PVMG))));
+                ir_ref if_hdr = ir_IF(ok_hdr);
+                ir_ref end_fast, end_slow, slow_0, slow_1;
+
+                ir_IF_TRUE(if_hdr);
+                {
+                    ir_ref src_any = ir_LOAD_A(ir_ADD_OFFSET(src, (intptr_t)JIT_OFF_SV_ANY));
+                    ir_ref scur    = ir_LOAD_I64(ir_ADD_OFFSET(src_any, (intptr_t)JIT_OFF_XPV_CUR));
+                    ir_ref dst_any = ir_LOAD_A(ir_ADD_OFFSET(dst, (intptr_t)JIT_OFF_SV_ANY));
+                    ir_ref dcur    = ir_LOAD_I64(ir_ADD_OFFSET(dst_any, (intptr_t)JIT_OFF_XPV_CUR));
+                    ir_ref dlen    = ir_LOAD_I64(ir_ADD_OFFSET(dst_any, (intptr_t)JIT_OFF_XPV_LEN));
+                    ir_ref ncur    = ir_ADD_I64(dcur, ir_CONST_I64(1));
+                    ir_ref if_fit  = ir_IF(ir_AND_B(ir_EQ(scur, ir_CONST_I64(1)),
+                                                    ir_UGT(dlen, ncur)));
+                    ir_IF_TRUE(if_fit);
+                    {
+                        ir_ref spv = ir_LOAD_A(ir_ADD_OFFSET(src, (intptr_t)JIT_OFF_SV_PVX));
+                        ir_ref dpv = ir_LOAD_A(ir_ADD_OFFSET(dst, (intptr_t)JIT_OFF_SV_PVX));
+                        ir_ref b0  = ir_LOAD_U8(spv);
+                        ir_ref wr  = ir_ADD_A(dpv, ir_BITCAST_A(dcur));
+                        ir_STORE(wr, b0);
+                        ir_STORE(ir_ADD_OFFSET(wr, 1), ir_CONST_U8(0));
+                        ir_STORE(ir_ADD_OFFSET(dst_any, (intptr_t)JIT_OFF_XPV_CUR), ncur);
+                        end_fast = ir_END();
+                    }
+                    ir_IF_FALSE_cold(if_fit);
+                    slow_0 = ir_END();
+                }
+                ir_IF_FALSE_cold(if_hdr);
+                slow_1 = ir_END();
+                ir_MERGE_2(slow_0, slow_1);
+                {
+                    ir_ref ok, if_fail;
 #ifdef MULTIPLICITY
-                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_append_sv),
-                               thx_ref, val_map[ins->op1], val_map[ins->op2]);
+                    ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_append_sv),
+                                   thx_ref, dst, src);
 #else
-                ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_append_sv),
-                               val_map[ins->op1], val_map[ins->op2]);
+                    ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_append_sv),
+                                   dst, src);
 #endif
-                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
-                ir_IF_TRUE_cold(if_fail);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                ir_IF_FALSE(if_fail);
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_fail);
+                    end_slow = ir_END();
+                }
+                ir_MERGE_2(end_fast, end_slow);
                 break;
             }
 
@@ -2507,30 +2555,104 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             }
 
             case JIR_SV_SUBSTR: {
+                ir_ref src     = val_map[ins->op1];
+                ir_ref off     = val_map[ins->op2];
                 ir_ref targ    = ins->imm_ptr
                     ? ir_CONST_ADDR(ins->imm_ptr)
                     : ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(ins->imm_u32 * sizeof(SV *))));
                 bool has_len   = (ins->op3 != JIT_VAL_NONE);
+                bool is_len1   = (has_len && cg->fn->insns[ins->op3].op == JIR_CONST_I64
+                                  && cg->fn->insns[ins->op3].imm_i64 == 1);
                 ir_ref len_ref = has_len ? val_map[ins->op3] : ir_CONST_I64(0);
-                ir_ref cargs[7];
-                uint32_t na = 0;
-                ir_ref ok, if_fail;
+
+                if (is_len1) {
+                    ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(src, (intptr_t)JIT_OFF_SV_FLAGS));
+                    ir_ref tf = ir_LOAD_U32(ir_ADD_OFFSET(targ, (intptr_t)JIT_OFF_SV_FLAGS));
+                    ir_ref ok_hdr = ir_AND_B(
+                        ir_AND_B(
+                            ir_NE(src, targ),
+                            ir_EQ(ir_AND_U32(sf, ir_CONST_U32(JIT_SV_READ_PV_MASK)),
+                                  ir_CONST_U32(JIT_SV_READ_PV_EXPECT))),
+                        ir_AND_B(
+                            ir_EQ(ir_AND_U32(tf, ir_CONST_U32(JIT_SV_WRITE_PV_MASK)),
+                                  ir_CONST_U32(JIT_SV_WRITE_PV_EXPECT)),
+                            ir_ULE(ir_AND_U32(tf, ir_CONST_U32(SVTYPEMASK)),
+                                   ir_CONST_U32(SVt_PVMG))));
+                    ir_ref if_hdr = ir_IF(ok_hdr);
+                    ir_ref end_fast, end_slow, val_fast, val_slow, slow_0, slow_1;
+
+                    ir_IF_TRUE(if_hdr);
+                    {
+                        ir_ref src_any  = ir_LOAD_A(ir_ADD_OFFSET(src, (intptr_t)JIT_OFF_SV_ANY));
+                        ir_ref slen     = ir_LOAD_I64(ir_ADD_OFFSET(src_any, (intptr_t)JIT_OFF_XPV_CUR));
+                        ir_ref targ_any = ir_LOAD_A(ir_ADD_OFFSET(targ, (intptr_t)JIT_OFF_SV_ANY));
+                        ir_ref tlen     = ir_LOAD_I64(ir_ADD_OFFSET(targ_any, (intptr_t)JIT_OFF_XPV_LEN));
+                        ir_ref if_inb   = ir_IF(ir_AND_B(ir_UGT(slen, off),
+                                                         ir_UGT(tlen, ir_CONST_I64(1))));
+                        ir_IF_TRUE(if_inb);
+                        {
+                            ir_ref spv = ir_LOAD_A(ir_ADD_OFFSET(src, (intptr_t)JIT_OFF_SV_PVX));
+                            ir_ref dpv = ir_LOAD_A(ir_ADD_OFFSET(targ, (intptr_t)JIT_OFF_SV_PVX));
+                            ir_ref b0  = ir_LOAD_U8(ir_ADD_A(spv, ir_BITCAST_A(off)));
+                            ir_STORE(dpv, b0);
+                            ir_STORE(ir_ADD_OFFSET(dpv, 1), ir_CONST_U8(0));
+                            ir_STORE(ir_ADD_OFFSET(targ_any, (intptr_t)JIT_OFF_XPV_CUR),
+                                     ir_CONST_I64(1));
+                            val_fast = targ;
+                            end_fast = ir_END();
+                        }
+                        ir_IF_FALSE_cold(if_inb);
+                        slow_0 = ir_END();
+                    }
+                    ir_IF_FALSE_cold(if_hdr);
+                    slow_1 = ir_END();
+                    ir_MERGE_2(slow_0, slow_1);
+                    {
+                        ir_ref cargs[7];
+                        uint32_t na = 0;
+                        ir_ref ok, if_fail;
 #ifdef MULTIPLICITY
-                cargs[na++] = thx_ref;
+                        cargs[na++] = thx_ref;
 #endif
-                cargs[na++] = val_map[ins->op1];
-                cargs[na++] = val_map[ins->op2];
-                cargs[na++] = len_ref;
-                cargs[na++] = ir_CONST_BOOL(has_len ? 1 : 0);
-                cargs[na++] = targ;
-                cargs[na++] = scratch_sv_slot;
-                ok = ir_CALL_N(IR_BOOL, ir_CONST_ADDR(jit_sv_substr), na, cargs);
-                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
-                ir_IF_TRUE_cold(if_fail);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                ir_IF_FALSE(if_fail);
-                val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                        cargs[na++] = src;
+                        cargs[na++] = off;
+                        cargs[na++] = len_ref;
+                        cargs[na++] = ir_CONST_BOOL(1);
+                        cargs[na++] = targ;
+                        cargs[na++] = scratch_sv_slot;
+                        ok = ir_CALL_N(IR_BOOL, ir_CONST_ADDR(jit_sv_substr), na, cargs);
+                        if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                        ir_IF_TRUE_cold(if_fail);
+                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                        ir_IF_FALSE(if_fail);
+                        val_slow = ir_LOAD_A(scratch_sv_slot);
+                        end_slow = ir_END();
+                    }
+                    ir_MERGE_2(end_fast, end_slow);
+                    val_map[cur] = ir_PHI_2(IR_ADDR, val_fast, val_slow);
+                }
+                else {
+                    ir_ref cargs[7];
+                    uint32_t na = 0;
+                    ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                    cargs[na++] = thx_ref;
+#endif
+                    cargs[na++] = src;
+                    cargs[na++] = off;
+                    cargs[na++] = len_ref;
+                    cargs[na++] = ir_CONST_BOOL(has_len ? 1 : 0);
+                    cargs[na++] = targ;
+                    cargs[na++] = scratch_sv_slot;
+                    ok = ir_CALL_N(IR_BOOL, ir_CONST_ADDR(jit_sv_substr), na, cargs);
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_fail);
+                    val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                }
                 break;
             }
 
@@ -2618,6 +2740,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                         }
                     }
                     if (fn_has_mortals) {
+                        ir_ref cur_tmps = ir_LOAD_I64(JIT_PL_ADDR(thx_ref, tmps_ix));
+                        ir_ref if_gt    = ir_IF(ir_GT(cur_tmps, entry_tmps_ix_ref));
+                        ir_ref end_t, end_f;
+                        ir_IF_TRUE_cold(if_gt);
 #ifdef MULTIPLICITY
                         ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
                                   thx_ref, entry_tmps_ix_ref, ir_CONST_BOOL(0));
@@ -2625,6 +2751,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                         ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
                                   entry_tmps_ix_ref, ir_CONST_BOOL(0));
 #endif
+                        end_t = ir_END();
+                        ir_IF_FALSE(if_gt);
+                        end_f = ir_END();
+                        ir_MERGE_2(end_t, end_f);
                     }
                 }
                 bb_info[b_idx].out_end = (bb->succ[0] == cg->fn->header_bb)
@@ -2701,6 +2831,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                         }
                     }
                     if (fn_has_mortals) {
+                        ir_ref cur_tmps = ir_LOAD_I64(JIT_PL_ADDR(thx_ref, tmps_ix));
+                        ir_ref if_gt    = ir_IF(ir_GT(cur_tmps, entry_tmps_ix_ref));
+                        ir_ref end_t, end_f;
+                        ir_IF_TRUE_cold(if_gt);
 #ifdef MULTIPLICITY
                         ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
                                   thx_ref, entry_tmps_ix_ref, ir_CONST_BOOL(1));
@@ -2708,6 +2842,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                         ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_unwind_tmps_above),
                                   entry_tmps_ix_ref, ir_CONST_BOOL(1));
 #endif
+                        end_t = ir_END();
+                        ir_IF_FALSE(if_gt);
+                        end_f = ir_END();
+                        ir_MERGE_2(end_t, end_f);
                     }
                 }
                 if (cg->fn->want_mode != OPf_WANT_VOID) {

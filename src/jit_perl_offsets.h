@@ -20,6 +20,7 @@
 #define JIT_OFF_SV_RV         offsetof(SV, sv_u.svu_rv)
 #define JIT_OFF_SV_PVX        offsetof(SV, sv_u.svu_pv)
 #define JIT_OFF_XPV_CUR       offsetof(XPV, xpv_cur)
+#define JIT_OFF_XPV_LEN       offsetof(XPV, xpv_len_u.xpvlenu_len)
 #define JIT_OFF_AV_ARRAY      offsetof(AV, sv_u.svu_array)
 #define JIT_OFF_XPVAV_FILL    offsetof(XPVAV, xav_fill)
 #define JIT_OFF_HV_ARRAY      offsetof(HV, sv_u.svu_hash)
@@ -79,6 +80,7 @@ STATIC_ASSERT_DECL(sizeof(SSize_t) == 8);
 STATIC_ASSERT_DECL(sizeof(((XPVOBJ *)0)->xobject_maxfield) == sizeof(SSize_t));
 #endif
 STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_cur) == 8);
+STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_len_u.xpvlenu_len) == 8);
 
 /* Verified SvFLAGS read & write bitmasks */
 #define JIT_SV_READ_IV_MASK   (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)
@@ -93,6 +95,12 @@ STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_cur) == 8);
 
 #define JIT_SV_READ_PV_MASK   (SVf_POK | SVs_GMG | SVf_ROK | SVf_UTF8)
 #define JIT_SV_READ_PV_EXPECT (SVf_POK)
+
+#define JIT_SV_WRITE_PV_MASK \
+    (SVf_POK | SVp_POK | SVf_IOK | SVf_NOK | SVp_IOK | SVp_NOK | SVf_ROK \
+     | SVf_UTF8 | SVf_IsCOW | SVf_OOK | SVf_READONLY | SVf_PROTECT \
+     | SVs_GMG | SVs_SMG | SVs_RMG | SVs_PADSTALE)
+#define JIT_SV_WRITE_PV_EXPECT (SVf_POK | SVp_POK)
 
 #define JIT_SV_WRITE_MASK       0xFFFFFFFFU
 #define JIT_SV_WRITE_IV_EXPECT  (SVt_IV | SVf_IOK | SVp_IOK)
@@ -165,11 +173,13 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         goto cleanup;
     }
 
-    /* 2. SVt_PVIV dualvar ("42" + SvIV), plus PVX/XPV_CUR and recycled SVt_PVIV */
+    /* 2. SVt_PVIV dualvar ("42" + SvIV), plus PVX/XPV_CUR/XPV_LEN and recycled SVt_PVIV */
     sv_pviv = newSVpvs("42");
     if (SvPVX(sv_pviv) != *(char * const *)((const char *)sv_pviv + JIT_OFF_SV_PVX)
-        || SvCUR(sv_pviv) != *(const STRLEN *)((const char *)SvANY(sv_pviv) + JIT_OFF_XPV_CUR)) {
-        err = "SV PVX / XPV_CUR layout mismatch";
+        || SvCUR(sv_pviv) != *(const STRLEN *)((const char *)SvANY(sv_pviv) + JIT_OFF_XPV_CUR)
+        || SvLEN(sv_pviv) != *(const STRLEN *)((const char *)SvANY(sv_pviv) + JIT_OFF_XPV_LEN)
+        || (SvFLAGS(sv_pviv) & JIT_SV_WRITE_PV_MASK) != JIT_SV_WRITE_PV_EXPECT) {
+        err = "SV PVX / XPV_CUR / XPV_LEN layout mismatch";
         ok = FALSE;
         goto cleanup;
     }
