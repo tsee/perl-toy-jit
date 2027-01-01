@@ -94,3 +94,13 @@ Revision history for Perl::JIT
       JIT_DEOPT_COLD_BRANCH) and short-circuit boolean join PHIs (compiling
       JSON::PP::string, white, and number natively); add
       t/19-m8-json-pp-and-cold-exits.t.
+    - M6-M8 soundness audit hardening: fix dynamic HV unboxed-key verification,
+      jit_sub_return_{iv,nv,sv} unwind ordering & cxstack reload across DESTROY,
+      call_guard ordering + pinned ext_svs and per-site inlined substr scratch
+      SVs, pad-backed JT_SV loop-local copies with backedge/exit clearing,
+      stacked OP_MULTICONCAT refcnt/aliasing & APPEND operand ordering,
+      open-mark SV mutation guards, dualvar truthiness & 64-bit IV precision,
+      sub-JIT unified edge PHIs / ternary returns / CvSTART entry check /
+      signal bailout accounting, private qr// copies, nested OP_ENTER/OP_LEAVE
+      PL_curpm scoping, bounded loop mortal unwinding, and
+      t/20-m8-soundness-audit.t.
