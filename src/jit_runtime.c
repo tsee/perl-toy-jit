@@ -3762,7 +3762,6 @@ I32
 jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
               const JitValue *args, SV **out_sv)
 {
-    dSP;
     dJMPENV;
     int jmp_ret = 0;
     SV * volatile ret_copy = NULL;
@@ -3779,33 +3778,32 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
         SAVEFREESV((SV *)out_sv);
     }
 
-    PUSHMARK(SP);
-    EXTEND(SP, (SSize_t)site->argc);
+    PUSHMARK(PL_stack_sp);
+    rpp_extend((SSize_t)site->argc);
     for (i = 0; i < site->argc; i++) {
         if (site->arg_padix[i] != 0) {
             SV *psv = PL_curpad[site->arg_padix[i]];
-            PUSHs(psv ? psv : &PL_sv_undef);
+            rpp_push_1(psv ? psv : &PL_sv_undef);
         }
         else {
             U8 at = site->arg_types[i];
             if (at == 4) { /* JT_SV */
-                PUSHs(args[i].sv ? args[i].sv : &PL_sv_undef);
+                rpp_push_1(args[i].sv ? args[i].sv : &PL_sv_undef);
             }
             else if (at == 1) { /* JT_I64 */
-                mPUSHi(args[i].iv);
+                rpp_push_1(sv_2mortal(newSViv(args[i].iv)));
             }
             else if (at == 2) { /* JT_F64 */
-                mPUSHn(args[i].nv);
+                rpp_push_1(sv_2mortal(newSVnv(args[i].nv)));
             }
             else if (at == 3) { /* JT_BOOL */
-                PUSHs(args[i].iv ? &PL_sv_yes : &PL_sv_no);
+                rpp_push_1(args[i].iv ? &PL_sv_yes : &PL_sv_no);
             }
             else {
-                PUSHs(&PL_sv_undef);
+                rpp_push_1(&PL_sv_undef);
             }
         }
     }
-    PUTBACK;
 
     JMPENV_PUSH(jmp_ret);
     if (jmp_ret == 0) {
@@ -3814,37 +3812,34 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
                     | (site->is_method ? G_METHOD : 0);
         I32 cnt = call_sv(site->dispatch_sv, flags);
         if (site->want_val == 1) {
-            SPAGAIN;
             if (cnt > 0) {
-                SV *r = POPs;
+                SV *r = *PL_stack_sp;
                 ret_copy = newSVsv(r ? r : &PL_sv_undef);
+                rpp_popfree_to(PL_stack_sp - cnt);
             }
             else {
                 ret_copy = newSV(0);
             }
-            PUTBACK;
         }
         else if (site->want_val == 2) {
             AV *av = (AV *)out_sv;
-            SPAGAIN;
             if (av) {
                 if ((SvFLAGS(av) & JIT_AV_WRITE_MASK) == JIT_AV_WRITE_EXPECT) {
                     if (cnt > 0) {
-                        SV **base = SP - cnt + 1;
+                        SV **base = PL_stack_sp - cnt + 1;
                         I32 k;
                         for (k = 0; k < cnt; k++) {
                             SV *item = base[k];
                             av_push(av, newSVsv(item ? item : &PL_sv_undef));
                         }
-                        SP -= cnt;
-                        PUTBACK;
+                        rpp_popfree_to(PL_stack_sp - cnt);
                     }
                 }
                 else {
                     MAGIC *mg = SvTIED_mg((SV *)av, PERL_MAGIC_tied);
                     if (mg) {
                         SV *obj = SvTIED_obj((SV *)av, mg);
-                        SV **base = (cnt > 0) ? (SP - cnt + 1) : NULL;
+                        SV **base = (cnt > 0) ? (PL_stack_sp - cnt + 1) : NULL;
                         I32 k;
                         SV **saved_items = NULL;
                         if (cnt > 0) {
@@ -3853,38 +3848,37 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
                             for (k = 0; k < cnt; k++) {
                                 saved_items[k] = sv_mortalcopy(base[k] ? base[k] : &PL_sv_undef);
                             }
-                            SP -= cnt;
-                            PUTBACK;
+                            rpp_popfree_to(PL_stack_sp - cnt);
                         }
-                        PUSHMARK(SP);
-                        EXTEND(SP, (SSize_t)cnt + 1);
-                        PUSHs(obj);
+                        PUSHMARK(PL_stack_sp);
+                        rpp_extend((SSize_t)cnt + 1);
+                        rpp_push_1(obj);
                         for (k = 0; k < cnt; k++) {
-                            PUSHs(saved_items[k]);
+                            rpp_push_1(saved_items[k]);
                         }
-                        PUTBACK;
                         call_method("PUSH", G_DISCARD);
                     }
                     else {
                         if (SvREADONLY(av)) {
+                            if (cnt > 0) {
+                                rpp_popfree_to(PL_stack_sp - cnt);
+                            }
                             Perl_croak_no_modify();
                         }
                         if (cnt > 0) {
-                            SV **base = SP - cnt + 1;
+                            SV **base = PL_stack_sp - cnt + 1;
                             I32 k;
                             for (k = 0; k < cnt; k++) {
                                 SV *item = base[k];
                                 av_push(av, newSVsv(item ? item : &PL_sv_undef));
                             }
-                            SP -= cnt;
-                            PUTBACK;
+                            rpp_popfree_to(PL_stack_sp - cnt);
                         }
                     }
                 }
             }
             else if (cnt > 0) {
-                SP -= cnt;
-                PUTBACK;
+                rpp_popfree_to(PL_stack_sp - cnt);
             }
         }
     }
