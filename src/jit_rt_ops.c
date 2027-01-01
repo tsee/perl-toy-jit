@@ -929,3 +929,114 @@ jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash)
     return TRUE;
 }
 
+SV *
+jit_new_empty_hv_mortal(pTHX)
+{
+    HV *hv = newHV();
+    return sv_2mortal(newRV_noinc((SV *)hv));
+}
+
+SV *
+jit_new_empty_av_mortal(pTHX)
+{
+    AV *av = newAV();
+    return sv_2mortal(newRV_noinc((SV *)av));
+}
+
+bool
+jit_sv_inc_dec_iv(pTHX_ SV *sv, IV delta, bool is_post, IV *out_val)
+{
+    IV cur, next;
+    PERL_UNUSED_CONTEXT;
+    if (!sv || (SvFLAGS(sv) & JIT_SV_WRITE_FLAGS_MASK) != JIT_SV_WRITE_IV_FLAGS) {
+        return FALSE;
+    }
+    cur = SvIVX(sv);
+    if ((delta > 0 && cur > IV_MAX - delta) || (delta < 0 && cur < IV_MIN - delta)) {
+        return FALSE;
+    }
+    next = cur + delta;
+    SvIV_set(sv, next);
+    if (out_val) {
+        *out_val = is_post ? cur : next;
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_add_iv_inplace(pTHX_ SV *sv, IV delta)
+{
+    IV cur;
+    PERL_UNUSED_CONTEXT;
+    if (!sv || (SvFLAGS(sv) & JIT_SV_WRITE_FLAGS_MASK) != JIT_SV_WRITE_IV_FLAGS) {
+        return FALSE;
+    }
+    cur = SvIVX(sv);
+    if ((delta > 0 && cur > IV_MAX - delta) || (delta < 0 && cur < IV_MIN - delta)) {
+        return FALSE;
+    }
+    SvIV_set(sv, cur + delta);
+    return TRUE;
+}
+
+bool
+jit_sv_unbox_iv_opt(pTHX_ SV *sv, IV *out_iv)
+{
+    PERL_UNUSED_CONTEXT;
+    if (!sv || !out_iv) {
+        return FALSE;
+    }
+    if ((SvFLAGS(sv) & JIT_SV_READ_BOUND_IV_MASK) != JIT_SV_READ_BOUND_IV_EXPECT) {
+        return FALSE;
+    }
+    *out_iv = SvIVX(sv);
+    return TRUE;
+}
+
+bool
+jit_sv_cmp_iv(pTHX_ SV *a, SV *b, IV *out_cmp)
+{
+    IV va, vb;
+    if (!jit_sv_unbox_iv_opt(aTHX_ a, &va) || !jit_sv_unbox_iv_opt(aTHX_ b, &vb)) {
+        return FALSE;
+    }
+    *out_cmp = (va < vb) ? -1 : ((va > vb) ? 1 : 0);
+    return TRUE;
+}
+
+I32
+jit_sv_is_defined(pTHX_ SV *sv)
+{
+    PERL_UNUSED_CONTEXT;
+    if (!sv) {
+        return 0;
+    }
+    if (SvGMAGICAL(sv)) {
+        return -1;
+    }
+    return SvOK(sv) ? 1 : 0;
+}
+
+I32
+jit_sv_is_truthy(pTHX_ SV *sv)
+{
+    if (!sv) {
+        return 0;
+    }
+    if (SvGMAGICAL(sv)) {
+        return -1;
+    }
+    return SvTRUE(sv) ? 1 : 0;
+}
+
+SV *
+jit_gv_sv_fetch(pTHX_ GV *gv)
+{
+    SV *sv;
+    if (!gv || !isGV(gv) || !GvGP(gv)) {
+        return &PL_sv_undef;
+    }
+    sv = GvSV(gv);
+    return sv ? sv : &PL_sv_undef;
+}
+

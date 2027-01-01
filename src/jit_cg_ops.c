@@ -2228,13 +2228,24 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 /* 3. Call Perl via jit_perl_call with JMPENV guard. */
                 out_p = (ps->want_val == 2) ? val_map[ins->op1]
                       : ((ps->want_val == 1) ? scratch_sv_slot : ir_CONST_ADDR(NULL));
+                if (ps->argc == 0 && !ps->is_method && ps->want_val != 2 && rt->sub_slot) {
 #ifdef MULTIPLICITY
-                jmp_ret = ir_CALL_5(IR_I32, ir_CONST_ADDR(jit_perl_call),
-                                    thx_ref, ir_CONST_ADDR(rt), pc_val_buf, out_p, mut_iter_slot);
+                    jmp_ret = ir_CALL_3(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg),
+                                        thx_ref, ir_CONST_ADDR(rt), out_p);
 #else
-                jmp_ret = ir_CALL_4(IR_I32, ir_CONST_ADDR(jit_perl_call),
-                                    ir_CONST_ADDR(rt), pc_val_buf, out_p, mut_iter_slot);
+                    jmp_ret = ir_CALL_2(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg),
+                                        ir_CONST_ADDR(rt), out_p);
 #endif
+                }
+                else {
+#ifdef MULTIPLICITY
+                    jmp_ret = ir_CALL_5(IR_I32, ir_CONST_ADDR(jit_perl_call),
+                                        thx_ref, ir_CONST_ADDR(rt), pc_val_buf, out_p, mut_iter_slot);
+#else
+                    jmp_ret = ir_CALL_4(IR_I32, ir_CONST_ADDR(jit_perl_call),
+                                        ir_CONST_ADDR(rt), pc_val_buf, out_p, mut_iter_slot);
+#endif
+                }
                 if_throw = ir_IF(ir_GT(jmp_ret, ir_CONST_I32(0)));
                 ir_IF_TRUE_cold(if_throw);
                 if (cg->fn->kind == JIT_LOOP_PATTERN_B) {

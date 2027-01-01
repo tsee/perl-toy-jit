@@ -109,14 +109,34 @@ struct JitSubSlot {
     OP               *cv_root;
     U32               refcnt;
     U32               sub_gen;
+    U32               call_count;
     U8                kind;
     U8                in_table;
     U8                in_call;
-    U8                _pad;
-    JitRegion        *region;      /* non-owning; cleared on evict/disable */
+    U8                compile_tried;
+    U8                owns_region;
+    U8                _pad[3];
+    JitRegion        *region;      /* non-owning unless owns_region == 1 */
     JitStatefulSubFn  stateful_fn;
     JitSubSlot       *next;
 };
+
+typedef struct JitStatefulFrame {
+    struct JitStatefulFrame *prev;
+    CV                      *cv;
+    PAD                     *saved_comppad;
+    SV                     **saved_curpad;
+    I32                      saved_depth;
+    U8                       prologue_block_depth;
+    U8                       has_ret;
+    U8                       pushed_sub_cx;
+    U8                       _pad;
+    U16                      num_locals;
+    const PADOFFSET         *local_padix;
+    SV                      *ret_sv;
+} JitStatefulFrame;
+
+#define JIT_STATEFUL_RET_SENTINEL ((OP *)(uintptr_t)1)
 
 typedef enum {
     JIT_CGUARD_DIRECT = 1,
@@ -250,6 +270,8 @@ struct JitRegion {
     U8             sub_ret_type;
     U8             loop_sub_eligible;
     U8             has_perl_calls;
+    U16            num_stateful_locals;
+    PADOFFSET     *stateful_locals;
     void          *sub_inner_fn;
 };
 
@@ -405,6 +427,29 @@ JitSubSlot *jit_sub_slot_get_or_create(pTHX_ OP *first_op, CV *cv);
 void       jit_sub_slot_release(JitSubSlot *slot);
 void       jit_sub_slot_publish(pTHX_ OP *first_op, JitRegion *reg, U8 kind,
                                 JitStatefulSubFn stateful_fn);
+JitRegion *jit_runtime_lookup_op_region(pTHX_ OP *entry_op);
+I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
+                                  PAD *saved_comppad, SV **saved_curpad,
+                                  I32 saved_depth, U8 bdepth,
+                                  const PADOFFSET *locals, U16 num_locals,
+                                  const JitValue *stk_vals, const U8 *stk_types, U8 n_stk,
+                                  SV **out_ret);
+I32        jit_call_slot_0arg(pTHX_ const JitPerlCallRuntime *site, SV **out_sv);
+I32        jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op,
+                                 PAD *saved_comppad, SV **saved_curpad,
+                                 I32 saved_depth, U8 bdepth,
+                                 const PADOFFSET *locals, U16 num_locals,
+                                 SV **out_ret);
+void       jit_stateful_clear_locals(pTHX_ const PADOFFSET *locals, U16 num_locals);
+SV        *jit_new_empty_hv_mortal(pTHX);
+SV        *jit_new_empty_av_mortal(pTHX);
+bool       jit_sv_inc_dec_iv(pTHX_ SV *sv, IV delta, bool is_post, IV *out_val);
+bool       jit_sv_add_iv_inplace(pTHX_ SV *sv, IV delta);
+bool       jit_sv_cmp_iv(pTHX_ SV *a, SV *b, IV *out_cmp);
+bool       jit_sv_unbox_iv_opt(pTHX_ SV *sv, IV *out_iv);
+I32        jit_sv_is_defined(pTHX_ SV *sv);
+I32        jit_sv_is_truthy(pTHX_ SV *sv);
+SV        *jit_gv_sv_fetch(pTHX_ GV *gv);
 void jit_region_retain(JitRegion *reg);
 void jit_region_release(pTHX_ JitRegion *reg, bool release_svs);
 I32  jit_perl_call(pTHX_ const JitPerlCallRuntime *site,

@@ -151,3 +151,10 @@ Revision history for Perl::JIT
       inlining (eliding %args HV allocation + call frame via fused JIR_ANONHASH
       + bless_stash); speeds up d_hash_oo_pipeline 1.31x -> 4.44x; add
       t/26-m13a-modulo-anon-constructors.t.
+    - M13b: add cycle-free JitSubSlot dispatch, direct Pattern C loop-wrapper
+      sub calls (white()), and general 0-arg stateful sub-JIT
+      (src/jit_stateful_sub.[ch]) supporting loop-free DAGs (value(), word(),
+      next_chr()) and prologue+compiled-loop subs (string(), object(), array())
+      with recursive CvDEPTH pad frames, mid-expression stack-materializing
+      deopt, and jit_call_slot_0arg fast dispatch; speeds up d_json_pp_decode
+      3.36x -> 6.77x (74.93 ms -> 11.07 ms); add t/27-m13b-stateful-sub-jit.t.
