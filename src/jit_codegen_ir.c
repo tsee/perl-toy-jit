@@ -2575,10 +2575,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                                 &fn.snaps[ins->snap_id], live_buf, val_map);
                         ir_IF_FALSE(if_not_iv);
-                        ok_ends[1] = ir_END();
                         ok_vals[1] = ir_LOAD_I64(ir_ADD_OFFSET(
                             ir_LOAD_A(ir_ADD_OFFSET(lhs, (intptr_t)JIT_OFF_SV_ANY)),
                             (intptr_t)JIT_OFF_XPVIV_IV));
+                        ok_ends[1] = ir_END();
                     }
                     ir_IF_FALSE(if_def);
                     ok_ends[2] = ir_END();
@@ -2616,26 +2616,26 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                                                    ir_CONST_U32(JIT_SV_READ_NV_EXPECT)));
                         ir_ref nv_e[2], nv_v[2];
                         ir_IF_TRUE(if_nv);
-                        nv_e[0] = ir_END();
                         nv_v[0] = ir_LOAD_D(ir_ADD_OFFSET(
                             ir_LOAD_A(ir_ADD_OFFSET(lhs, (intptr_t)JIT_OFF_SV_ANY)),
                             (intptr_t)JIT_OFF_XPVNV_NV));
+                        nv_e[0] = ir_END();
                         ir_IF_FALSE(if_nv);
                         {
                             ir_ref if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
                                                        ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
                             ir_IF_TRUE(if_iv);
-                            nv_e[1] = ir_END();
                             nv_v[1] = ir_INT2FP(IR_DOUBLE, ir_LOAD_I64(ir_ADD_OFFSET(
                                 ir_LOAD_A(ir_ADD_OFFSET(lhs, (intptr_t)JIT_OFF_SV_ANY)),
                                 (intptr_t)JIT_OFF_XPVIV_IV)));
+                            nv_e[1] = ir_END();
                             ir_IF_FALSE_cold(if_iv);
                             jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                                     &fn.snaps[ins->snap_id], live_buf, val_map);
                         }
                         ir_MERGE_2(nv_e[0], nv_e[1]);
-                        ok_ends[1] = ir_END();
                         ok_vals[1] = ir_PHI_2(IR_DOUBLE, nv_v[0], nv_v[1]);
+                        ok_ends[1] = ir_END();
                     }
                     ir_IF_FALSE(if_def);
                     ok_ends[2] = ir_END();

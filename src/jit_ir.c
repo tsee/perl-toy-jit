@@ -650,7 +650,7 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 ms = &fn->mc_sites[ins->imm_u32];
-                if (ms->nargs < 1 || ms->nargs > JIT_MC_MAX_ARGS) {
+                if (ms->nargs > JIT_MC_MAX_ARGS) {
                     return FALSE;
                 }
                 if (!ms->is_padtmp && !jit_ir_valid_val(fn, ins->op1, JT_SV)) {

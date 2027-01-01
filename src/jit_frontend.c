@@ -1143,45 +1143,61 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         case OP_MULTICONCAT: {
             UNOP_AUX_item *aux = cUNOP_AUXx(op)->op_aux;
             U8 nargs, a;
-            bool is_targmy = (op->op_private & OPpTARGET_MY) ? TRUE : FALSE;
-            bool is_padtmp = FALSE;
+            bool is_targmy  = (op->op_private & OPpTARGET_MY) ? TRUE : FALSE;
+            bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+            bool is_padtmp  = FALSE;
+            int arg_base, npop;
             I32 v_idx = -1, dst_val = JIT_VAL_NONE, snap_id, mc_id;
             if (!aux) return FALSE;
             nargs = (U8)aux[PERL_MULTICONCAT_IX_NARGS].ssize;
-            if (nargs < 1 || nargs > JIT_MC_MAX_ARGS || sp < nargs) {
+            npop  = (int)nargs + (is_stacked ? 1 : 0);
+            if (nargs > JIT_MC_MAX_ARGS || sp < npop) {
                 return FALSE;
             }
+            arg_base = sp - npop;
             if (is_targmy) {
                 v_idx = fe_find_var(fe, op->op_targ);
                 if (v_idx < 0 || fe->fn->vars[v_idx].loop_type != JT_SV) {
                     return FALSE;
                 }
                 if (fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL) {
-                    is_padtmp = TRUE;
+                    if (op->op_private & OPpMULTICONCAT_APPEND) {
+                        if (cur_vals[v_idx] < 0) return FALSE;
+                        dst_val = cur_vals[v_idx];
+                    }
+                    else {
+                        is_padtmp = TRUE;
+                    }
                 }
                 else {
                     if (cur_vals[v_idx] < 0) return FALSE;
                     dst_val = cur_vals[v_idx];
                 }
             }
+            else if (is_stacked) {
+                if (!stk[sp - 1].is_sv_lval || stk[sp - 1].type != JT_SV) {
+                    return FALSE;
+                }
+                dst_val = stk[sp - 1].val_id;
+            }
             else {
                 if (op->op_targ == 0) return FALSE;
                 is_padtmp = TRUE;
             }
             for (a = 0; a < nargs; a++) {
-                JitType at = stk[sp - nargs + a].type;
+                JitType at = stk[arg_base + a].type;
                 if (at != JT_SV && at != JT_I64) return FALSE;
             }
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                     cur_vals, stk, sp, -1);
             if (snap_id < 0) return FALSE;
             if (!is_padtmp && nargs == 1
-                && stk[sp - 1].type == JT_SV
+                && stk[arg_base].type == JT_SV
                 && (op->op_private & OPpMULTICONCAT_APPEND)
                 && aux[PERL_MULTICONCAT_IX_LENGTHS].ssize <= 0
                 && aux[PERL_MULTICONCAT_IX_LENGTHS + 1].ssize <= 0) {
                 mc_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_APPEND_SV, JT_VOID,
-                                    dst_val, stk[sp - 1].val_id);
+                                    dst_val, stk[arg_base].val_id);
                 if (mc_id < 0) return FALSE;
             }
             else {
@@ -1197,8 +1213,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 ms->is_padtmp  = is_padtmp ? 1 : 0;
                 ms->targ_padix = is_padtmp ? op->op_targ : 0;
                 for (a = 0; a < nargs; a++) {
-                    ms->arg_vals[a]  = stk[sp - nargs + a].val_id;
-                    ms->arg_types[a] = (U8)stk[sp - nargs + a].type;
+                    ms->arg_vals[a]  = stk[arg_base + a].val_id;
+                    ms->arg_types[a] = (U8)stk[arg_base + a].type;
                 }
                 mc_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_MULTICONCAT,
                                     is_padtmp ? JT_SV : JT_VOID,
@@ -1209,8 +1225,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 fe->fn->insns[mc_id].imm_u8  = nargs;
             }
             fe->fn->insns[mc_id].snap_id = snap_id;
-            sp -= nargs;
-            if (is_targmy && (fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL)) {
+            sp -= npop;
+            if (is_targmy && (fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL) && is_padtmp) {
                 cur_vals[v_idx] = mc_id;
             }
             if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
@@ -1602,7 +1618,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         I32 kv = fe_find_var(fe, st->idx_padix);
                         U32 dk_u32;
                         if (kv < 0 || cur_vals[kv] < 0) return FALSE;
-                        if (fe->fn->vars[kv].flags & JIT_VAR_LOOP_ITER) {
+                        if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                             dk_u32 = JIT_DYN_KEY_RUNTIME;
                         }
                         else {
@@ -1678,7 +1694,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     I32 kv = fe_find_var(fe, st->idx_padix);
                     U32 dk_u32;
                     if (kv < 0 || cur_vals[kv] < 0) return FALSE;
-                    if (fe->fn->vars[kv].flags & JIT_VAR_LOOP_ITER) {
+                    if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                         dk_u32 = JIT_DYN_KEY_RUNTIME;
                     }
                     else {
@@ -1741,7 +1757,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     I32 kv = fe_find_var(fe, st->idx_padix);
                     U32 dk_u32;
                     if (kv < 0 || cur_vals[kv] < 0) return FALSE;
-                    if (fe->fn->vars[kv].flags & JIT_VAR_LOOP_ITER) {
+                    if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                         dk_u32 = JIT_DYN_KEY_RUNTIME;
                     }
                     else {
@@ -1821,7 +1837,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                                       : ((rhs_t == JT_SV) ? JIR_HV_STORE_DYN_SV
                                                           : JIR_HV_STORE_DYN_IV);
                         if (kv < 0 || cur_vals[kv] < 0) return FALSE;
-                        if (fe->fn->vars[kv].flags & JIT_VAR_LOOP_ITER) {
+                        if (fe->fn->vars[kv].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL | JIT_VAR_WRITTEN)) {
                             dk_u32 = JIT_DYN_KEY_RUNTIME;
                         }
                         else {

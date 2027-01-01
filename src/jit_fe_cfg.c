@@ -776,24 +776,16 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             }
             if (!st->is_const_idx && st->idx_padix != 0) {
                 bool is_hv = (st->kind == MSTEP_RV_HV || st->kind == MSTEP_PAD_HV);
-                bool is_iter_sv = (st->idx_padix == fe->fn->iter_padix
-                                   && (fe->fn->kind == JIT_LOOP_PATTERN_B
-                                       || fe->fn->kind == JIT_LOOP_PATTERN_LIST));
-                U8 kf = (is_hv && !is_iter_sv)
-                        ? (JIT_VAR_READ | JIT_VAR_INVARIANT_SV) : JIT_VAR_READ;
-                I32 v = fe_find_or_add_var(fe, st->idx_padix, kf);
+                I32 v = fe_find_or_add_var(fe, st->idx_padix, JIT_VAR_READ);
                 if (v < 0) return FALSE;
                 if (is_hv) {
                     if (fe->fn->vars[v].entry_type != JT_VOID
                         && fe->fn->vars[v].entry_type != JT_SV) {
                         return FALSE;
                     }
-                    fe->fn->vars[v].entry_type = JT_SV;
-                    fe->fn->vars[v].loop_type  = JT_SV;
-                    if (!is_iter_sv) {
-                        if (fe_add_dyn_key_var(fe, (U16)v) < 0) {
-                            return FALSE;
-                        }
+                    if (!(fe->fn->vars[v].flags & JIT_VAR_LOOP_LOCAL)) {
+                        fe->fn->vars[v].entry_type = JT_SV;
+                        fe->fn->vars[v].loop_type  = JT_SV;
                     }
                 }
             }
@@ -878,7 +870,8 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
 
     case OP_DOR: {
         OP *rhs = cLOGOPx(op)->op_other;
-        if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+        U8 want = (op->op_flags & OPf_WANT);
+        if ((want != OPf_WANT_SCALAR && want != OPf_WANT_LIST)
             || (op->op_flags & OPf_MOD)
             || !rhs || rhs->op_next != op->op_next) {
             return FALSE;
@@ -968,18 +961,18 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_MULTICONCAT: {
         UNOP_AUX_item *aux;
         SSize_t nargs;
+        bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
         if ((op->op_private & OPpMULTICONCAT_FAKE)
-            || (op->op_flags & OPf_STACKED)
-            || (op->op_flags & OPf_WANT) == OPf_WANT_LIST
-            || op->op_targ == 0) {
+            || (op->op_flags & OPf_WANT) == OPf_WANT_LIST) {
             return FALSE;
         }
         aux = cUNOP_AUXx(op)->op_aux;
         if (!aux) return FALSE;
         nargs = aux[PERL_MULTICONCAT_IX_NARGS].ssize;
-        if (nargs < 1 || nargs > JIT_MC_MAX_ARGS) return FALSE;
+        if (nargs < 0 || nargs > JIT_MC_MAX_ARGS) return FALSE;
         if (op->op_private & OPpTARGET_MY) {
             U8 vflags;
+            if (is_stacked || op->op_targ == 0) return FALSE;
             if ((op->op_private & OPpLVAL_INTRO) && (op->op_private & OPpMULTICONCAT_APPEND)) {
                 return FALSE;
             }
@@ -994,8 +987,13 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
                      : (JIT_VAR_READ | JIT_VAR_WRITTEN);
             return fe_find_or_add_var(fe, op->op_targ, vflags) >= 0;
         }
+        if (is_stacked) {
+            if (op->op_private & OPpLVAL_INTRO) return FALSE;
+            return TRUE;
+        }
         /* Expression-result multiconcat writing into its PADTMP */
-        if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+        if (op->op_targ == 0
+            || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
             || (op->op_private & (OPpLVAL_INTRO | OPpMULTICONCAT_APPEND))) {
             return FALSE;
         }
@@ -1364,7 +1362,16 @@ fe_init_var_types(pTHX_ FeCtx *fe)
         if (!sv) {
             return FALSE;
         }
-        if ((SvFLAGS(sv) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT
+        if (vi->entry_type == JT_SV) {
+            if (SvGMAGICAL(sv) || SvMAGICAL(sv)
+                || ((vi->flags & JIT_VAR_WRITTEN)
+                    && (SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)
+                        || SvTYPE(sv) > SVt_PVMG))) {
+                return fe_reject(fe, "var_types", "var_type_unsupported", fe->entry_op);
+            }
+            vi->loop_type = JT_SV;
+        }
+        else if ((SvFLAGS(sv) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT
             && !(SvFLAGS(sv) & SVf_NOK)) {
             vi->entry_type = JT_I64;
             vi->loop_type  = JT_I64;
@@ -1681,6 +1688,7 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_MULTICONCAT: {
                 UNOP_AUX_item *aux = cUNOP_AUXx(op)->op_aux;
                 int nargs = aux ? (int)aux[PERL_MULTICONCAT_IX_NARGS].ssize : 0;
+                int npop  = nargs + ((op->op_flags & OPf_STACKED) ? 1 : 0);
                 if (op->op_private & OPpTARGET_MY) {
                     I32 v = fe_find_var(fe, op->op_targ);
                     if (v >= 0 && fe->fn->vars[v].loop_type == JT_VOID) {
@@ -1688,8 +1696,8 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                         changed = TRUE;
                     }
                 }
-                if (tsp >= nargs) {
-                    tsp -= nargs;
+                if (tsp >= npop) {
+                    tsp -= npop;
                     if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
                         tstk[tsp] = JT_SV;
                         lval_pad[tsp] = 0;

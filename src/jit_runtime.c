@@ -1639,7 +1639,7 @@ jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
 
     if (!dst || !op || !args || dst == &PL_sv_undef || SvREADONLY(dst)
         || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
-        || SvTYPE(dst) > SVt_PVMG || SvROK(dst) || nargs < 1 || nargs > 6) {
+        || SvTYPE(dst) > SVt_PVMG || SvROK(dst) || nargs > 6) {
         return FALSE;
     }
     is_append = (op->op_private & OPpMULTICONCAT_APPEND) ? TRUE : FALSE;
@@ -1674,6 +1674,7 @@ jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
     if (!is_append) {
         SvPADSTALE_off(dst);
         sv_setpvn(dst, "", 0);
+        SvUTF8_off(dst);
     }
     for (i = 0; i <= nargs; i++) {
         SSize_t seglen = lengths[i];
