@@ -58,7 +58,7 @@ WriteMakefile(
     AUTHOR           => 'Steffen Mueller',
     LICENSE          => 'perl_5',
     XS               => { 'src/JIT.xs' => 'JIT.c' },
-    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_ir$(OBJ_EXT)', 'jit_fe_cfg$(OBJ_EXT)', 'jit_fe_inline$(OBJ_EXT)', 'jit_frontend$(OBJ_EXT)', 'jit_sub$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
+    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_rt_ops$(OBJ_EXT)', 'jit_rt_text$(OBJ_EXT)', 'jit_ir$(OBJ_EXT)', 'jit_fe_cfg$(OBJ_EXT)', 'jit_fe_inline$(OBJ_EXT)', 'jit_frontend$(OBJ_EXT)', 'jit_sub$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
     INC              => '-Isrc -Ivendor/ir',
     DEFINE           => "-D$ir_target",
     CCFLAGS          => ($Config::Config{ccflags} // '') . $extra_ccflags,
@@ -67,6 +67,8 @@ WriteMakefile(
         FILES => join(' ',
             'JIT.c', 'JIT.bs', 'JIT.xsc',
             'jit_runtime$(OBJ_EXT)',
+            'jit_rt_ops$(OBJ_EXT)',
+            'jit_rt_text$(OBJ_EXT)',
             'jit_ir$(OBJ_EXT)',
             'jit_fe_cfg$(OBJ_EXT)',
             'jit_fe_inline$(OBJ_EXT)',
@@ -100,6 +102,12 @@ JIT\$(OBJ_EXT) : src/jit_perl_offsets.h src/jit_runtime.h src/jit_codegen_ir.h
 
 jit_runtime\$(OBJ_EXT) : src/jit_runtime.c src/jit_runtime.h src/jit_perl_offsets.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_runtime.c
+
+jit_rt_ops\$(OBJ_EXT) : src/jit_rt_ops.c src/jit_runtime.h src/jit_perl_offsets.h
+	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_rt_ops.c
+
+jit_rt_text\$(OBJ_EXT) : src/jit_rt_text.c src/jit_runtime.h src/jit_perl_offsets.h
+	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_rt_text.c
 
 jit_ir\$(OBJ_EXT) : src/jit_ir.c src/jit_ir.h src/jit_runtime.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_ir.c

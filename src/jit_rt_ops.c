@@ -1,0 +1,804 @@
+#define PERL_NO_GET_CONTEXT
+#include "EXTERN.h"
+#include "perl.h"
+#include "XSUB.h"
+
+#include <string.h>
+
+#include "jit_perl_offsets.h"
+#include "jit_runtime.h"
+
+bool
+jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, SV **out_sv)
+{
+    HE *he;
+    if (!hv || !keysv || !out_sv || SvGMAGICAL(keysv) || !SvOK(keysv) || SvROK(keysv)) {
+        return FALSE;
+    }
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    *out_sv = (he && HeVAL(he)) ? HeVAL(he) : &PL_sv_undef;
+    return TRUE;
+}
+
+bool
+jit_sv_store_iv_safe(pTHX_ SV *sv, IV val)
+{
+    if (!sv || sv == &PL_sv_undef || SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)
+        || SvMAGICAL(sv) || SvROK(sv) || SvTYPE(sv) > SVt_PVMG) {
+        return FALSE;
+    }
+    sv_setiv(sv, val);
+    return TRUE;
+}
+
+bool
+jit_sv_store_nv_safe(pTHX_ SV *sv, NV val)
+{
+    if (!sv || sv == &PL_sv_undef || SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)
+        || SvMAGICAL(sv) || SvROK(sv) || SvTYPE(sv) > SVt_PVMG) {
+        return FALSE;
+    }
+    sv_setnv(sv, val);
+    return TRUE;
+}
+
+bool
+jit_av_store_iv(pTHX_ AV *av, IV idx, IV val, AV *iter_av)
+{
+    if (!av || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT
+        || idx < 0 || idx > (IV)0x0FFFFFFF) {
+        return FALSE;
+    }
+    if (av == iter_av && idx > AvFILLp(av)) {
+        return FALSE;
+    }
+    if (idx <= AvFILLp(av) && AvARRAY(av) && AvARRAY(av)[idx]
+        && AvARRAY(av)[idx] != &PL_sv_undef) {
+        return jit_sv_store_iv_safe(aTHX_ AvARRAY(av)[idx], val);
+    }
+    {
+        SV *nsv = newSViv(val);
+        if (!av_store(av, idx, nsv)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_av_store_nv(pTHX_ AV *av, IV idx, NV val, AV *iter_av)
+{
+    if (!av || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT
+        || idx < 0 || idx > (IV)0x0FFFFFFF) {
+        return FALSE;
+    }
+    if (av == iter_av && idx > AvFILLp(av)) {
+        return FALSE;
+    }
+    if (idx <= AvFILLp(av) && AvARRAY(av) && AvARRAY(av)[idx]
+        && AvARRAY(av)[idx] != &PL_sv_undef) {
+        return jit_sv_store_nv_safe(aTHX_ AvARRAY(av)[idx], val);
+    }
+    {
+        SV *nsv = newSVnv(val);
+        if (!av_store(av, idx, nsv)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_av_store_sv(pTHX_ AV *av, IV idx, SV *val, AV *iter_av)
+{
+    if (!av || !val || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT
+        || idx < 0 || idx > (IV)0x0FFFFFFF || SvGMAGICAL(val)) {
+        return FALSE;
+    }
+    if (av == iter_av && idx > AvFILLp(av)) {
+        return FALSE;
+    }
+    if (idx <= AvFILLp(av) && AvARRAY(av) && AvARRAY(av)[idx]
+        && AvARRAY(av)[idx] != &PL_sv_undef) {
+        return jit_sv_store_sv_safe(aTHX_ AvARRAY(av)[idx], val);
+    }
+    {
+        SV *nsv = newSVsv(val);
+        if (!av_store(av, idx, nsv)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_hv_store_iv(pTHX_ HV *hv, SV *keysv, U32 hash, IV val)
+{
+    HE *he;
+    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv)) {
+        return FALSE;
+    }
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    if (he && HeVAL(he) && HeVAL(he) != &PL_sv_undef) {
+        return jit_sv_store_iv_safe(aTHX_ HeVAL(he), val);
+    }
+    {
+        SV *nsv = newSViv(val);
+        if (!hv_store_ent(hv, keysv, nsv, hash)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val)
+{
+    HE *he;
+    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv)) {
+        return FALSE;
+    }
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    if (he && HeVAL(he) && HeVAL(he) != &PL_sv_undef) {
+        return jit_sv_store_nv_safe(aTHX_ HeVAL(he), val);
+    }
+    {
+        SV *nsv = newSVnv(val);
+        if (!hv_store_ent(hv, keysv, nsv, hash)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_hv_store_sv(pTHX_ HV *hv, SV *keysv, U32 hash, SV *val)
+{
+    HE *he;
+    if (!hv || !keysv || !val || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv) || SvGMAGICAL(val)) {
+        return FALSE;
+    }
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    if (he && HeVAL(he) && HeVAL(he) != &PL_sv_undef) {
+        if (SvREFCNT(HeVAL(he)) > 1) {
+            return FALSE;
+        }
+        return jit_sv_store_sv_safe(aTHX_ HeVAL(he), val);
+    }
+    {
+        SV *nsv = newSVsv(val);
+        if (!hv_store_ent(hv, keysv, nsv, hash)) {
+            SvREFCNT_dec(nsv);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_hv_delete_safe(pTHX_ HV *hv, SV *keysv, U32 hash, bool want_val, SV **out_sv)
+{
+    HE *he;
+    SV *ret;
+    if (!hv || !keysv || (SvFLAGS(hv) & JIT_HV_PLAIN_MASK) != JIT_HV_PLAIN_EXPECT
+        || !SvOK(keysv) || SvROK(keysv) || SvGMAGICAL(keysv)
+        || (want_val && !out_sv)) {
+        return FALSE;
+    }
+    he = hv_fetch_ent(hv, keysv, 0, hash);
+    if (!he) {
+        if (want_val) {
+            *out_sv = &PL_sv_undef;
+        }
+        return TRUE;
+    }
+    {
+        SV *v = HeVAL(he);
+        if (v && v != &PL_sv_undef) {
+            if (SvROK(v) || SvOBJECT(v) || SvMAGICAL(v) || SvREADONLY(v)
+                || (SvFLAGS(v) & SVf_PROTECT) || SvTYPE(v) > SVt_PVMG) {
+                return FALSE;
+            }
+        }
+    }
+    ret = hv_delete_ent(hv, keysv, want_val ? 0 : G_DISCARD, hash);
+    if (want_val) {
+        *out_sv = ret ? ret : &PL_sv_undef;
+    }
+    return TRUE;
+}
+
+bool
+jit_check_list_no_alias(pTHX_ SV **list_base, IV list_cnt, SV *sv)
+{
+    IV i;
+    PERL_UNUSED_CONTEXT;
+    if (!sv || list_cnt < 0 || list_cnt > 256) {
+        return FALSE;
+    }
+    for (i = 0; i < list_cnt; i++) {
+        if (list_base[i] == sv) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_preheader_key_info(pTHX_ SV *keysv, JitDynKey *out)
+{
+    STRLEN len = 0;
+    const char *pv;
+    U32 hash;
+    HEK *found_hek = NULL;
+
+    if (!keysv || !out || !SvPOK(keysv) || SvGMAGICAL(keysv)
+        || SvROK(keysv) || SvUTF8(keysv)) {
+        return FALSE;
+    }
+
+    if (SvIsCOW_shared_hash(keysv)) {
+        HEK *hek = SvSHARED_HEK_FROM_PV(SvPVX_const(keysv));
+        out->shared_hek = hek;
+        out->hash       = hek->hek_hash;
+        out->pad_unused = 0;
+        return TRUE;
+    }
+
+    pv = SvPV_nomg(keysv, len);
+    PERL_HASH(hash, pv, len);
+
+    if (PL_strtab && HvARRAY(PL_strtab)) {
+        HE *he = HvARRAY(PL_strtab)[hash & HvMAX(PL_strtab)];
+        for (; he != NULL; he = HeNEXT(he)) {
+            HEK *hek = HeKEY_hek(he);
+            if (hek && hek->hek_hash == hash && hek->hek_len == (I32)len
+                && !HEK_UTF8(hek) && memcmp(HEK_KEY(hek), pv, len) == 0) {
+                found_hek = hek;
+                break;
+            }
+        }
+    }
+
+    out->shared_hek = found_hek;
+    out->hash       = hash;
+    out->pad_unused = 0;
+    return TRUE;
+}
+
+void
+jit_sv_setiv_safe(pTHX_ SV *sv, IV val)
+{
+    if (jit_sv_flags_writable_iv(SvFLAGS(sv))) {
+        SvIV_set(sv, val);
+    }
+    else {
+        sv_setiv(sv, val);
+    }
+}
+
+void
+jit_sv_setnv_safe(pTHX_ SV *sv, NV val)
+{
+    if (jit_sv_flags_writable_nv(SvFLAGS(sv))) {
+        SvNV_set(sv, val);
+    }
+    else {
+        sv_setnv(sv, val);
+    }
+}
+
+bool
+jit_sv_length(pTHX_ SV *sv, IV *out_len)
+{
+    STRLEN len = 0;
+    if (!sv || SvGMAGICAL(sv) || !SvOK(sv) || SvROK(sv)) {
+        return FALSE;
+    }
+    if (SvPOK(sv)) {
+        *out_len = SvUTF8(sv) ? (IV)sv_len_utf8_nomg(sv) : (IV)SvCUR(sv);
+        return TRUE;
+    }
+    if (SvIOK(sv) || SvNOK(sv)) {
+        (void)SvPV_nomg_const(sv, len);
+        *out_len = (IV)len;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool
+jit_sv_cmp_str(pTHX_ SV *a, SV *b, IV *out_cmp)
+{
+    if (!a || !b || SvGMAGICAL(a) || SvGMAGICAL(b) || SvROK(a) || SvROK(b)
+        || !SvOK(a) || !SvOK(b)) {
+        return FALSE;
+    }
+    if ((SvFLAGS(a) & (SVf_POK | SVf_UTF8)) == SVf_POK
+        && (SvFLAGS(b) & (SVf_POK | SVf_UTF8)) == SVf_POK) {
+        STRLEN la = SvCUR(a);
+        STRLEN lb = SvCUR(b);
+        STRLEN lmin = (la < lb) ? la : lb;
+        int c = lmin ? memcmp(SvPVX_const(a), SvPVX_const(b), lmin) : 0;
+        if (c == 0) {
+            *out_cmp = (la < lb) ? -1 : ((la > lb) ? 1 : 0);
+        }
+        else {
+            *out_cmp = (c < 0) ? -1 : 1;
+        }
+        return TRUE;
+    }
+    if (SvPOK(a) && SvUTF8(a) && !is_utf8_string((const U8 *)SvPVX_const(a), SvCUR(a))) {
+        return FALSE;
+    }
+    if (SvPOK(b) && SvUTF8(b) && !is_utf8_string((const U8 *)SvPVX_const(b), SvCUR(b))) {
+        return FALSE;
+    }
+    *out_cmp = (IV)sv_cmp_flags(a, b, 0);
+    return TRUE;
+}
+
+bool
+jit_sv_ord(pTHX_ SV *sv, IV *out_ord)
+{
+    STRLEN len = 0;
+    const char *pv;
+    if (!sv || SvGMAGICAL(sv) || !SvOK(sv) || SvROK(sv)) {
+        return FALSE;
+    }
+    pv = SvPV_nomg_const(sv, len);
+    if (len == 0) {
+        *out_ord = 0;
+        return TRUE;
+    }
+    if (SvUTF8(sv)) {
+        if (!isUTF8_CHAR((const U8 *)pv, (const U8 *)pv + len)) {
+            return FALSE;
+        }
+        *out_ord = (IV)utf8_to_uvchr_buf((const U8 *)pv, (const U8 *)pv + len, NULL);
+    }
+    else {
+        *out_ord = (IV)(U8)pv[0];
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out_pos)
+{
+    const char *big_pv, *lit_pv, *found;
+    STRLEN blen, llen;
+    IV start;
+    if (!big || !little || SvGMAGICAL(big) || SvGMAGICAL(little)
+        || SvROK(big) || SvROK(little)
+        || !SvPOK(big) || !SvPOK(little) || SvUTF8(big) || SvUTF8(little)) {
+        return FALSE;
+    }
+    big_pv = SvPVX_const(big);
+    blen   = SvCUR(big);
+    lit_pv = SvPVX_const(little);
+    llen   = SvCUR(little);
+
+    start = has_offset ? offset : 0;
+    if (start < 0) {
+        start = 0;
+    }
+    if (llen == 0) {
+        *out_pos = (start > (IV)blen) ? (IV)blen : start;
+        return TRUE;
+    }
+    if (start > (IV)blen || (STRLEN)(blen - (STRLEN)start) < llen) {
+        *out_pos = -1;
+        return TRUE;
+    }
+    if (llen == 1) {
+        found = (const char *)memchr(big_pv + start, (unsigned char)lit_pv[0],
+                                     blen - (STRLEN)start);
+    }
+    else {
+        found = ninstr(big_pv + start, big_pv + blen, lit_pv, lit_pv + llen);
+    }
+    *out_pos = found ? (IV)(found - big_pv) : -1;
+    return TRUE;
+}
+
+bool
+jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
+{
+    if (!dst || !src || dst == &PL_sv_undef || SvREADONLY(dst)
+        || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
+        || SvROK(dst) || SvTYPE(dst) > SVt_PVMG || SvGMAGICAL(src)) {
+        return FALSE;
+    }
+    if (SvPADMY(dst) && !SvPADTMP(dst)) {
+        SvPADSTALE_off(dst);
+    }
+    if (dst != src) {
+        if ((SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+            && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK
+            && SvCUR(src) < SvLEN(dst)) {
+            STRLEN slen = SvCUR(src);
+            char *dpv = SvPVX(dst);
+            if (slen == 1) {
+                dpv[0] = SvPVX_const(src)[0];
+                dpv[1] = '\0';
+            }
+            else if (slen > 0) {
+                memcpy(dpv, SvPVX_const(src), slen);
+                dpv[slen] = '\0';
+            }
+            else {
+                dpv[0] = '\0';
+            }
+            SvCUR_set(dst, slen);
+            SvPOK_only(dst);
+            return TRUE;
+        }
+        sv_setsv_nomg(dst, src);
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_set_undef_safe(pTHX_ SV *dst)
+{
+    if (!dst || dst == &PL_sv_undef || SvREADONLY(dst)
+        || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
+        || SvROK(dst) || SvTYPE(dst) > SVt_PVMG) {
+        return FALSE;
+    }
+    if (SvPADMY(dst) && !SvPADTMP(dst)) {
+        SvPADSTALE_off(dst);
+    }
+    sv_set_undef(dst);
+    return TRUE;
+}
+
+void
+jit_sv_clear_padlocal(pTHX_ SV *sv)
+{
+    if (!sv || SvREFCNT(sv) > 1) {
+        return;
+    }
+    if (SvOK(sv) || SvROK(sv)) {
+        sv_set_undef(sv);
+    }
+    SvPADSTALE_on(sv);
+}
+
+bool
+jit_sv_append_sv(pTHX_ SV *dst, SV *src)
+{
+    if (!dst || !src || dst == &PL_sv_undef || SvREADONLY(dst)
+        || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
+        || SvTYPE(dst) > SVt_PVMG || SvGMAGICAL(src)
+        || !SvOK(dst) || !SvOK(src)
+        || SvROK(dst) || SvROK(src)) {
+        return FALSE;
+    }
+    if (dst != src
+        && (SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+        && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK) {
+        STRLEN dcur = SvCUR(dst);
+        STRLEN scur = SvCUR(src);
+        if (dcur + scur < SvLEN(dst)) {
+            char *dpv = SvPVX(dst);
+            memcpy(dpv + dcur, SvPVX_const(src), scur);
+            dcur += scur;
+            SvCUR_set(dst, dcur);
+            dpv[dcur] = '\0';
+            SvPOK_only(dst);
+            return TRUE;
+        }
+    }
+    sv_catsv_nomg(dst, src);
+    return TRUE;
+}
+
+bool
+jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
+                     U32 type_mask, U8 nargs)
+{
+    UNOP_AUX_item *aux;
+    const char *plain_pv;
+    SSize_t *lengths;
+    STRLEN pos = 0;
+    bool is_append;
+    U8 i;
+
+    if (!dst || !op || !args || dst == &PL_sv_undef || SvREADONLY(dst)
+        || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
+        || SvTYPE(dst) > SVt_PVMG || SvROK(dst) || nargs > 6) {
+        return FALSE;
+    }
+    is_append = (op->op_private & OPpMULTICONCAT_APPEND) ? TRUE : FALSE;
+    if (is_append && (!SvOK(dst) || SvUTF8(dst))) {
+        return FALSE;
+    }
+    aux = cUNOP_AUXx((OP *)op)->op_aux;
+    if (!aux) {
+        return FALSE;
+    }
+    for (i = 0; i < nargs; i++) {
+        U32 kind = (type_mask >> (i * 2)) & 3U;
+        if (kind == 0) {
+            SV *a = args[i].sv;
+            if (!a || a == dst || SvGMAGICAL(a) || SvROK(a) || !SvOK(a) || SvUTF8(a)) {
+                return FALSE;
+            }
+        }
+        else if (kind != 1) {
+            return FALSE;
+        }
+    }
+    plain_pv = aux[PERL_MULTICONCAT_IX_PLAIN_PV].pv;
+    lengths  = &aux[PERL_MULTICONCAT_IX_LENGTHS].ssize;
+
+    for (i = 0; i <= nargs; i++) {
+        if (lengths[i] > 0 && !plain_pv) {
+            return FALSE;
+        }
+    }
+
+    if (!is_append) {
+        if (SvPADMY(dst) && !SvPADTMP(dst)) {
+            SvPADSTALE_off(dst);
+        }
+        sv_setpvn(dst, "", 0);
+        SvUTF8_off(dst);
+    }
+    for (i = 0; i <= nargs; i++) {
+        SSize_t seglen = lengths[i];
+        if (seglen > 0) {
+            sv_catpvn_nomg(dst, plain_pv + pos, (STRLEN)seglen);
+            pos += (STRLEN)seglen;
+        }
+        if (i < nargs) {
+            U32 kind = (type_mask >> (i * 2)) & 3U;
+            if (kind == 0) {
+                STRLEN alen = 0;
+                const char *apv = SvPV_nomg_const(args[i].sv, alen);
+                sv_catpvn_nomg(dst, apv, alen);
+            }
+            else {
+                char numbuf[32];
+                int nlen = my_snprintf(numbuf, sizeof(numbuf), "%" IVdf, args[i].iv);
+                if (nlen > 0 && (size_t)nlen < sizeof(numbuf)) {
+                    sv_catpvn_nomg(dst, numbuf, (STRLEN)nlen);
+                }
+            }
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_ref_str(pTHX_ SV *sv, SV *targ, SV **out_sv)
+{
+    if (!sv || !targ || !out_sv || SvGMAGICAL(sv)) {
+        return FALSE;
+    }
+    if (!SvROK(sv)) {
+        *out_sv = &PL_sv_no;
+        return TRUE;
+    }
+    if (SvREADONLY(targ) || (SvFLAGS(targ) & SVf_PROTECT)
+        || SvMAGICAL(targ) || SvROK(targ) || SvTYPE(targ) > SVt_PVMG) {
+        return FALSE;
+    }
+    {
+        SV *rv = SvRV(sv);
+        if (SvOBJECT(rv)) {
+            HV *stash = SvSTASH(rv);
+            HEK *namehek = stash ? HvNAME_HEK(stash) : NULL;
+            if (!namehek || HEK_UTF8(namehek)) {
+                return FALSE;
+            }
+            sv_setpvn(targ, HEK_KEY(namehek), HEK_LEN(namehek));
+            *out_sv = targ;
+            return TRUE;
+        }
+        sv_setpv(targ, sv_reftype(rv, FALSE));
+        *out_sv = targ;
+        return TRUE;
+    }
+}
+
+bool
+jit_sv_case_fold(pTHX_ SV *src, bool is_uc, SV *targ, SV **out_sv)
+{
+    const char *pv;
+    STRLEN len, i;
+    char *dst;
+
+    if (!src || !targ || !out_sv || src == targ
+        || SvGMAGICAL(src) || SvROK(src) || !SvPOK(src) || SvUTF8(src)) {
+        return FALSE;
+    }
+    if (SvREADONLY(targ) || (SvFLAGS(targ) & SVf_PROTECT)
+        || SvMAGICAL(targ) || SvROK(targ) || SvTYPE(targ) > SVt_PVMG) {
+        return FALSE;
+    }
+    pv  = SvPVX_const(src);
+    len = SvCUR(src);
+    for (i = 0; i < len; i++) {
+        if ((unsigned char)pv[i] >= 0x80) {
+            return FALSE;
+        }
+    }
+    if (SvPADMY(targ) && !SvPADTMP(targ)) {
+        SvPADSTALE_off(targ);
+    }
+    sv_setpvn(targ, "", 0);
+    SvUTF8_off(targ);
+    dst = SvGROW(targ, len + 1);
+    if (is_uc) {
+        for (i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)pv[i];
+            dst[i] = (char)((c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c);
+        }
+    }
+    else {
+        for (i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)pv[i];
+            dst[i] = (char)((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+        }
+    }
+    dst[len] = '\0';
+    SvCUR_set(targ, len);
+    SvPOK_only(targ);
+    *out_sv = targ;
+    return TRUE;
+}
+
+bool
+jit_sv_substr(pTHX_ SV *src, IV off, IV len, bool has_len, SV *targ, SV **out_sv)
+{
+    const char *pv;
+    IV slen, start, take;
+
+    if (!src || !targ || !out_sv || src == targ
+        || SvGMAGICAL(src) || SvROK(src) || !SvPOK(src) || SvUTF8(src)) {
+        return FALSE;
+    }
+    if (SvREADONLY(targ) || (SvFLAGS(targ) & SVf_PROTECT)
+        || SvMAGICAL(targ) || SvROK(targ) || SvTYPE(targ) > SVt_PVMG) {
+        return FALSE;
+    }
+    pv   = SvPVX_const(src);
+    slen = (IV)SvCUR(src);
+    if (off < -slen || off > slen) {
+        return FALSE;
+    }
+    start = (off < 0) ? (slen + off) : off;
+    if (!has_len) {
+        take = slen - start;
+    }
+    else if (len >= 0) {
+        take = (len > slen - start) ? (slen - start) : len;
+    }
+    else {
+        IV end = slen + len;
+        take = (end <= start) ? 0 : (end - start);
+    }
+    if ((SvFLAGS(targ) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+        && (STRLEN)take < SvLEN(targ)) {
+        char *dpv = SvPVX(targ);
+        if (take == 1) {
+            dpv[0] = pv[start];
+            dpv[1] = '\0';
+        }
+        else if (take > 0) {
+            memcpy(dpv, pv + start, (STRLEN)take);
+            dpv[take] = '\0';
+        }
+        else {
+            dpv[0] = '\0';
+        }
+        SvCUR_set(targ, (STRLEN)take);
+        SvPOK_only(targ);
+        *out_sv = targ;
+        return TRUE;
+    }
+    if (SvPADMY(targ) && !SvPADTMP(targ)) {
+        SvPADSTALE_off(targ);
+    }
+    sv_setpvn(targ, pv + start, (STRLEN)take);
+    SvUTF8_off(targ);
+    *out_sv = targ;
+    return TRUE;
+}
+
+bool
+jit_av_pop_shift(pTHX_ AV *av, AV *iter_av, bool is_shift, bool want_val, SV **out_sv)
+{
+    SV *ret;
+    if (!av || av == iter_av
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT
+        || (want_val && !out_sv)) {
+        return FALSE;
+    }
+    if (AvFILLp(av) < 0) {
+        if (want_val) {
+            *out_sv = &PL_sv_undef;
+        }
+        return TRUE;
+    }
+    if (AvARRAY(av)) {
+        SV *v = AvARRAY(av)[is_shift ? 0 : AvFILLp(av)];
+        if (v && v != &PL_sv_undef) {
+            if (SvOBJECT(v) || SvMAGICAL(v) || SvREADONLY(v)
+                || (SvFLAGS(v) & SVf_PROTECT) || SvTYPE(v) > SVt_PVMG) {
+                return FALSE;
+            }
+            if (SvROK(v) && (!want_val || SvOBJECT(SvRV(v)))) {
+                return FALSE;
+            }
+        }
+    }
+    ret = is_shift ? av_shift(av) : av_pop(av);
+    if (!ret || ret == &PL_sv_undef) {
+        if (want_val) {
+            *out_sv = &PL_sv_undef;
+        }
+    }
+    else if (!want_val) {
+        SvREFCNT_dec_NN(ret);
+    }
+    else {
+        *out_sv = sv_2mortal(ret);
+    }
+    return TRUE;
+}
+
+bool
+jit_hv_exists_fallback(pTHX_ HV *hv, SV *keysv, U32 hash, IV *out_exists)
+{
+    if (!hv || !keysv || !out_exists || SvGMAGICAL(keysv) || !SvOK(keysv) || SvROK(keysv)) {
+        return FALSE;
+    }
+    *out_exists = hv_exists_ent(hv, keysv, hash) ? 1 : 0;
+    return TRUE;
+}
+
+bool
+jit_av_push_iv(pTHX_ AV *av, IV val, AV *iter_av)
+{
+    if (!av || av == iter_av
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT) {
+        return FALSE;
+    }
+    av_push(av, newSViv(val));
+    return TRUE;
+}
+
+bool
+jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av)
+{
+    if (!av || av == iter_av
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT) {
+        return FALSE;
+    }
+    av_push(av, newSVnv(val));
+    return TRUE;
+}
+
+bool
+jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av)
+{
+    if (!av || !val || av == iter_av || SvGMAGICAL(val)
+        || (SvFLAGS(av) & JIT_AV_WRITE_MASK) != JIT_AV_WRITE_EXPECT) {
+        return FALSE;
+    }
+    av_push(av, newSVsv(val));
+    return TRUE;
+}
+
