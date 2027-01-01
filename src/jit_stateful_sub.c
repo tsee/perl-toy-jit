@@ -23,6 +23,7 @@
 #define SSUB_MAX_CALLS  16
 #define SSUB_MAX_CCLASS 8
 #define SSUB_MAX_SUBSTR 8
+#define SSUB_MAX_LOOPS  8
 
 #define SSUB_IR_FLAGS \
     (IR_FUNCTION | IR_USE_FRAME_POINTER | IR_OPT_FOLDING | IR_OPT_CFG | IR_OPT_CODEGEN)
@@ -113,6 +114,9 @@ typedef struct {
     OP        *substr_ops[SSUB_MAX_SUBSTR];
     U16        num_substrs;
 
+    OP        *enterloop_ops[SSUB_MAX_LOOPS];
+    U16        num_enterloops;
+
     bool       has_enterloop;
 } SsubCtx;
 
@@ -164,26 +168,25 @@ jit_stateful_sub_deopt_nolocals(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
 }
 
 static I32
-jit_stateful_run_loop_nolocals(pTHX_ CV *cv, OP *enterloop_op, COP *cur_cop,
-                               U8 bdepth, JitStatefulRet *ret)
+jit_stateful_run_loop_nolocals(pTHX_ JitStatefulLoopSite *site, JitStatefulRet *ret)
 {
+    CV *cv = site->cv;
     PAD *saved_comppad = PL_comppad;
     SV **saved_curpad  = PL_curpad;
     I32  saved_depth   = CvDEPTH(cv);
     PADLIST *pl = CvPADLIST(cv);
     I32 new_d = saved_depth + 1;
     if (!pl || new_d > PadlistMAX(pl) || !PadlistARRAY(pl)[new_d]) {
-        return jit_stateful_sub_deopt(aTHX_ cv, enterloop_op,
-                                      cur_cop ? cur_cop : PL_curcop,
+        return jit_stateful_sub_deopt(aTHX_ cv, site->enterloop_op,
+                                      site->cur_cop ? site->cur_cop : PL_curcop,
                                       saved_comppad, saved_curpad, saved_depth,
-                                      bdepth, NULL, 0, NULL, NULL, 0, NULL, 0, ret);
+                                      site->bdepth, NULL, 0, NULL, NULL, 0, NULL, 0, ret);
     }
     CvDEPTH(cv) = new_d;
     PL_comppad  = PadlistARRAY(pl)[new_d];
     PL_curpad   = PadARRAY(PL_comppad);
-    return jit_stateful_run_loop(aTHX_ cv, enterloop_op, cur_cop,
-                                 saved_comppad, saved_curpad,
-                                 saved_depth, bdepth, NULL, 0, ret);
+    return jit_stateful_run_loop(aTHX_ site, saved_comppad, saved_curpad,
+                                 saved_depth, ret);
 }
 
 static bool
@@ -344,6 +347,16 @@ ssub_find_substr(const SsubCtx *sc, const OP *op)
     return -1;
 }
 
+static I32
+ssub_find_enterloop(const SsubCtx *sc, const OP *op)
+{
+    U16 i;
+    for (i = 0; i < sc->num_enterloops; i++) {
+        if (sc->enterloop_ops[i] == op) return (I32)i;
+    }
+    return -1;
+}
+
 /* Check if pushmark_op starts a 0-arg direct call: pushmark -> gv -> entersub */
 static bool
 ssub_is_zero_arg_call(pTHX_ OP *pm, OP **out_gv, OP **out_es, SV **out_dsv,
@@ -388,31 +401,34 @@ typedef struct {
     U16 num_calls;
     U16 num_cclasses;
     U16 num_substrs;
+    U16 num_enterloops;
     bool has_enterloop;
 } SsubSave;
 
 static void
 ssub_save(const SsubCtx *sc, SsubSave *s)
 {
-    s->num_ops       = sc->num_ops;
-    s->num_locals    = sc->num_locals;
-    s->num_outer_svs = sc->num_outer_svs;
-    s->num_calls     = sc->num_calls;
-    s->num_cclasses  = sc->num_cclasses;
-    s->num_substrs   = sc->num_substrs;
-    s->has_enterloop = sc->has_enterloop;
+    s->num_ops        = sc->num_ops;
+    s->num_locals     = sc->num_locals;
+    s->num_outer_svs  = sc->num_outer_svs;
+    s->num_calls      = sc->num_calls;
+    s->num_cclasses   = sc->num_cclasses;
+    s->num_substrs    = sc->num_substrs;
+    s->num_enterloops = sc->num_enterloops;
+    s->has_enterloop  = sc->has_enterloop;
 }
 
 static void
 ssub_restore(SsubCtx *sc, const SsubSave *s)
 {
-    sc->num_ops       = s->num_ops;
-    sc->num_locals    = s->num_locals;
-    sc->num_outer_svs = s->num_outer_svs;
-    sc->num_calls     = s->num_calls;
-    sc->num_cclasses  = s->num_cclasses;
-    sc->num_substrs   = s->num_substrs;
-    sc->has_enterloop = s->has_enterloop;
+    sc->num_ops        = s->num_ops;
+    sc->num_locals     = s->num_locals;
+    sc->num_outer_svs  = s->num_outer_svs;
+    sc->num_calls      = s->num_calls;
+    sc->num_cclasses   = s->num_cclasses;
+    sc->num_substrs    = s->num_substrs;
+    sc->num_enterloops = s->num_enterloops;
+    sc->has_enterloop  = s->has_enterloop;
 }
 
 static bool
@@ -456,9 +472,11 @@ ssub_discover_from(pTHX_ SsubCtx *sc, OP *op, COP *cur_cop, U16 depth,
         if (t == OP_ENTERLOOP) {
             OP *ll = cLOOPx(op)->op_lastop;
             if (!ll || ll->op_type != OP_LEAVELOOP
-                || (op->op_flags & ~(OPf_WANT | OPf_PARENS)) != 0) {
+                || (op->op_flags & ~(OPf_WANT | OPf_PARENS)) != 0
+                || sc->num_enterloops >= SSUB_MAX_LOOPS) {
                 return FALSE;
             }
+            sc->enterloop_ops[sc->num_enterloops++] = op;
             sc->has_enterloop = TRUE;
             sc->ops[sc->num_ops++] = op;
             return TRUE;
@@ -1205,6 +1223,23 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
             }
         }
         reg->num_cclass_specs = sc.num_cclasses;
+    }
+
+    if (sc.num_enterloops > 0) {
+        reg->stateful_loop_sites = (JitStatefulLoopSite *)calloc(sc.num_enterloops,
+                                                                 sizeof(JitStatefulLoopSite));
+        if (!reg->stateful_loop_sites) {
+            PL_curpad = saved_curpad;
+            jit_region_release(aTHX_ reg, TRUE);
+            return NULL;
+        }
+        for (i = 0; i < sc.num_enterloops; i++) {
+            reg->stateful_loop_sites[i].cv           = cv;
+            reg->stateful_loop_sites[i].enterloop_op = sc.enterloop_ops[i];
+            reg->stateful_loop_sites[i].locals       = reg->stateful_locals;
+            reg->stateful_loop_sites[i].num_locals   = reg->num_stateful_locals;
+        }
+        reg->num_stateful_loop_sites = sc.num_enterloops;
     }
 
     /* Pin outer SVs, dispatch SVs, and per-site substr scratch SVs */
@@ -2757,35 +2792,35 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
             }
 
             case OP_ENTERLOOP: {
+                I32 lidx = ssub_find_enterloop(&sc, op);
+                JitStatefulLoopSite *lsite;
                 ir_ref rc;
-                if (has_locals) {
-                    ir_ref la[11];
-                    U32 n = 0;
-#ifdef MULTIPLICITY
-                    la[n++] = thx_ref;
-#endif
-                    la[n++] = ir_CONST_ADDR(cv);
-                    la[n++] = ir_CONST_ADDR(op);
-                    la[n++] = ir_CONST_ADDR(cur_cop);
-                    la[n++] = ir_LOAD_A(old_comppad_slot);
-                    la[n++] = ir_LOAD_A(old_curpad_slot);
-                    la[n++] = ir_LOAD_I32(old_depth_slot);
-                    la[n++] = ir_CONST_U8(bdepth);
-                    la[n++] = ir_CONST_ADDR(reg->stateful_locals);
-                    la[n++] = ir_CONST_U16(reg->num_stateful_locals);
-                    la[n++] = out_ret_ref;
-                    rc = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_run_loop), n, la);
+                if (lidx < 0 || lidx >= (I32)reg->num_stateful_loop_sites) {
+                    goto compile_fail;
                 }
-                else {
+                lsite          = &reg->stateful_loop_sites[lidx];
+                lsite->cur_cop = cur_cop;
+                lsite->bdepth  = bdepth;
+                if (has_locals) {
                     ir_ref la[6];
                     U32 n = 0;
 #ifdef MULTIPLICITY
                     la[n++] = thx_ref;
 #endif
-                    la[n++] = ir_CONST_ADDR(cv);
-                    la[n++] = ir_CONST_ADDR(op);
-                    la[n++] = ir_CONST_ADDR(cur_cop);
-                    la[n++] = ir_CONST_U8(bdepth);
+                    la[n++] = ir_CONST_ADDR(lsite);
+                    la[n++] = ir_LOAD_A(old_comppad_slot);
+                    la[n++] = ir_LOAD_A(old_curpad_slot);
+                    la[n++] = ir_LOAD_I32(old_depth_slot);
+                    la[n++] = out_ret_ref;
+                    rc = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_run_loop), n, la);
+                }
+                else {
+                    ir_ref la[3];
+                    U32 n = 0;
+#ifdef MULTIPLICITY
+                    la[n++] = thx_ref;
+#endif
+                    la[n++] = ir_CONST_ADDR(lsite);
                     la[n++] = out_ret_ref;
                     rc = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_run_loop_nolocals), n, la);
                 }

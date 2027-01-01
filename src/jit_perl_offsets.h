@@ -29,6 +29,9 @@
 #define JIT_OFF_HE_VAL        offsetof(HE, he_valu.hent_val)
 #define JIT_OFF_HEK_HASH      offsetof(HEK, hek_hash)
 #define JIT_OFF_XPVMG_STASH   offsetof(XPVMG, xmg_stash)
+#define JIT_OFF_GV_GP         offsetof(GV, sv_u.svu_gp)
+#define JIT_OFF_GP_CV         offsetof(GP, gp_cv)
+#define JIT_OFF_XPVCV_ROOT    offsetof(XPVCV, xcv_root_u.xcv_root)
 
 #ifdef ObjectFIELDS
 #  define JIT_OFF_XPVOBJ_MAXFIELD offsetof(XPVOBJ, xobject_maxfield)
@@ -55,8 +58,9 @@ STATIC_ASSERT_DECL(sizeof(((SV *)0)->sv_flags)  == 4);
 STATIC_ASSERT_DECL(sizeof(((SV *)0)->sv_refcnt) == 4);
 STATIC_ASSERT_DECL(sizeof(void *)               == 8);
 STATIC_ASSERT_DECL(sizeof(Stack_off_t) == 4 || sizeof(Stack_off_t) == 8);
-STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(perldb)      == 4);
-STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(sig_pending) == 4);
+STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(perldb)         == 4);
+STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(sig_pending)    == 4);
+STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(sub_generation) == 4);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(tmps_ix)     == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(tmps_floor)  == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curpm)       == 8);
@@ -140,6 +144,7 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
     AV *av       = NULL;
     HV *hv       = NULL;
     SV *rv       = NULL;
+    CV *cv_chk   = NULL;
 #ifdef ObjectFIELDS
     SV *obj      = NULL;
 #endif
@@ -309,9 +314,21 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
     }
 #endif
 
+    /* 8b. GV / GP / CV offsets */
+    cv_chk = (CV *)newSV_type(SVt_PVCV);
+    if (!PL_defgv || !isGV(PL_defgv) || !GvGP(PL_defgv)
+        || (const void *)((const char *)PL_defgv + JIT_OFF_GV_GP) != (const void *)&PL_defgv->sv_u.svu_gp
+        || (const void *)((const char *)GvGP(PL_defgv) + JIT_OFF_GP_CV) != (const void *)&GvGP(PL_defgv)->gp_cv
+        || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_ROOT) != (const void *)&CvROOT(cv_chk)) {
+        err = "GV / GP / XPVCV layout mismatch";
+        ok = FALSE;
+        goto cleanup;
+    }
+
     /* 9. Interpreter field addresses */
     if (JIT_C_PL_FIELD_PTR(curpad) != (const void *)&PL_curpad
         || JIT_C_PL_FIELD_PTR(sig_pending) != (const void *)&PL_sig_pending
+        || JIT_C_PL_FIELD_PTR(sub_generation) != (const void *)&PL_sub_generation
         || JIT_C_PL_FIELD_PTR(perldb) != (const void *)&PL_perldb
         || JIT_C_PL_FIELD_PTR(stack_sp) != (const void *)&PL_stack_sp
         || JIT_C_PL_FIELD_PTR(stack_base) != (const void *)&PL_stack_base
@@ -359,6 +376,7 @@ cleanup:
     if (av)       SvREFCNT_dec((SV *)av);
     if (rv)       SvREFCNT_dec(rv);
     if (hv)       SvREFCNT_dec((SV *)hv);
+    if (cv_chk)   SvREFCNT_dec((SV *)cv_chk);
 #ifdef ObjectFIELDS
     if (obj)      SvREFCNT_dec(obj);
 #endif
@@ -375,6 +393,7 @@ jit_verify_perl_abi_fast(pTHX_ const char **err_out)
 
     if (JIT_C_PL_FIELD_PTR(curpad) != (const void *)&PL_curpad
         || JIT_C_PL_FIELD_PTR(sig_pending) != (const void *)&PL_sig_pending
+        || JIT_C_PL_FIELD_PTR(sub_generation) != (const void *)&PL_sub_generation
         || JIT_C_PL_FIELD_PTR(perldb) != (const void *)&PL_perldb
         || JIT_C_PL_FIELD_PTR(stack_sp) != (const void *)&PL_stack_sp
         || JIT_C_PL_FIELD_PTR(stack_base) != (const void *)&PL_stack_base

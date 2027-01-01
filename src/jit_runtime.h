@@ -128,6 +128,16 @@ struct JitSubSlot {
     JitSubSlot       *next;
 };
 
+typedef struct {
+    CV              *cv;
+    OP              *enterloop_op;
+    COP             *cur_cop;
+    const PADOFFSET *locals;
+    U16              num_locals;
+    U8               bdepth;
+    JitRegion       *cached_reg;
+} JitStatefulLoopSite;
+
 typedef struct JitStatefulFrame {
     struct JitStatefulFrame *prev;
     CV                      *cv;
@@ -277,9 +287,11 @@ struct JitRegion {
     U8             sub_ret_type;
     U8             loop_sub_eligible;
     U8             has_perl_calls;
-    U16            num_stateful_locals;
-    PADOFFSET     *stateful_locals;
-    void          *sub_inner_fn;
+    U16                  num_stateful_locals;
+    PADOFFSET           *stateful_locals;
+    JitStatefulLoopSite *stateful_loop_sites;
+    U16                  num_stateful_loop_sites;
+    void                *sub_inner_fn;
 };
 
 #define JIT_SUB_VARIADIC       0x01
@@ -360,6 +372,7 @@ void jit_runtime_on_opfree(pTHX_ OP *o);
 /* Shared atomic / telemetry accessors for codegen */
 U32  jit_runtime_disabled_threads(void);
 U32 *jit_runtime_disabled_threads_addr(void);
+JitStatefulFrame **jit_runtime_stateful_frame_addr(void);
 UV   jit_runtime_max_code_bytes(void);
 void jit_runtime_record_arena_alloc(size_t mapped_delta, size_t used_delta);
 
@@ -444,11 +457,9 @@ I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   JitStatefulRet *ret);
 I32        jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv);
 I32        jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret);
-I32        jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op, COP *cur_cop,
+I32        jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                                  PAD *saved_comppad, SV **saved_curpad,
-                                 I32 saved_depth, U8 bdepth,
-                                 const PADOFFSET *locals, U16 num_locals,
-                                 JitStatefulRet *ret);
+                                 I32 saved_depth, JitStatefulRet *ret);
 I32        jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_locals);
 bool       jit_sv_can_store_sv(pTHX_ SV *dst);
 SV        *jit_sv_mortalcopy_nomagic(pTHX_ SV *sv);

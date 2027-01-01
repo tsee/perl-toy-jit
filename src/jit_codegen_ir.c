@@ -916,16 +916,26 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
     /* 2b. If loop has native early OP_RETURN, verify enclosing CXt_SUB (no eval/outer loop) */
     if (fn.num_ret_sites > 0) {
-        ir_ref ok_ret, if_noret;
+        ir_ref sf_ptr = ir_LOAD_A(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()));
+        ir_ref if_nosf = ir_IF(ir_EQ(sf_ptr, ir_CONST_ADDR(NULL)));
+        ir_ref end_fast, end_slow;
+        ir_IF_TRUE(if_nosf);
+        {
+            ir_ref ok_ret, if_noret;
 #ifdef MULTIPLICITY
-        ok_ret = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_loop_can_return_sub), thx_ref);
+            ok_ret = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_loop_can_return_sub), thx_ref);
 #else
-        ok_ret = ir_CALL(IR_BOOL, ir_CONST_ADDR(jit_loop_can_return_sub));
+            ok_ret = ir_CALL(IR_BOOL, ir_CONST_ADDR(jit_loop_can_return_sub));
 #endif
-        if_noret = ir_IF(ir_EQ(ok_ret, ir_CONST_BOOL(0)));
-        ir_IF_TRUE_cold(if_noret);
-        ir_END_list(bail_list);
-        ir_IF_FALSE(if_noret);
+            if_noret = ir_IF(ir_EQ(ok_ret, ir_CONST_BOOL(0)));
+            ir_IF_TRUE_cold(if_noret);
+            ir_END_list(bail_list);
+            ir_IF_FALSE(if_noret);
+            end_slow = ir_END();
+        }
+        ir_IF_FALSE(if_nosf);
+        end_fast = ir_END();
+        ir_MERGE_2(end_fast, end_slow);
     }
 
     /* 2c. Preheader direct-sub and method-generation invalidation guards MUST run
@@ -933,18 +943,40 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     if (fn.num_call_guards > 0) {
         U16 cg_i;
         for (cg_i = 0; cg_i < fn.num_call_guards; cg_i++) {
-            const JitCallGuard *cg = &reg->call_guards[cg_i];
-            ir_ref ok_cg, if_cg;
+            JitCallGuard *cg = &reg->call_guards[cg_i];
             if (cg->kind == JIT_CGUARD_DIRECT) {
-#ifdef MULTIPLICITY
-                ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
-                                  thx_ref, ir_CONST_ADDR(cg));
-#else
-                ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_direct_cv),
-                                  ir_CONST_ADDR(cg));
-#endif
+                ir_ref cv_ref = ir_CONST_ADDR(cg->cv);
+                if (cg->gv) {
+                    ir_ref gv_ref = ir_CONST_ADDR(cg->gv);
+                    ir_ref gv_f   = ir_LOAD_U32(ir_ADD_OFFSET(gv_ref, (intptr_t)JIT_OFF_SV_FLAGS));
+                    ir_ref if_ngv = ir_IF(ir_NE(ir_AND_U32(gv_f, ir_CONST_U32(SVTYPEMASK)),
+                                                ir_CONST_U32(SVt_PVGV)));
+                    ir_ref gp, if_ngp, gp_cv, if_ncv;
+                    ir_IF_TRUE_cold(if_ngv);
+                    ir_END_list(bail_list);
+                    ir_IF_FALSE(if_ngv);
+                    gp     = ir_LOAD_A(ir_ADD_OFFSET(gv_ref, (intptr_t)JIT_OFF_GV_GP));
+                    if_ngp = ir_IF(ir_EQ(gp, ir_CONST_ADDR(NULL)));
+                    ir_IF_TRUE_cold(if_ngp);
+                    ir_END_list(bail_list);
+                    ir_IF_FALSE(if_ngp);
+                    gp_cv  = ir_LOAD_A(ir_ADD_OFFSET(gp, (intptr_t)JIT_OFF_GP_CV));
+                    if_ncv = ir_IF(ir_NE(gp_cv, cv_ref));
+                    ir_IF_TRUE_cold(if_ncv);
+                    ir_END_list(bail_list);
+                    ir_IF_FALSE(if_ncv);
+                }
+                {
+                    ir_ref cv_any = ir_LOAD_A(ir_ADD_OFFSET(cv_ref, (intptr_t)JIT_OFF_SV_ANY));
+                    ir_ref croot  = ir_LOAD_A(ir_ADD_OFFSET(cv_any, (intptr_t)JIT_OFF_XPVCV_ROOT));
+                    ir_ref if_nrt = ir_IF(ir_NE(croot, ir_CONST_ADDR(cg->cv_root)));
+                    ir_IF_TRUE_cold(if_nrt);
+                    ir_END_list(bail_list);
+                    ir_IF_FALSE(if_nrt);
+                }
             }
             else {
+                ir_ref ok_cg, if_cg;
 #ifdef MULTIPLICITY
                 ok_cg = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
                                   thx_ref, ir_CONST_ADDR(cg));
@@ -952,11 +984,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ok_cg = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_check_method_gen),
                                   ir_CONST_ADDR(cg));
 #endif
+                if_cg = ir_IF(ir_EQ(ok_cg, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_cg);
+                ir_END_list(bail_list);
+                ir_IF_FALSE(if_cg);
             }
-            if_cg = ir_IF(ir_EQ(ok_cg, ir_CONST_BOOL(0)));
-            ir_IF_TRUE_cold(if_cg);
-            ir_END_list(bail_list);
-            ir_IF_FALSE(if_cg);
         }
     }
 
