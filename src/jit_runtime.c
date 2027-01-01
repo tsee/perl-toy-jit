@@ -841,10 +841,22 @@ jit_enteriter_pop_list(pTHX)
 }
 
 void
-jit_loop_exit_push_want(pTHX_ U8 want_mode)
+jit_loop_exit_push_want(pTHX_ U8 want_mode, bool is_last)
 {
-    if (want_mode == OPf_WANT_SCALAR || want_mode == OPf_WANT_LIST
-        || (want_mode == 0 && GIMME_V != G_VOID)) {
+    U8 g = want_mode;
+    if (g == 0) {
+        U8 gimme = GIMME_V;
+        g = (gimme == G_SCALAR) ? OPf_WANT_SCALAR
+          : (gimme == G_LIST)   ? OPf_WANT_LIST : OPf_WANT_VOID;
+    }
+    if (is_last) {
+        if (g == OPf_WANT_SCALAR) {
+            rpp_extend(1);
+            rpp_push_1(&PL_sv_undef);
+        }
+    }
+    else if (g == OPf_WANT_SCALAR || g == OPf_WANT_LIST) {
+        rpp_extend(1);
         rpp_push_1(&PL_sv_no);
     }
 }

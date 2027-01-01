@@ -81,6 +81,8 @@ typedef struct {
     I32            ary_av_val;
     I32            ary_base_val;
     I32            ary_fill_val;
+    I32            const_true_val;
+    I32            const_false_val;
     I32            iter_elem_var;
     I32            ary_ix_var;
     bool           op_wants_f64[JIT_FE_MAX_OPS];
@@ -118,6 +120,7 @@ typedef struct {
 
     /* Exits to exit_bb */
     U16            exit_preds[JIT_MAX_PREDS];
+    bool           exit_pred_is_last[JIT_MAX_PREDS];
     U16            num_exit_preds;
 } FeCtx;
 
@@ -2491,12 +2494,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         || (fe->fn->kind == JIT_LOOP_PATTERN_C && bb_id == fe->header_bb)) {
         OP *sig_resume = (fe->fn->kind == JIT_LOOP_PATTERN_C) ? fe->cond_start : fe->body_start;
         COP *sig_cop = cur_cop;
+        I32 snap_id, sig_ins;
         if (!sig_cop && fe->body_start && fe->body_start->op_type == OP_NEXTSTATE) {
             sig_cop = (COP *)fe->body_start;
         }
-        I32 snap_id = fe_build_snap(fe, sig_resume, sig_cop, 0, TRUE,
-                                    cur_vals, NULL, 0, -1);
-        I32 sig_ins;
+        snap_id = fe_build_snap(fe, sig_resume, sig_cop, 0, TRUE,
+                                cur_vals, NULL, 0, -1);
         if (snap_id < 0) {
             return FALSE;
         }
@@ -4491,6 +4494,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
         case OP_LAST: {
             if (sp != 0 || fe->num_exit_preds >= JIT_MAX_PREDS) return FALSE;
+            fe->exit_pred_is_last[fe->num_exit_preds] = TRUE;
             fe->exit_preds[fe->num_exit_preds++] = bb_id;
             if (!jit_ir_emit_jmp(fe->fn, bb_id, fe->exit_bb)) return FALSE;
             terminated = TRUE;
@@ -4695,6 +4699,9 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
     fn->exit_bb = fe.exit_bb;
 
     /* Emit preheader entry variables + Pattern A bounds / Pattern B array / Pattern L list */
+    fe.const_true_val  = jit_ir_emit_const_bool(fn, fe.preheader_bb, TRUE);
+    fe.const_false_val = jit_ir_emit_const_bool(fn, fe.preheader_bb, FALSE);
+    if (fe.const_true_val < 0 || fe.const_false_val < 0) return FALSE;
     if (fn->kind == JIT_LOOP_PATTERN_B) {
         I32 av = jit_ir_emit(fn, fe.preheader_bb, JIR_ARY_AV, JT_AV, JIT_VAL_NONE, JIT_VAL_NONE);
         I32 ab = jit_ir_emit(fn, fe.preheader_bb, JIR_ARY_BASE, JT_VOID, JIT_VAL_NONE, JIT_VAL_NONE);
@@ -4987,8 +4994,32 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
             }
         }
     }
-    if (!jit_ir_emit_ret_exit(fn, fe.exit_bb)) {
-        return fe_reject(&fe, "lower", "phi_or_exit_failed", entry_op);
+    {
+        bool any_last = FALSE;
+        bool all_last = TRUE;
+        I32 is_last_phi = JIT_VAL_NONE;
+        U16 e;
+        for (e = 0; e < fe.num_exit_preds; e++) {
+            if (fe.exit_pred_is_last[e]) any_last = TRUE;
+            else all_last = FALSE;
+        }
+        if (any_last && !all_last) {
+            is_last_phi = jit_ir_emit_phi(fn, fe.exit_bb, JT_BOOL, fe.num_exit_preds);
+            if (is_last_phi < 0) return FALSE;
+            for (e = 0; e < fe.num_exit_preds; e++) {
+                jit_ir_phi_set_arg(fn, is_last_phi, e, fe.exit_preds[e],
+                                   fe.exit_pred_is_last[e] ? fe.const_true_val : fe.const_false_val);
+            }
+        }
+        if (!jit_ir_emit_ret_exit(fn, fe.exit_bb)) {
+            return fe_reject(&fe, "lower", "phi_or_exit_failed", entry_op);
+        }
+        if (all_last) {
+            fn->insns[fn->blocks[fe.exit_bb].last_ins].imm_u8 = 1;
+        }
+        else if (is_last_phi >= 0) {
+            fn->insns[fn->blocks[fe.exit_bb].last_ins].op1 = is_last_phi;
+        }
     }
 
     jit_ir_gvn(fn);

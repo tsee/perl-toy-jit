@@ -107,17 +107,17 @@ jit_frontend\$(OBJ_EXT) : src/jit_frontend.c src/jit_frontend.h src/jit_ir.h src
 jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h src/jit_frontend.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_codegen_ir.c
 
-minilua : vendor/ir/dynasm/minilua.c
-	$host_cc -O2 vendor/ir/dynasm/minilua.c -lm -o minilua
+minilua\$(EXE_EXT) : vendor/ir/dynasm/minilua.c
+	$host_cc -O2 vendor/ir/dynasm/minilua.c -lm -o minilua\$(EXE_EXT)
 
-$ir_emit_h : $ir_dasc minilua
-	./minilua vendor/ir/dynasm/dynasm.lua $dasm_flags -o $ir_emit_h $ir_dasc
+$ir_emit_h : $ir_dasc minilua\$(EXE_EXT)
+	./minilua\$(EXE_EXT) vendor/ir/dynasm/dynasm.lua $dasm_flags -o $ir_emit_h $ir_dasc
 
-gen_ir_fold_hash : vendor/ir/gen_ir_fold_hash.c vendor/ir/ir_strtab.c vendor/ir/ir.h
-	$host_cc -O2 -Ivendor/ir vendor/ir/gen_ir_fold_hash.c -o gen_ir_fold_hash
+gen_ir_fold_hash\$(EXE_EXT) : vendor/ir/gen_ir_fold_hash.c vendor/ir/ir_strtab.c vendor/ir/ir.h
+	$host_cc -O2 -Ivendor/ir vendor/ir/gen_ir_fold_hash.c -o gen_ir_fold_hash\$(EXE_EXT)
 
-vendor/ir/ir_fold_hash.h : gen_ir_fold_hash vendor/ir/ir_fold.h vendor/ir/ir.h
-	./gen_ir_fold_hash < vendor/ir/ir_fold.h > vendor/ir/ir_fold_hash.h
+vendor/ir/ir_fold_hash.h : gen_ir_fold_hash\$(EXE_EXT) vendor/ir/ir_fold.h vendor/ir/ir.h
+	./gen_ir_fold_hash\$(EXE_EXT) < vendor/ir/ir_fold.h > vendor/ir/ir_fold_hash.h
 
 MAKE_FRAG
 

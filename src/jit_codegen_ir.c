@@ -447,6 +447,7 @@ jit_cg_free_region(JitRegion *reg)
     }
     free(reg->snapshots);
     free(reg->slots_buf);
+    free(reg->call_guards);
     free(reg);
 }
 
@@ -618,6 +619,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 
     ir_ref thx_ref = IR_UNUSED;
     ir_ref live_buf = IR_UNUSED;
+    ir_ref scratch_iv_slot = IR_UNUSED;
     ir_ref perldb, dis_thr, cond_raw, if_raw, bail_raw_op;
 #ifdef PERL_RC_STACK
     ir_ref curstack, cs_flags, cs_info, nonrc_base, if_rc_flags, if_rc_base;
@@ -712,6 +714,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     if (max_live > 0) {
         live_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(max_live * sizeof(JitValue))));
     }
+    scratch_iv_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
 
     /* 1. Fast prologue checks (no deopt_count write on failure) */
     perldb  = ir_LOAD_U32(JIT_PL_ADDR(thx_ref, perldb));
@@ -1813,8 +1816,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 {
                     ir_ref hv_max = ir_LOAD_A(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(hv, (intptr_t)JIT_OFF_SV_ANY)),
                                                             (intptr_t)JIT_OFF_XPVHV_MAX));
-                    ir_ref b_idx  = ir_AND_A(ir_ZEXT_A(hash_u32), hv_max);
-                    ir_ref he     = ir_LOAD_A(ir_ADD_A(hv_arr, ir_SHL_A(b_idx, ir_CONST_ADDR(3))));
+                    ir_ref bucket_idx = ir_AND_A(ir_ZEXT_A(hash_u32), hv_max);
+                    ir_ref he     = ir_LOAD_A(ir_ADD_A(hv_arr, ir_SHL_A(bucket_idx, ir_CONST_ADDR(3))));
                     ir_ref end_null[4];
                     uint32_t step;
 
@@ -1970,7 +1973,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 end_fast = ir_END();
                 ir_IF_FALSE_cold(if_pv);
                 {
-                    ir_ref out_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
+                    ir_ref out_slot = scratch_iv_slot;
                     ir_ref ok, if_fail;
 #ifdef MULTIPLICITY
                     ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_length), thx_ref, sv, out_slot);
@@ -2042,7 +2045,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         ir_IF_FALSE_cold(if_pv);
                         slow_starts[1] = ir_END();
                         ir_MERGE_2(slow_starts[0], slow_starts[1]);
-                        out_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
+                        out_slot = scratch_iv_slot;
 #ifdef MULTIPLICITY
                         ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_cmp_str),
                                        thx_ref, a, b, out_slot);
@@ -2063,7 +2066,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     val_map[cur] = ir_PHI_N(IR_BOOL, 4, vals);
                 }
                 else {
-                    ir_ref out_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
+                    ir_ref out_slot = scratch_iv_slot;
                     ir_ref ok, if_fail, cmp_v;
 #ifdef MULTIPLICITY
                     ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_cmp_str),
@@ -2109,7 +2112,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 slow_1 = ir_END();
                 ir_MERGE_2(slow_0, slow_1);
                 {
-                    ir_ref out_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
+                    ir_ref out_slot = scratch_iv_slot;
                     ir_ref ok, if_fail;
 #ifdef MULTIPLICITY
                     ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_ord), thx_ref, sv, out_slot);
@@ -2130,7 +2133,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
 
             case JIR_SV_INDEX: {
-                ir_ref out_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
+                ir_ref out_slot = scratch_iv_slot;
                 ir_ref has_off  = ir_CONST_BOOL(ins->op3 != JIT_VAL_NONE ? 1 : 0);
                 ir_ref off_val  = (ins->op3 != JIT_VAL_NONE) ? val_map[ins->op3] : ir_CONST_I64(0);
                 ir_ref ok, if_fail;
@@ -2289,8 +2292,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     ir_ref hv_max = ir_LOAD_A(ir_ADD_OFFSET(
                         ir_LOAD_A(ir_ADD_OFFSET(hv, (intptr_t)JIT_OFF_SV_ANY)),
                         (intptr_t)JIT_OFF_XPVHV_MAX));
-                    ir_ref b_idx  = ir_AND_A(ir_ZEXT_A(hash_u32), hv_max);
-                    ir_ref he     = ir_LOAD_A(ir_ADD_A(hv_arr, ir_SHL_A(b_idx, ir_CONST_ADDR(3))));
+                    ir_ref bucket_idx = ir_AND_A(ir_ZEXT_A(hash_u32), hv_max);
+                    ir_ref he     = ir_LOAD_A(ir_ADD_A(hv_arr, ir_SHL_A(bucket_idx, ir_CONST_ADDR(3))));
                     uint32_t step;
                     for (step = 0; step < 4; step++) {
                         ir_ref if_null, he_hek, cond_hit, if_hit;
@@ -2406,12 +2409,15 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
                 }
                 if (fn.want_mode != OPf_WANT_VOID) {
+                    ir_ref is_last_ref = (ins->op1 != JIT_VAL_NONE)
+                                         ? val_map[ins->op1]
+                                         : ir_CONST_BOOL(ins->imm_u8 ? 1 : 0);
 #ifdef MULTIPLICITY
-                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_loop_exit_push_want),
-                              thx_ref, ir_CONST_U8(fn.want_mode));
+                    ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_loop_exit_push_want),
+                              thx_ref, ir_CONST_U8(fn.want_mode), is_last_ref);
 #else
-                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_loop_exit_push_want),
-                              ir_CONST_U8(fn.want_mode));
+                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_loop_exit_push_want),
+                              ir_CONST_U8(fn.want_mode), is_last_ref);
 #endif
                 }
                 ir_RETURN(ir_CONST_ADDR(reg->exit_op));

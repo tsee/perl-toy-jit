@@ -195,7 +195,7 @@ void jit_enteriter_pop_1_av(pTHX);
 void jit_enteriter_pop_2_clean_ivs_def(pTHX);
 void jit_enteriter_pop_1_av_def(pTHX);
 void jit_enteriter_pop_list(pTHX);
-void jit_loop_exit_push_want(pTHX_ U8 want_mode);
+void jit_loop_exit_push_want(pTHX_ U8 want_mode, bool is_last);
 SV  *jit_hv_fetch_rval_fallback(pTHX_ HV *hv, SV *keysv, U32 hash);
 bool jit_preheader_key_info(pTHX_ SV *keysv, JitDynKey *out);
 void jit_sv_setiv_safe(pTHX_ SV *sv, IV val);

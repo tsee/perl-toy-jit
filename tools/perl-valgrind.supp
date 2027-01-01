@@ -60,3 +60,47 @@
    ...
    fun:pthread_create*
 }
+{
+   dstogov_ir_sparse_set_cond
+   Memcheck:Cond
+   fun:ir_sparse_set_in
+   ...
+   fun:ir_gcm
+}
+{
+   dstogov_ir_sparse_set_val8
+   Memcheck:Value8
+   fun:ir_sparse_set_in
+   ...
+   fun:ir_gcm
+}
+{
+   dstogov_ir_gcm_split_cond
+   Memcheck:Cond
+   fun:_push_predecessors*
+   fun:ir_split_partially_dead_node
+   fun:ir_gcm_schedule_late
+   fun:ir_gcm
+}
+{
+   dstogov_ir_gcm_split_val8
+   Memcheck:Value8
+   fun:_push_predecessors*
+   fun:ir_split_partially_dead_node
+   fun:ir_gcm_schedule_late
+   fun:ir_gcm
+}
+{
+   dstogov_ir_gcm_split_direct_cond
+   Memcheck:Cond
+   fun:ir_split_partially_dead_node
+   fun:ir_gcm_schedule_late
+   fun:ir_gcm
+}
+{
+   dstogov_ir_gcm_split_direct_val8
+   Memcheck:Value8
+   fun:ir_split_partially_dead_node
+   fun:ir_gcm_schedule_late
+   fun:ir_gcm
+}
