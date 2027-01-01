@@ -312,6 +312,10 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         fe->out_stack_bool[bb_id]  = bval;
                         sp = 0;
                     }
+                    else if (op->op_type == OP_UNSTACK || op->op_type == OP_NEXTSTATE) {
+                        if (mark_sp != 0) return FALSE;
+                        sp = 0;
+                    }
                     else if (sp != 0) {
                         return FALSE;
                     }
@@ -340,11 +344,17 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
         switch (t) {
         case OP_NULL:
+            op = op->op_next;
+            break;
+
         case OP_UNSTACK:
+            if (mark_sp != 0) return FALSE;
+            sp = 0;
             op = op->op_next;
             break;
 
         case OP_NEXTSTATE:
+            if (mark_sp == 0) sp = 0;
             cur_cop = (COP *)op;
             op = op->op_next;
             break;
@@ -1106,6 +1116,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 target_val = cur_vals[v_idx];
             }
 
+            if (!is_r && (spec.flags & JIT_TRANS_WANT_COUNT)
+                && mark_sp == 0 && op->op_next
+                && (op->op_next->op_type == OP_UNSTACK
+                    || op->op_next->op_type == OP_NEXTSTATE)) {
+                spec.flags &= ~JIT_TRANS_WANT_COUNT;
+            }
             spec_idx = fe->fn->num_trans_specs++;
             fe->fn->trans_specs[spec_idx] = spec;
 

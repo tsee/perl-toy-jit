@@ -91,6 +91,13 @@
     "script": "bench/kernels/c_oo_accessors.pl"
   },
   {
+    "id": "c_string_transforms",
+    "tier": "C",
+    "milestone": "M10",
+    "kind": "steady",
+    "script": "bench/kernels/c_string_transforms.pl"
+  },
+  {
     "id": "d_json_pp_decode",
     "tier": "D",
     "milestone": "M0",

@@ -112,3 +112,10 @@ Revision history for Perl::JIT
       all 15.6k/decode cold exits in JSON::PP::string); fix ex-helem
       LISTOP kid counting; add t/21-m9-sub-jit-expansion.t and
       bench/kernels/c_oo_accessors.pl.
+    - M10: add fast ASCII OP_TRANS/OP_TRANSR (branchless 256-byte LUT, /r,
+      /d, /s, /c, count-only) and constant-replacement ASCII OP_SUBST
+      (literal memchr/memcmp + char-class/+ with ^/\A/$/\z anchors, /g, /r,
+      OPpTRUEBOOL, exact "" vs count return, PL_curpm/RX_SAVED_COPY scoping)
+      in both loops and sub-JIT; fix OP_UNSTACK/OP_NEXTSTATE stack reset in
+      jit_frontend.c; add t/22-m10-trans-and-subst.t and
+      bench/kernels/c_string_transforms.pl.
