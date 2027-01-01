@@ -758,6 +758,7 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
                                 is_method = TRUE;
                                 cg.kind      = JIT_CGUARD_METHOD;
                                 cg.cv        = cv;
+                                cg.cv_root   = CvROOT(cv);
                                 cg.stash     = stash;
                                 memcpy(cg.pkg_name, pname, plen);
                                 cg.pkg_name[plen] = '\0';

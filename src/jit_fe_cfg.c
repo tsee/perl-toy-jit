@@ -2058,6 +2058,9 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
 {
     U16 iter;
     bool changed = TRUE;
+    JitType blk_in_val[JIT_MAX_BLOCKS];
+
+    memset(blk_in_val, 0, sizeof(blk_in_val));
 
     /* Per-expression stack-type propagation over RPO CFG basic blocks */
     for (iter = 0; iter < 8 && changed; iter++) {
@@ -2079,10 +2082,39 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                     break;
                 }
             }
+            if (blk_in_val[bb_id] != JT_VOID) {
+                tstk[0]     = blk_in_val[bb_id];
+                lval_pad[0] = 0;
+                tsp         = 1;
+            }
             for (op = start_op; op && op != fe->leaveloop && op != fe->exit_op; op = op->op_next) {
                 OPCODE t;
-                if (op != start_op && fe_find_bmap(fe, op) >= 0) {
-                    break;
+                if (op != start_op) {
+                    I32 tb = fe_find_bmap(fe, op);
+                    if (tb >= 0) {
+                        U16 tgt = fe->bmap[tb].bb_id;
+                        if (tsp == 1
+                            && op->op_type != OP_AND && op->op_type != OP_OR
+                            && op->op_type != OP_COND_EXPR && op->op_type != OP_NOT
+                            && op->op_type != OP_UNSTACK && op->op_type != OP_NEXTSTATE) {
+                            JitType vt = tstk[0];
+                            if (vt != JT_VOID) {
+                                if (blk_in_val[tgt] == JT_VOID) {
+                                    blk_in_val[tgt] = vt;
+                                    changed = TRUE;
+                                }
+                                else if (vt == JT_F64 && blk_in_val[tgt] == JT_I64) {
+                                    blk_in_val[tgt] = JT_F64;
+                                    changed = TRUE;
+                                }
+                                else if (vt == JT_SV && blk_in_val[tgt] != JT_SV) {
+                                    blk_in_val[tgt] = JT_SV;
+                                    changed = TRUE;
+                                }
+                            }
+                        }
+                        break;
+                    }
                 }
                 t = op->op_type;
                 switch (t) {

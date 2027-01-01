@@ -518,9 +518,22 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     ps->arg_types[a_i] = (U8)at;
                     if (args[a_i].padix != 0) {
                         I32 av = fe_find_var(fe, args[a_i].padix);
-                        if (av >= 0 && !(fe->fn->vars[av].flags & JIT_VAR_LOOP_ITER)) {
-                            ps->arg_padix[a_i] = args[a_i].padix;
+                        if (av >= 0) {
+                            if (fe->fn->vars[av].flags & JIT_VAR_LOOP_ITER) {
+                                if (fe->fn->kind == JIT_LOOP_PATTERN_A) {
+                                    ps->iter_arg_mask |= (U16)(1U << a_i);
+                                }
+                            }
+                            else {
+                                ps->arg_padix[a_i] = args[a_i].padix;
+                            }
                         }
+                    }
+                    else if (fe->fn->kind == JIT_LOOP_PATTERN_A
+                             && fe->fn->iter_is_defgv
+                             && fe->iter_elem_var >= 0
+                             && args[a_i].val_id == cur_vals[fe->iter_elem_var]) {
+                        ps->iter_arg_mask |= (U16)(1U << a_i);
                     }
                 }
 
@@ -555,6 +568,17 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                                               empty_cur, stk, sp, -1);
                     fe->open_mark_snap = saved_oms;
                     if (post_snap < 0) return FALSE;
+                    /* Record live loop-locals so post-call deopt clears SVs_PADSTALE
+                     * and registers save_clearsv for refcounted/aliased locals. */
+                    for (v_i = 0; v_i < fe->fn->num_vars; v_i++) {
+                        const JitVarInfo *vi = &fe->fn->vars[v_i];
+                        if ((vi->flags & JIT_VAR_LOOP_LOCAL) && cur_vals[v_i] >= 0) {
+                            JitSnapSpec *sp_s = &fe->fn->snaps[post_snap];
+                            if (sp_s->num_alive_locals < JIT_MAX_VARS) {
+                                sp_s->alive_local_padix[sp_s->num_alive_locals++] = vi->padix;
+                            }
+                        }
+                    }
                     if (mark_sp == 1) {
                         fe->fn->snaps[post_snap].push_mark_at_base = 1;
                         fe->fn->snaps[post_snap].mark_base_slot    = (U8)marks[0].stk_base;
@@ -2202,11 +2226,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 psnap = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                       cur_vals, stk, sp, -1);
                 if (psnap < 0) return FALSE;
-                marks[mark_sp].snap_id   = psnap;
-                marks[mark_sp].stk_base  = sp;
-                marks[mark_sp].ic        = ic;
-                marks[mark_sp].push_op   = NULL;
-                marks[mark_sp].return_op = NULL;
+                marks[mark_sp].snap_id       = psnap;
+                marks[mark_sp].stk_base      = sp;
+                marks[mark_sp].ic            = ic;
+                marks[mark_sp].push_op       = NULL;
+                marks[mark_sp].push_rv2av_op = NULL;
+                marks[mark_sp].return_op     = NULL;
                 mark_sp++;
                 fe->open_mark_snap = marks[0].snap_id;
                 for (k = 0; k < cnt; k++) {
@@ -2234,11 +2259,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 psnap = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                       cur_vals, stk, sp, -1);
                 if (psnap < 0) return FALSE;
-                marks[mark_sp].snap_id   = psnap;
-                marks[mark_sp].stk_base  = sp;
-                marks[mark_sp].ic        = NULL;
-                marks[mark_sp].push_op   = op->op_next;
-                marks[mark_sp].return_op = NULL;
+                marks[mark_sp].snap_id       = psnap;
+                marks[mark_sp].stk_base      = sp;
+                marks[mark_sp].ic            = NULL;
+                marks[mark_sp].push_op       = op->op_next;
+                marks[mark_sp].push_rv2av_op = NULL;
+                marks[mark_sp].return_op     = NULL;
                 mark_sp++;
                 fe->open_mark_snap = marks[0].snap_id;
                 stk[sp].val_id      = cur_vals[v0];

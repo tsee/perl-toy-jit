@@ -75,6 +75,7 @@ typedef struct {
     U8         is_method;
     U8         want_val;
     U8         argc;
+    U16        iter_arg_mask;
     U8         arg_types[JIT_PERL_CALL_MAX_ARGS];
     PADOFFSET  arg_padix[JIT_PERL_CALL_MAX_ARGS];
 } JitPerlCallRuntime;
@@ -117,6 +118,7 @@ typedef enum {
     DEOPT_DEST_PAD_IV = 0,
     DEOPT_DEST_PAD_NV,
     DEOPT_DEST_PAD_SV,
+    DEOPT_DEST_PAD_LOCAL_ALIVE,
     DEOPT_DEST_EXT_IV,
     DEOPT_DEST_EXT_NV,
     DEOPT_DEST_EXT_SV,
@@ -322,8 +324,8 @@ bool jit_hv_store_iv(pTHX_ HV *hv, SV *keysv, U32 hash, IV val);
 bool jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val);
 bool jit_hv_store_sv(pTHX_ HV *hv, SV *keysv, U32 hash, SV *val);
 bool jit_hv_delete_safe(pTHX_ HV *hv, SV *keysv, U32 hash, bool want_val, SV **out_sv);
-bool jit_check_direct_cv(pTHX_ const JitCallGuard *cg);
-bool jit_check_method_gen(pTHX_ const JitCallGuard *cg);
+bool jit_check_direct_cv(pTHX_ JitCallGuard *cg);
+bool jit_check_method_gen(pTHX_ JitCallGuard *cg);
 bool jit_sv_length(pTHX_ SV *sv, IV *out_len);
 bool jit_sv_cmp_str(pTHX_ SV *a, SV *b, IV *out_cmp);
 bool jit_sv_ord(pTHX_ SV *sv, IV *out_ord);
@@ -358,8 +360,11 @@ JitRegion *jit_runtime_lookup_sub_region(pTHX_ CV *cv);
 void jit_region_retain(JitRegion *reg);
 void jit_region_release(pTHX_ JitRegion *reg, bool release_svs);
 I32  jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
-                   const JitValue *args, SV **out_sv);
+                   const JitValue *args, SV **out_sv, SV **out_mut_iter);
 void jit_rethrow_jmpenv(pTHX_ I32 jmp_ret);
+void jit_pin_loop_elem(pTHX_ SV *sv);
+OP  *jit_deopt_materialize_iter_sv(pTHX_ const DeoptSnapshot *snap,
+                                   const JitValue *live_vals, SV *mut_iter_sv);
 OP  *jit_sub_return_iv(pTHX_ IV val);
 OP  *jit_sub_return_nv(pTHX_ NV val);
 OP  *jit_sub_return_sv(pTHX_ SV *val);

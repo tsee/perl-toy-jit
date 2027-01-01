@@ -1224,6 +1224,18 @@ jit_ir_gvn(JitFunc *fn)
                 bool hit = FALSE;
                 for (c = 0; c < n_canon; c++) {
                     const JitIns *prev = &fn->insns[canon[c]];
+                    bool ptr_eq = (prev->imm_ptr == ins->imm_ptr);
+                    if (!ptr_eq && ins->op == JIR_HV_FETCH_CONST
+                        && prev->op == JIR_HV_FETCH_CONST
+                        && prev->imm_ptr && ins->imm_ptr) {
+                        SV *psv = (SV *)prev->imm_ptr;
+                        SV *isv = (SV *)ins->imm_ptr;
+                        if (SvIsCOW_shared_hash(psv) && SvIsCOW_shared_hash(isv)
+                            && SvSHARED_HEK_FROM_PV(SvPVX_const(psv))
+                               == SvSHARED_HEK_FROM_PV(SvPVX_const(isv))) {
+                            ptr_eq = TRUE;
+                        }
+                    }
                     if ((dom[b] & ((uint64_t)1 << prev->bb_id)) != 0
                         && prev->op == ins->op
                         && prev->type == ins->type
@@ -1231,7 +1243,7 @@ jit_ir_gvn(JitFunc *fn)
                         && prev->op1 == ins->op1
                         && prev->op2 == ins->op2
                         && prev->op3 == ins->op3
-                        && prev->imm_ptr == ins->imm_ptr
+                        && ptr_eq
                         && prev->imm_u32 == ins->imm_u32
                         && prev->imm_u8 == ins->imm_u8) {
                         repl[cur] = canon[c];
@@ -1266,6 +1278,26 @@ jit_ir_gvn(JitFunc *fn)
             U8 a;
             for (a = 0; a < ms->nargs; a++) {
                 ms->arg_vals[a] = jit_ir_resolve_repl(repl, ms->arg_vals[a]);
+            }
+        }
+        else if (fn->insns[u].op == JIR_CALL_SUB_JIT
+                 && fn->insns[u].imm_u32 < fn->num_sub_call_sites) {
+            JitSubCallSite *sc = &fn->sub_call_sites[fn->insns[u].imm_u32];
+            U8 a;
+            for (a = 0; a < sc->actual_argc; a++) {
+                sc->arg_vals[a] = jit_ir_resolve_repl(repl, sc->arg_vals[a]);
+            }
+        }
+        else if (fn->insns[u].op == JIR_CALL_PERL
+                 && fn->insns[u].imm_u32 < fn->num_perl_call_sites) {
+            JitPerlCallSpec *pc = &fn->perl_call_sites[fn->insns[u].imm_u32];
+            U8 a;
+            U16 si;
+            for (a = 0; a < pc->argc; a++) {
+                pc->arg_vals[a] = jit_ir_resolve_repl(repl, pc->arg_vals[a]);
+            }
+            for (si = 0; si < pc->num_spills; si++) {
+                pc->spill_vals[si] = jit_ir_resolve_repl(repl, pc->spill_vals[si]);
             }
         }
     }

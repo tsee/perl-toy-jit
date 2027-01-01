@@ -241,9 +241,16 @@ jit_runtime_lookup_sub_region(pTHX_ CV *cv)
         && e->region->sub_cv == cv
         && e->region->sub_inner_fn != NULL
         && e->region->sub_alive
-        && e->region->sub_gen == PL_sub_generation
         && e->region->deopt_count < JIT_MAX_ENTRY_DEOPTS) {
-        res = e->region;
+        if (e->region->sub_gen == PL_sub_generation) {
+            res = e->region;
+        }
+        else if (!e->region->sub_self_gv
+                 || (isGV(e->region->sub_self_gv) && GvGP(e->region->sub_self_gv)
+                     && GvCV(e->region->sub_self_gv) == cv)) {
+            e->region->sub_gen = PL_sub_generation;
+            res = e->region;
+        }
     }
     JIT_UNLOCK();
     return res;
@@ -1526,6 +1533,10 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
                 sv_setsv(PL_curpad[s->padix], live_vals[s->val_idx].sv);
             }
             break;
+        case DEOPT_DEST_PAD_LOCAL_ALIVE:
+            SvPADSTALE_off(PL_curpad[s->padix]);
+            save_clearsv(&PL_curpad[s->padix]);
+            break;
         case DEOPT_DEST_EXT_IV:
             jit_sv_setiv_safe(aTHX_ s->ext_sv, live_vals[s->val_idx].iv);
             break;
@@ -1582,6 +1593,7 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             case DEOPT_DEST_PAD_IV:
             case DEOPT_DEST_PAD_NV:
             case DEOPT_DEST_PAD_SV:
+            case DEOPT_DEST_PAD_LOCAL_ALIVE:
             case DEOPT_DEST_EXT_IV:
             case DEOPT_DEST_EXT_NV:
             case DEOPT_DEST_EXT_SV:
@@ -1622,23 +1634,28 @@ jit_helper_croak(pTHX_ const char *msg)
 }
 
 bool
-jit_check_direct_cv(pTHX_ const JitCallGuard *cg)
+jit_check_direct_cv(pTHX_ JitCallGuard *cg)
 {
-    if (!cg || !cg->cv || PL_sub_generation != cg->sub_gen) {
+    if (!cg || !cg->cv) {
         return FALSE;
     }
     if (cg->gv) {
         if (!isGV(cg->gv) || !GvGP(cg->gv)) {
             return FALSE;
         }
-        return (GvGP(cg->gv)->gp_cv == cg->cv && CvROOT(cg->cv) == cg->cv_root)
-               ? TRUE : FALSE;
+        if (GvGP(cg->gv)->gp_cv != cg->cv || CvROOT(cg->cv) != cg->cv_root) {
+            return FALSE;
+        }
     }
-    return (CvROOT(cg->cv) == cg->cv_root) ? TRUE : FALSE;
+    else if (CvROOT(cg->cv) != cg->cv_root) {
+        return FALSE;
+    }
+    cg->sub_gen = PL_sub_generation;
+    return TRUE;
 }
 
 bool
-jit_check_method_gen(pTHX_ const JitCallGuard *cg)
+jit_check_method_gen(pTHX_ JitCallGuard *cg)
 {
     HV *cur;
     struct mro_meta *meta;
@@ -1653,9 +1670,14 @@ jit_check_method_gen(pTHX_ const JitCallGuard *cg)
     if (!meta) {
         return FALSE;
     }
-    return (meta->pkg_gen == cg->pkg_gen
-            && meta->cache_gen == cg->cache_gen
-            && PL_sub_generation == cg->sub_gen) ? TRUE : FALSE;
+    if (meta->pkg_gen != cg->pkg_gen || meta->cache_gen != cg->cache_gen) {
+        return FALSE;
+    }
+    if (cg->cv && CvROOT(cg->cv) != cg->cv_root) {
+        return FALSE;
+    }
+    cg->sub_gen = PL_sub_generation;
+    return TRUE;
 }
 
 bool
@@ -2929,7 +2951,8 @@ jit_loop_return_sub_sv(pTHX_ SV *val)
     }
     gimme = (sub_ix >= 0) ? cxstack[sub_ix].blk_gimme : G_VOID;
     if (gimme != G_VOID) {
-        copy = (val && SvTEMP(val)) ? val : sv_mortalcopy(val ? val : &PL_sv_undef);
+        copy = (val && SvTEMP(val) && SvREFCNT(val) == 1 && !SvMAGICAL(val))
+               ? val : sv_mortalcopy(val ? val : &PL_sv_undef);
     }
     jit_unwind_enclosing_blocks(aTHX);
     cxix = cxstack_ix;
@@ -3637,7 +3660,7 @@ jit_sv_subst_ascii(pTHX_ SV *sv, SV *repl_sv, JitSubstSpec *spec,
                 SvCUR_set(buf, new_len);
                 if (out_sv_ptr) *out_sv_ptr = buf;
             }
-            else if (!SvIsCOW(sv) && !SvOOK(sv) && new_len < SvLEN(sv)) {
+            else if (sv != repl_sv && !SvIsCOW(sv) && !SvOOK(sv) && new_len < SvLEN(sv)) {
                 /* Ultra-fast in-place single-match update (zero allocs!) */
                 char *dp = SvPVX(sv);
                 SvPOK_only(sv);
@@ -3758,14 +3781,46 @@ jit_sv_subst_ascii(pTHX_ SV *sv, SV *repl_sv, JitSubstSpec *spec,
     return TRUE;
 }
 
+void
+jit_pin_loop_elem(pTHX_ SV *sv)
+{
+    if (sv) {
+        EXTEND_MORTAL(1);
+        PL_tmps_stack[++PL_tmps_ix] = SvREFCNT_inc_simple_NN(sv);
+    }
+}
+
+OP *
+jit_deopt_materialize_iter_sv(pTHX_ const DeoptSnapshot *snap,
+                              const JitValue *live_vals, SV *mut_iter_sv)
+{
+    OP *ret = jit_deopt_materialize(aTHX_ snap, live_vals);
+    if (mut_iter_sv
+        && (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV
+            || snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV_BLOCK)) {
+        SV **itervar_p = snap->loop_iter_is_defgv
+                         ? &GvSVn(PL_defgv)
+                         : &PL_curpad[snap->loop_iter_padix];
+        SV *old_iv = *itervar_p;
+        *itervar_p = SvREFCNT_inc_simple_NN(mut_iter_sv);
+        if (old_iv) {
+            SvREFCNT_dec(old_iv);
+        }
+    }
+    return ret;
+}
+
 I32
 jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
-              const JitValue *args, SV **out_sv)
+              const JitValue *args, SV **out_sv, SV **out_mut_iter)
 {
     dJMPENV;
     int jmp_ret = 0;
     SV * volatile ret_copy = NULL;
+    volatile bool ret_pinned = FALSE;
+    SV * volatile iter_mut_sv = NULL;
     COP * volatile saved_cop = PL_curcop;
+    SV *iter_svs[JIT_PERL_CALL_MAX_ARGS];
     U8 i;
 
     if (site->call_cop) {
@@ -3781,6 +3836,7 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
     PUSHMARK(PL_stack_sp);
     rpp_extend((SSize_t)site->argc);
     for (i = 0; i < site->argc; i++) {
+        iter_svs[i] = NULL;
         if (site->arg_padix[i] != 0) {
             SV *psv = PL_curpad[site->arg_padix[i]];
             rpp_push_1(psv ? psv : &PL_sv_undef);
@@ -3791,7 +3847,12 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
                 rpp_push_1(args[i].sv ? args[i].sv : &PL_sv_undef);
             }
             else if (at == 1) { /* JT_I64 */
-                rpp_push_1(sv_2mortal(newSViv(args[i].iv)));
+                SV *msv = sv_2mortal(newSViv(args[i].iv));
+                if (site->iter_arg_mask & (U16)(1U << i)) {
+                    SvTEMP_off(msv);
+                    iter_svs[i] = msv;
+                }
+                rpp_push_1(msv);
             }
             else if (at == 2) { /* JT_F64 */
                 rpp_push_1(sv_2mortal(newSVnv(args[i].nv)));
@@ -3814,11 +3875,15 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
         if (site->want_val == 1) {
             if (cnt > 0) {
                 SV *r = *PL_stack_sp;
-                ret_copy = newSVsv(r ? r : &PL_sv_undef);
+                SV *rc = newSVsv(r ? r : &PL_sv_undef);
+                SAVEFREESV(rc);
+                ret_copy = rc;
                 rpp_popfree_to(PL_stack_sp - cnt);
             }
             else {
-                ret_copy = newSV(0);
+                SV *rc = newSV(0);
+                SAVEFREESV(rc);
+                ret_copy = rc;
             }
         }
         else if (site->want_val == 2) {
@@ -3881,22 +3946,53 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
                 rpp_popfree_to(PL_stack_sp - cnt);
             }
         }
+        if (site->iter_arg_mask != 0) {
+            for (i = 0; i < site->argc; i++) {
+                SV *isv = iter_svs[i];
+                if (isv) {
+                    if (SvREFCNT(isv) > 1
+                        || (SvFLAGS(isv) & JIT_SV_WRITE_FLAGS_MASK) != JIT_SV_WRITE_IV_FLAGS
+                        || SvIVX(isv) != args[i].iv) {
+                        iter_mut_sv = SvREFCNT_inc_simple_NN(isv);
+                        break;
+                    }
+                }
+            }
+        }
+        if (site->want_val == 1 && ret_copy) {
+            SvREFCNT_inc_simple_void_NN(ret_copy);
+            ret_pinned = TRUE;
+        }
+        FREETMPS;
+        LEAVE;
     }
     JMPENV_POP;
 
     if (jmp_ret != 0) {
+        if (ret_pinned && ret_copy) {
+            SvREFCNT_dec(ret_copy);
+        }
+        if (iter_mut_sv) {
+            SvREFCNT_dec(iter_mut_sv);
+        }
         /* Perl's die_unwind/dounwind already unwound savestack (including our
-         * ENTER/SAVETMPS), tmps, stack, markstack, curcop, and curpm to the
-         * enclosing JMPENV. Only C-level resources remain for caller cleanup. */
+         * ENTER/SAVETMPS and SAVEFREESV(ret_copy)), tmps, stack, markstack,
+         * curcop, and curpm to the enclosing JMPENV. */
         return (I32)jmp_ret;
     }
 
-    FREETMPS;
-    LEAVE;
     PL_curcop = saved_cop;
 
     if (site->want_val == 1 && out_sv) {
         *out_sv = sv_2mortal(ret_copy);
+    }
+    if (iter_mut_sv) {
+        jit_pin_loop_elem(aTHX_ iter_mut_sv);
+        SvREFCNT_dec(iter_mut_sv);
+        if (out_mut_iter) {
+            *out_mut_iter = iter_mut_sv;
+        }
+        return -1;
     }
     return 0;
 }

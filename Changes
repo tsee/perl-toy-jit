@@ -132,3 +132,13 @@ Revision history for Perl::JIT
       stores into JT_SV pad variables, push @$a (OP_RV2AV), and list-context
       push @a/@$a, perl_call(...); unlocks all 6 hot loops in JSON::PP
       (string, white, number x2, object, array); add t/24-m12-perl-callouts.t.
+    - M9-M12 soundness audit hardening: fix JIR_CALL_SUB_JIT box_svs direct
+      SvIVX/SvNVX write corruption & re-entrant ret_copy_sv aliasing, Pattern B
+      iter_elem pinning and slot-equality check across JIR_CALL_PERL,
+      JIR_RELOAD_IV/NV writable-flag/refcnt/readonly/dualvar checks, sub-JIT
+      OP_RV2AV/@_/multi-value return/shift+$_[i] and post-write fallthrough
+      atomicity, loop-local refcnt & DEOPT_DEST_PAD_LOCAL_ALIVE handling,
+      ternary type propagation in fe_infer_types, JIR_SV_SUBST self-replacement
+      memcpy overlap, GVN rewriting of call-site val_ids & shared-HEK equality,
+      Pattern A iterator $_[0] mutation deopt, and PL_sub_generation refresh on
+      unrelated sub definitions; add t/25-m9-m12-soundness-audit.t.

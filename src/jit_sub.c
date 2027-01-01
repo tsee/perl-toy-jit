@@ -553,8 +553,12 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             if (op->op_next) {
                 OPCODE nt = op->op_next->op_type;
                 if (nt == OP_COND_EXPR || nt == OP_AND || nt == OP_OR || nt == OP_NOT
-                    || nt == OP_DEFINED || nt == OP_REF
-                    || nt == OP_LENGTH || nt == OP_ORD || nt == OP_UC || nt == OP_LC) {
+                    || nt == OP_DEFINED || nt == OP_REF || nt == OP_DOR
+                    || nt == OP_LENGTH || nt == OP_ORD || nt == OP_UC || nt == OP_LC
+                    || nt == OP_SUBSTR || nt == OP_SUBSTR_LEFT || nt == OP_INDEX
+                    || nt == OP_SEQ || nt == OP_SNE || nt == OP_SLT
+                    || nt == OP_SLE || nt == OP_SGT || nt == OP_SGE
+                    || nt == OP_TRANS || nt == OP_TRANSR || nt == OP_SUBST) {
                     sc->vars[v].must_be_sv = TRUE;
                 }
             }
@@ -590,8 +594,12 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             for (s = 0; s < mp.num_steps; s++) {
                 const MderefStep *st = &mp.steps[s];
                 if (st->root_is_defgv) {
-                    U8 pi = (U8)st->av_const_idx;
-                    if (pi >= JIT_SUB_MAX_ARGS) return FALSE;
+                    U8 pi;
+                    if (st->av_const_idx < 0
+                        || (IV)sc->init_shifts + st->av_const_idx >= JIT_SUB_MAX_ARGS) {
+                        return FALSE;
+                    }
+                    pi = (U8)(sc->init_shifts + st->av_const_idx);
                     if (pi + 1 > sc->argc) sc->argc = (U8)(pi + 1);
                     sc->vars[pi].must_be_sv = TRUE;
                     sc->uses_defav = TRUE;
@@ -610,13 +618,15 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
         }
         case OP_AELEMFAST: {
             I8 idx = (I8)op->op_private;
+            U8 pi;
             if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
                 || cGVOPx_gv(op) != PL_defgv
-                || idx < 0 || idx >= JIT_SUB_MAX_ARGS) {
+                || idx < 0 || (int)sc->init_shifts + (int)idx >= JIT_SUB_MAX_ARGS) {
                 return FALSE;
             }
-            if ((U8)(idx + 1) > sc->argc) sc->argc = (U8)(idx + 1);
-            sc->vars[idx].must_be_sv = TRUE;
+            pi = (U8)(sc->init_shifts + (U8)idx);
+            if ((U8)(pi + 1) > sc->argc) sc->argc = (U8)(pi + 1);
+            sc->vars[pi].must_be_sv = TRUE;
             sc->uses_defav = TRUE;
             break;
         }
@@ -633,11 +643,19 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             sc->uses_defav = TRUE;
             break;
         }
-        case OP_RV2AV:
-            if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR) {
+        case OP_RV2AV: {
+            OP *kid;
+            if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || !(op->op_flags & OPf_KIDS)) {
+                return FALSE;
+            }
+            kid = cUNOPx(op)->op_first;
+            if (!kid || kid->op_type != OP_GV || OpSIBLING(kid) != NULL
+                || cGVOPx_gv(kid) != PL_defgv) {
                 return FALSE;
             }
             break;
+        }
         case OP_UNDEF:
             if ((op->op_flags & OPf_KIDS) || (op->op_private & OPpTARGET_MY)
                 || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR) {
@@ -2049,6 +2067,10 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     }
                     ov = stk[0].ref;
                     ot = stk[0].type;
+                    if (did_mem_write && ot != tgt_t) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
                     if (tgt_t == JT_BOOL) {
                         if (ot == JT_BOOL)     ;
                         else if (ot == JT_I64) ov = ir_NE(ov, ir_CONST_I64(0));
@@ -2262,12 +2284,13 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     bool is_last_exists = (mp.is_exists && s + 1 == mp.num_steps);
                     ir_ref rv_in, cont;
                     if (st->root_is_defgv) {
-                        if (st->av_const_idx < 0 || st->av_const_idx >= sc->argc
-                            || sc->vars[st->av_const_idx].type != JT_SV) {
+                        IV eff_idx = (IV)cur_shifts + st->av_const_idx;
+                        if (eff_idx < 0 || eff_idx >= (IV)sc->argc
+                            || sc->vars[eff_idx].type != JT_SV) {
                             ir_free(ctx);
                             return NULL;
                         }
-                        cur_sv = param_refs[st->av_const_idx];
+                        cur_sv = param_refs[eff_idx];
                         continue;
                     }
                     if (st->root_padix != 0) {
@@ -2444,12 +2467,13 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
 
             case OP_AELEMFAST: {
                 I8 idx = (I8)op->op_private;
-                if (sp >= JIT_SUB_MAX_STACK || idx < 0 || idx >= (I8)sc->argc
-                    || sc->vars[idx].type != JT_SV) {
+                int eff_idx = (int)cur_shifts + (int)idx;
+                if (sp >= JIT_SUB_MAX_STACK || idx < 0 || eff_idx >= (int)sc->argc
+                    || sc->vars[eff_idx].type != JT_SV) {
                     ir_free(ctx);
                     return NULL;
                 }
-                stk[sp].ref      = param_refs[idx];
+                stk[sp].ref      = param_refs[eff_idx];
                 stk[sp].type     = JT_SV;
                 stk[sp].is_lval  = FALSE;
                 stk[sp].lval_var = -1;
@@ -3230,10 +3254,16 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 ir_ref ret_v;
                 JitType rt;
                 if (t == OP_RETURN) {
-                    if (mark_sp <= 0) { ir_free(ctx); return NULL; }
+                    if (mark_sp != 1 || sp != marks[0].stk_base + 1 || marks[0].stk_base != 0) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
                     mark_sp--;
                 }
-                if (sp < 1) { ir_free(ctx); return NULL; }
+                else if (mark_sp != 0 || sp != 1) {
+                    ir_free(ctx);
+                    return NULL;
+                }
                 ret_v = stk[sp - 1].ref;
                 rt    = stk[sp - 1].type;
                 if (did_mem_write && rt != sc->ret_type) {

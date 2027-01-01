@@ -213,6 +213,8 @@ typedef struct {
     U16           num_pad_slots;
     U16           pad_var_idx[JIT_MAX_VARS];
     I32           pad_val_id[JIT_MAX_VARS];
+    U16           num_alive_locals;
+    PADOFFSET     alive_local_padix[JIT_MAX_VARS];
     U16           num_stack_slots;
     DeoptDestKind stack_kind[JIT_MAX_STACK_LIVE];
     PADOFFSET     stack_padix[JIT_MAX_STACK_LIVE];
@@ -295,6 +297,7 @@ typedef struct {
     U8         is_method;
     U8         want_val;
     U8         argc;
+    U16        iter_arg_mask;
     I32        arg_vals[JIT_PERL_CALL_MAX_ARGS];
     U8         arg_types[JIT_PERL_CALL_MAX_ARGS];
     PADOFFSET  arg_padix[JIT_PERL_CALL_MAX_ARGS];
