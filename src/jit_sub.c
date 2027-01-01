@@ -3582,7 +3582,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
         const char *pname = (gst && HvNAME_HEK(gst)) ? HvNAME_get(gst) : "";
         snprintf(lbl, sizeof(lbl), "sub:%s%s%s@%s:%ld",
                  pname, *pname ? "::" : "", sname ? sname : "__ANON__",
-                 (PL_curcop && CopFILE(PL_curcop)) ? CopFILE(PL_curcop) : "?",
+                 jit_cop_file(PL_curcop),
                  PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
         inner_fn = jit_codegen_emit_ir(ctx, lbl);
     }
@@ -3749,7 +3749,7 @@ sub_compile_wrapper(pTHX_ const SubCtx *sc, JitRegion *reg, void *inner_fn)
         const char *pname = (gst && HvNAME_HEK(gst)) ? HvNAME_get(gst) : "";
         snprintf(lbl, sizeof(lbl), "sub_wrap:%s%s%s@%s:%ld",
                  pname, *pname ? "::" : "", sname ? sname : "__ANON__",
-                 (PL_curcop && CopFILE(PL_curcop)) ? CopFILE(PL_curcop) : "?",
+                 jit_cop_file(PL_curcop),
                  PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
         wrap_fn = jit_codegen_emit_ir(ctx, lbl);
     }

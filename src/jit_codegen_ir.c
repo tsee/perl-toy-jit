@@ -1441,7 +1441,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         OP  *loop_exit      = fn.exit_op;
         char lbl[224];
         snprintf(lbl, sizeof(lbl), "loop@%s:%ld",
-                 (PL_curcop && CopFILE(PL_curcop)) ? CopFILE(PL_curcop) : "?",
+                 jit_cop_file(PL_curcop),
                  PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
         if (UNLIKELY((jit_runtime_trace_flags() & JIT_TRACE_IR)
                      && jit_runtime_trace_match(lbl))) {

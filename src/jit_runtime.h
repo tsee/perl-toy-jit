@@ -506,6 +506,19 @@ OP  *jit_loop_return_sub_sv(pTHX_ SV *val);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 
+/* Portable COP filename helper (avoids -Werror=address on non-threaded Perls) */
+PERL_STATIC_INLINE const char *
+jit_cop_file(const COP *cop)
+{
+    if (!cop) return "?";
+#ifdef USE_ITHREADS
+    return CopFILE(cop) ? CopFILE(cop) : "?";
+#else
+    if (!CopFILEGV(cop) || !GvNAME_HEK(CopFILEGV(cop))) return "?";
+    return CopFILE(cop);
+#endif
+}
+
 /* Compiler hooks implemented by jit_codegen_ir.c */
 JitRegion *jit_compile_entry(pTHX_ JitEntry *entry);
 void       jit_codegen_atexit(void);

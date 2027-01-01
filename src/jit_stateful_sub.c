@@ -2922,7 +2922,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                         ? (const COP *)CvSTART(cv) : PL_curcop;
         snprintf(lbl, sizeof(lbl), "ssub:%s%s%s@%s:%ld",
                  pname, *pname ? "::" : "", sname ? sname : "__ANON__",
-                 (c0 && CopFILE(c0)) ? CopFILE(c0) : "?",
+                 jit_cop_file(c0),
                  c0 ? (long)CopLINE(c0) : 0L);
         code_fn = jit_codegen_emit_ir(ctx, lbl);
     }
