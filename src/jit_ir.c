@@ -1159,7 +1159,7 @@ jit_ir_gvn(JitFunc *fn)
         JitIrOp op = fn->insns[u].op;
         if (op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV || op == JIR_SV_STORE_SV
             || op == JIR_SV_APPEND_SV || op == JIR_SV_MULTICONCAT
-            || op == JIR_SV_SET_UNDEF) {
+            || op == JIR_SV_SET_UNDEF || op == JIR_BLESS) {
             has_sv_mut = TRUE;
         }
         else if (op == JIR_SV_TRANS) {

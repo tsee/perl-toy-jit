@@ -828,7 +828,7 @@ jit_new_anonhash(pTHX_ const JitAnonRuntime *site, const JitValue *vals)
     for (p = 0; p < npairs; p++) {
         if (!site->const_keys[p] && site->item_types[p * 2] == 4) {
             SV *ksv = vals[p * 2].sv;
-            if (ksv && (SvGMAGICAL(ksv) || SvAMAGIC(ksv))) {
+            if (!ksv || !SvOK(ksv) || SvROK(ksv) || SvGMAGICAL(ksv) || SvAMAGIC(ksv)) {
                 return NULL;
             }
         }
@@ -900,7 +900,12 @@ bool
 jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash)
 {
     HV *stash = NULL;
+    SV *referent;
     if (!rv || !SvROK(rv) || SvGMAGICAL(rv)) {
+        return FALSE;
+    }
+    referent = SvRV(rv);
+    if (!referent || SvREADONLY(referent) || SvTYPE(referent) == SVt_PVOBJ) {
         return FALSE;
     }
     if (class_sv && SvGMAGICAL(class_sv)) {
@@ -913,7 +918,10 @@ jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash)
         const char *cname = SvPV_const(class_sv, clen);
         if (hname && clen == hlen && memcmp(cname, hname, hlen) == 0
             && (bool)SvUTF8(class_sv) == (bool)HvNAMEUTF8(hint_stash)) {
-            stash = hint_stash;
+            HV *live = gv_stashpvn(hname, hlen, HvNAMEUTF8(hint_stash) ? SVf_UTF8 : 0);
+            if (live == hint_stash) {
+                stash = hint_stash;
+            }
         }
     }
     if (!stash) {

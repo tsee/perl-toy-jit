@@ -2552,6 +2552,26 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 #endif
                         }
                     }
+                }
+                if (cg->fn->has_regex_match) {
+                    ir_STORE(JIT_PL_ADDR(thx_ref, curpm), saved_curpm_ref);
+                }
+                if (cg->fn->kind == JIT_LOOP_PATTERN_B) {
+#ifdef MULTIPLICITY
+                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), thx_ref, iter_av);
+#else
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), iter_av);
+#endif
+                }
+                if (cg->fn->kind == JIT_LOOP_PATTERN_LIST) {
+#ifdef MULTIPLICITY
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list), thx_ref);
+#else
+                    ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list));
+#endif
+                }
+                {
+                    U16 v_idx;
                     for (v_idx = 0; v_idx < cg->fn->num_vars; v_idx++) {
                         const JitVarInfo *vi = &cg->fn->vars[v_idx];
                         if ((vi->flags & JIT_VAR_LOOP_LOCAL) && vi->loop_type == JT_SV
@@ -2574,23 +2594,6 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                                   entry_tmps_ix_ref, ir_CONST_BOOL(1));
 #endif
                     }
-                }
-                if (cg->fn->has_regex_match) {
-                    ir_STORE(JIT_PL_ADDR(thx_ref, curpm), saved_curpm_ref);
-                }
-                if (cg->fn->kind == JIT_LOOP_PATTERN_B) {
-#ifdef MULTIPLICITY
-                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), thx_ref, iter_av);
-#else
-                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), iter_av);
-#endif
-                }
-                if (cg->fn->kind == JIT_LOOP_PATTERN_LIST) {
-#ifdef MULTIPLICITY
-                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list), thx_ref);
-#else
-                    ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list));
-#endif
                 }
                 if (cg->fn->want_mode != OPf_WANT_VOID) {
                     ir_ref is_last_ref = (ins->op1 != JIT_VAL_NONE)

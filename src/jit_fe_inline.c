@@ -1190,6 +1190,18 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
                 }
                 call_keys[idx / 2] = ksv;
             }
+            else {
+                /* Reject list-producing / empty-list value siblings (e.g. `a => ()`, `b => (1, 2)`) */
+                OPCODE vt = k->op_type;
+                if (vt == OP_STUB || vt == OP_LIST || vt == OP_PUSHMARK
+                    || vt == OP_PADAV || vt == OP_RV2AV || vt == OP_PADHV || vt == OP_RV2HV
+                    || (vt == OP_NULL
+                        && (k->op_targ == OP_LIST || k->op_targ == OP_PUSHMARK
+                            || k->op_targ == OP_STUB))) {
+                    all_const_keys = FALSE;
+                    break;
+                }
+            }
         }
         if (all_const_keys) {
             have_const_kv_args = TRUE;
@@ -2051,7 +2063,8 @@ fe_lower_inline_ctor(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
     const FeCtorPlan *ctor = &ic->ctor;
     U16 site_idx;
     JitAnonSite *as;
-    U8 fi;
+    U8 fi, ai;
+    U32 used_arg_mask = 0;
     I32 aid;
 
     if (fe->fn->num_anon_sites >= JIT_MAX_ANON_SITES
@@ -2104,6 +2117,7 @@ fe_lower_inline_ctor(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
                 else if (f->dor_param_idx >= 0 && f->dor_param_idx < (I8)ic->argc) {
                     val_id = args[f->dor_param_idx].val_id;
                     vt     = args[f->dor_param_idx].type;
+                    if (f->dor_param_idx < 32) used_arg_mask |= (1U << f->dor_param_idx);
                 }
                 else {
                     return FALSE;
@@ -2120,6 +2134,7 @@ fe_lower_inline_ctor(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
             if (f->arg_idx < 0 || f->arg_idx >= (I8)ic->argc) {
                 return FALSE;
             }
+            if (f->arg_idx < 32) used_arg_mask |= (1U << f->arg_idx);
             val_id = args[f->arg_idx].val_id;
             vt     = args[f->arg_idx].type;
             if (f->has_dor && f->dor_rhs_op && vt == JT_SV) {
@@ -2137,6 +2152,7 @@ fe_lower_inline_ctor(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
                 }
                 else if (f->dor_param_idx >= 0 && f->dor_param_idx < (I8)ic->argc) {
                     OpStackEntry darg = args[f->dor_param_idx];
+                    if (f->dor_param_idx < 32) used_arg_mask |= (1U << f->dor_param_idx);
                     if (darg.type == JT_SV) {
                         sel_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_SELECT_DEFINED, JT_SV,
                                              val_id, darg.val_id);
@@ -2176,6 +2192,19 @@ fe_lower_inline_ctor(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
         as->item_types[fi * 2]   = JT_SV;
         as->item_vals[fi * 2 + 1]  = val_id;
         as->item_types[fi * 2 + 1] = (U8)vt;
+    }
+
+    /* Guard any skipped/overwritten JT_SV args (e.g. extra/duplicate %args keys)
+     * against get-magic so tied FETCH is never silently dropped. */
+    for (ai = 1; ai < ic->argc && ai < 32; ai++) {
+        if ((used_arg_mask & (1U << ai)) == 0 && args[ai].type == JT_SV
+            && args[ai].val_id >= 0
+            && fe->fn->insns[args[ai].val_id].op != JIR_CONST_SV) {
+            I32 g = jit_ir_emit(fe->fn, bb_id, JIR_SV_DEFINED, JT_BOOL,
+                                args[ai].val_id, JIT_VAL_NONE);
+            if (g < 0) return FALSE;
+            fe->fn->insns[g].snap_id = cur_call_snap;
+        }
     }
 
     aid = jit_ir_emit(fe->fn, bb_id, JIR_ANONHASH, JT_SV, JIT_VAL_NONE, JIT_VAL_NONE);
