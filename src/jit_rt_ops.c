@@ -462,6 +462,18 @@ jit_sv_set_undef_safe(pTHX_ SV *dst)
     return TRUE;
 }
 
+bool
+jit_sv_can_store_sv(pTHX_ SV *dst)
+{
+    PERL_UNUSED_CONTEXT;
+    if (!dst || dst == &PL_sv_undef || SvREADONLY(dst)
+        || (SvFLAGS(dst) & SVf_PROTECT) || SvMAGICAL(dst)
+        || SvTYPE(dst) > SVt_PVMG) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
 void
 jit_sv_clear_padlocal(pTHX_ SV *sv)
 {

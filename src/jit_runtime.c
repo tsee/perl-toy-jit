@@ -1361,7 +1361,7 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
         if (!sv) {
             continue;
         }
-        if (SvREFCNT(sv) == 1 && !SvROK(sv) && !SvMAGIC(sv)) {
+        if (SvREFCNT(sv) == 1 && !SvROK(sv) && !SvMAGICAL(sv)) {
             if (SvOK(sv)) {
                 sv_set_undef(sv);
             }
@@ -2409,6 +2409,7 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                        I32 saved_depth, U8 bdepth,
                        const PADOFFSET *locals, U16 num_locals,
                        const JitValue *stk_vals, const U8 *stk_types, U8 n_stk,
+                       const U8 *mark_offs, U8 n_marks,
                        JitStatefulRet *ret)
 {
     dJMPENV;
@@ -2418,6 +2419,7 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
     SSize_t volatile base_sp = PL_stack_sp - PL_stack_base;
     JitStatefulFrame f;
     U8 si;
+    U8 mi = 0;
 
     memset(&f, 0, sizeof(f));
     f.cv                   = cv;
@@ -2433,7 +2435,12 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
     if (n_stk > 0 && stk_vals && stk_types) {
         rpp_extend((SSize_t)n_stk);
         for (si = 0; si < n_stk; si++) {
-            U8 st = stk_types[si];
+            U8 st;
+            while (mi < n_marks && mark_offs && mark_offs[mi] == si) {
+                PUSHMARK(PL_stack_sp);
+                mi++;
+            }
+            st = stk_types[si];
             if (st == 1) { /* JT_I64 */
                 rpp_push_1(sv_2mortal(newSViv(stk_vals[si].iv)));
             }
@@ -2444,6 +2451,10 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                 rpp_push_1(stk_vals[si].sv ? stk_vals[si].sv : &PL_sv_undef);
             }
         }
+    }
+    while (mi < n_marks && mark_offs && mark_offs[mi] == n_stk) {
+        PUSHMARK(PL_stack_sp);
+        mi++;
     }
     if (deopt_cop) {
         PL_curcop = deopt_cop;
@@ -2466,7 +2477,7 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
 }
 
 I32
-jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op,
+jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op, COP *cur_cop,
                       PAD *saved_comppad, SV **saved_curpad,
                       I32 saved_depth, U8 bdepth,
                       const PADOFFSET *locals, U16 num_locals,
@@ -2482,9 +2493,11 @@ jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op,
     JitStatefulFrame * volatile prev_sf;
 
     if (!lreg) {
-        return jit_stateful_sub_deopt(aTHX_ cv, enterloop_op, PL_curcop,
+        return jit_stateful_sub_deopt(aTHX_ cv, enterloop_op,
+                                      cur_cop ? cur_cop : PL_curcop,
                                       saved_comppad, saved_curpad, saved_depth,
-                                      bdepth, locals, num_locals, NULL, NULL, 0, ret);
+                                      bdepth, locals, num_locals,
+                                      NULL, NULL, 0, NULL, 0, ret);
     }
 
     memset(&frame, 0, sizeof(frame));
@@ -2500,6 +2513,9 @@ jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op,
     prev_sf                    = g_stateful_frame;
     g_stateful_frame           = &frame;
 
+    if (cur_cop) {
+        PL_curcop = cur_cop;
+    }
     PL_op = enterloop_op;
     jit_region_retain(lreg);
     {

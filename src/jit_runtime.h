@@ -440,15 +440,17 @@ I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   I32 saved_depth, U8 bdepth,
                                   const PADOFFSET *locals, U16 num_locals,
                                   const JitValue *stk_vals, const U8 *stk_types, U8 n_stk,
+                                  const U8 *mark_offs, U8 n_marks,
                                   JitStatefulRet *ret);
 I32        jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv);
 I32        jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret);
-I32        jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op,
+I32        jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op, COP *cur_cop,
                                  PAD *saved_comppad, SV **saved_curpad,
                                  I32 saved_depth, U8 bdepth,
                                  const PADOFFSET *locals, U16 num_locals,
                                  JitStatefulRet *ret);
 I32        jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_locals);
+bool       jit_sv_can_store_sv(pTHX_ SV *dst);
 SV        *jit_sv_mortalcopy_nomagic(pTHX_ SV *sv);
 SV        *jit_new_empty_hv_mortal(pTHX);
 SV        *jit_new_empty_av_mortal(pTHX);
