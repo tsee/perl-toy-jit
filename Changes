@@ -57,3 +57,11 @@ Revision history for Perl::JIT
       my $self = shift;, OP_RETURN), scalar(@a)/scalar(@$r)/$#a,
       exists $h{$k}/$href->{$k}, ref($x) boolean guard, and push @out, $x,
       plus t/14-m5-builtins-and-classic-inline.t.
+    - Architecture review hardening: hoist string scratch_iv_slot out of
+      loops, fix Pattern B iter_av / PL_defgv refcounts and SVpav_REAL
+      guard, rebuild exact nested block_depth CXt_BLOCK frames, enforce
+      zero-throw/zero-callback helper contract and OP_MULTICONCAT safety,
+      fix last-exit return values, guard use bytes/locale pragmas, fix
+      PL_curpad restore and classic/direct inlining guards, preserve
+      64-bit IV precision via strict-NV JIR_UNBOX_NV, tighten GVN/aliasing
+      guards, and add t/15-soundness-hardening.t.

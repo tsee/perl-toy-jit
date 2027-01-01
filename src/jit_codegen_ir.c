@@ -658,7 +658,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref dyn_key_buf = IR_UNUSED;
 #ifdef ObjectFIELDS
     ir_ref obj_fields_ref = IR_UNUSED;
+    ir_ref self_obj_ref   = IR_UNUSED;
+    bool   has_written_obj_field = FALSE;
 #endif
+    bool   fn_has_mem_store = FALSE;
     ir_ref var_svs[JIT_MAX_VARS];
     ir_ref var_entry_vals[JIT_MAX_VARS];
     ir_ref val_map[JIT_MAX_INSNS];
@@ -925,8 +928,28 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         ir_IF_FALSE(if_maxf);
 
         obj_fields_ref = ir_LOAD_A(ir_ADD_OFFSET(obj_any, (intptr_t)JIT_OFF_XPVOBJ_FIELDS));
+        self_obj_ref   = obj;
+    }
+    for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+        if ((fn.vars[v_idx].flags & (JIT_VAR_OBJECT_FIELD | JIT_VAR_WRITTEN))
+            == (JIT_VAR_OBJECT_FIELD | JIT_VAR_WRITTEN)) {
+            has_written_obj_field = TRUE;
+            break;
+        }
     }
 #endif
+    {
+        U32 iu;
+        for (iu = 0; iu < fn.num_insns; iu++) {
+            JitIrOp op = fn.insns[iu].op;
+            if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
+                || op == JIR_SV_STORE_SV || op == JIR_SV_APPEND_SV
+                || op == JIR_SV_MULTICONCAT) {
+                fn_has_mem_store = TRUE;
+                break;
+            }
+        }
+    }
     for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
         const JitVarInfo *vi = &fn.vars[v_idx];
         ir_ref sv, f_sv, if_f;
@@ -1032,6 +1055,22 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_IF_TRUE_cold(if_rc);
             ir_END_list(bail_list);
             ir_IF_FALSE(if_rc);
+#ifndef PERL_RC_STACK
+            if (fn.kind == JIT_LOOP_PATTERN_LIST) {
+                ir_ref ok_na, if_na;
+#ifdef MULTIPLICITY
+                ok_na = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_check_list_no_alias),
+                                  thx_ref, list_base_ref, list_cnt_ref, sv);
+#else
+                ok_na = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_check_list_no_alias),
+                                  list_base_ref, list_cnt_ref, sv);
+#endif
+                if_na = ir_IF(ir_EQ(ok_na, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_na);
+                ir_END_list(bail_list);
+                ir_IF_FALSE(if_na);
+            }
+#endif
         }
         else if (vi->entry_type == JT_SV) {
             if_f = ir_IF(ir_NE(ir_AND_U32(f_sv, ir_CONST_U32(SVs_GMG)), ir_CONST_U32(0)));
@@ -1048,6 +1087,27 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_IF_TRUE_cold(if_f);
             ir_END_list(bail_list);
             ir_IF_FALSE(if_f);
+            if (fn_has_mem_store) {
+                U32 base_rc = (vi->flags & JIT_VAR_OBJECT_FIELD) ? 2U : 1U;
+                ir_ref rc = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
+                ir_ref exp_rc, if_rc;
+#ifdef PERL_RC_STACK
+                if (fn.kind == JIT_LOOP_PATTERN_A) {
+                    ir_ref eq_lo = ir_ZEXT_U32(ir_EQ(sv_lo, sv));
+                    ir_ref eq_hi = ir_ZEXT_U32(ir_EQ(sv_hi, sv));
+                    exp_rc = ir_ADD_U32(ir_CONST_U32(base_rc), ir_ADD_U32(eq_lo, eq_hi));
+                }
+                else {
+                    exp_rc = ir_CONST_U32(base_rc);
+                }
+#else
+                exp_rc = ir_CONST_U32(base_rc);
+#endif
+                if_rc = ir_IF(ir_NE(rc, exp_rc));
+                ir_IF_TRUE_cold(if_rc);
+                ir_END_list(bail_list);
+                ir_IF_FALSE(if_rc);
+            }
         }
     }
 
@@ -1059,6 +1119,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_ref dk_ptr = ir_ADD_OFFSET(dyn_key_buf, (intptr_t)(dk * sizeof(JitDynKey)));
             ir_ref k_sv   = var_svs[fn.dyn_key_var[dk]];
             ir_ref ok_dk, if_dk;
+            if (fn_has_mem_store) {
+                ir_ref k_rc = ir_LOAD_U32(ir_ADD_OFFSET(k_sv, (intptr_t)JIT_OFF_SV_REFCNT));
+                ir_ref if_krc = ir_IF(ir_NE(k_rc, ir_CONST_U32(1)));
+                ir_IF_TRUE_cold(if_krc);
+                ir_END_list(bail_list);
+                ir_IF_FALSE(if_krc);
+            }
 #ifdef MULTIPLICITY
             ok_dk = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_preheader_key_info),
                               thx_ref, k_sv, dk_ptr);
@@ -1979,6 +2046,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_IF_FALSE(if_rok);
 
                 obj = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
+                if (has_written_obj_field && self_obj_ref != IR_UNUSED) {
+                    ir_ref if_self_alias = ir_IF(ir_EQ(obj, self_obj_ref));
+                    ir_IF_TRUE_cold(if_self_alias);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &fn.snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_self_alias);
+                }
                 of  = ir_LOAD_U32(ir_ADD_OFFSET(obj, (intptr_t)JIT_OFF_SV_FLAGS));
                 if_obj = ir_IF(ir_NE(ir_AND_U32(of, ir_CONST_U32(SVTYPEMASK | SVs_OBJECT)),
                                      ir_CONST_U32(SVt_PVOBJ | SVs_OBJECT)));

@@ -1028,6 +1028,22 @@ jit_hv_store_nv(pTHX_ HV *hv, SV *keysv, U32 hash, NV val)
 }
 
 bool
+jit_check_list_no_alias(pTHX_ SV **list_base, IV list_cnt, SV *sv)
+{
+    IV i;
+    PERL_UNUSED_CONTEXT;
+    if (!sv || list_cnt < 0 || list_cnt > 256) {
+        return FALSE;
+    }
+    for (i = 0; i < list_cnt; i++) {
+        if (list_base[i] == sv) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+bool
 jit_preheader_key_info(pTHX_ SV *keysv, JitDynKey *out)
 {
     STRLEN len = 0;

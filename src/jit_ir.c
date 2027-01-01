@@ -798,19 +798,29 @@ jit_ir_gvn(JitFunc *fn)
     U32 u;
     I32 r_i;
     bool changed = TRUE;
-    bool has_store = FALSE;
+    bool has_sv_mut = FALSE;
+    bool has_av_mut = FALSE;
+    bool has_hv_mut = FALSE;
 
     if (!fn || fn->num_blocks == 0 || fn->num_blocks > 64) {
         return;
     }
     for (u = 0; u < fn->num_insns; u++) {
         JitIrOp op = fn->insns[u].op;
-        if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
-            || op == JIR_SV_STORE_SV || op == JIR_SV_APPEND_SV
-            || op == JIR_SV_MULTICONCAT
-            || op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
-            has_store = TRUE;
-            break;
+        if (op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV || op == JIR_SV_STORE_SV
+            || op == JIR_SV_APPEND_SV || op == JIR_SV_MULTICONCAT) {
+            has_sv_mut = TRUE;
+        }
+        else if (op == JIR_AV_STORE_IV || op == JIR_AV_STORE_NV) {
+            has_av_mut = TRUE;
+            has_sv_mut = TRUE;
+        }
+        else if (op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
+            has_av_mut = TRUE;
+        }
+        else if (op >= JIR_HV_STORE_CONST_IV && op <= JIR_HV_STORE_DYN_NV) {
+            has_hv_mut = TRUE;
+            has_sv_mut = TRUE;
         }
     }
 
@@ -863,10 +873,21 @@ jit_ir_gvn(JitFunc *fn)
         while (cur >= 0) {
             JitIns *ins = &fn->insns[cur];
             bool allow_gvn = jit_ir_is_gvn_op(ins->op);
-            if (has_store && ins->op != JIR_RV_TO_HV
-                && ins->op != JIR_RV_TO_AV && ins->op != JIR_I64_TO_F64
-                && ins->op != JIR_GUARD_OBJ_STASH) {
-                allow_gvn = FALSE;
+            if (allow_gvn && ins->op != JIR_I64_TO_F64) {
+                if (has_sv_mut) {
+                    allow_gvn = FALSE;
+                }
+                else if (has_av_mut && (ins->op == JIR_AV_FETCH
+                                        || ins->op == JIR_AV_LEN
+                                        || ins->op == JIR_AV_FILL)) {
+                    allow_gvn = FALSE;
+                }
+                else if (has_hv_mut && (ins->op == JIR_HV_FETCH_CONST
+                                        || ins->op == JIR_HV_FETCH_DYN
+                                        || ins->op == JIR_HV_EXISTS_CONST
+                                        || ins->op == JIR_HV_EXISTS_DYN)) {
+                    allow_gvn = FALSE;
+                }
             }
             ins->op1 = jit_ir_resolve_repl(repl, ins->op1);
             ins->op2 = jit_ir_resolve_repl(repl, ins->op2);
