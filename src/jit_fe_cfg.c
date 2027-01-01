@@ -877,7 +877,8 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             && !(op->op_private & OPpTARGET_MY)
             && op->op_targ != 0;
 
-    case OP_SUBSTR: {
+    case OP_SUBSTR:
+    case OP_SUBSTR_LEFT: {
         int argc = 0;
         OP *kid;
         if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
@@ -892,7 +893,8 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
                 argc++;
             }
         }
-        return (argc == 2 || argc == 3) ? TRUE : FALSE;
+        return (t == OP_SUBSTR_LEFT) ? (argc == 2 ? TRUE : FALSE)
+                                     : ((argc == 2 || argc == 3) ? TRUE : FALSE);
     }
 
     case OP_RV2AV:
@@ -1663,7 +1665,8 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                 }
                 break;
 
-            case OP_SUBSTR: {
+            case OP_SUBSTR:
+            case OP_SUBSTR_LEFT: {
                 int argc = 0;
                 OP *kid;
                 for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {

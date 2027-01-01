@@ -72,3 +72,15 @@ Revision history for Perl::JIT
       jit_frontend.c into jit_frontend_internal.h + jit_fe_cfg.c +
       jit_fe_inline.c + jit_frontend.c, run fe_infer_types in RPO CFG order,
       and add t/16-m6-arch-refactor.t.
+    - M6: add SV container stores (JIR_AV_STORE_SV, JIR_HV_STORE_{CONST,DYN}_SV)
+      and hash delete (JIR_HV_DELETE_{CONST,DYN}) with runtime dynamic keys,
+      general OP_MULTICONCAT (0..6 SV/I64 args, PADTMP, LVINTRO, OPf_STACKED),
+      string-valued ref() (JIR_SV_REF_STR), OP_DOR (//) defined-or fast paths,
+      OP_INDEX/OP_LENGTH OPpTRUEBOOL/OPpINDEX_BOOLNEG handling, mark-frame
+      deopt snapshot anchoring, and t/17-m6-coverage-wave.t.
+    - M7: add pure whole-subroutine and self-recursive JIT compiler
+      (src/jit_sub.[ch]) with dominator read caching, depth/signal/AMAGIC
+      guards, and official cx_popsub/cx_popblock return helpers; add branching
+      callee inlining (OP_COND_EXPR and early-return OP_AND/OP_OR) and
+      substr/substr_left/uc/lc/pop/shift builtins; add
+      t/18-m7-sub-jit-and-calls.t.

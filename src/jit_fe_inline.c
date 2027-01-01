@@ -160,7 +160,7 @@ fe_validate_callee_linear(pTHX_ FeCalleePlan *plan, OP *start_op,
             break;
         case OP_DOR: {
             OP *rhs = cLOGOPx(op)->op_other;
-            if (csp < 1 || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+            if (csp < 1 || (op->op_flags & OPf_WANT) == OPf_WANT_VOID
                 || (op->op_flags & OPf_MOD)
                 || !rhs || rhs->op_next != op->op_next) {
                 return FALSE;

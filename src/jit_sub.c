@@ -514,7 +514,7 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             break;
         case OP_DOR: {
             OP *rhs = cLOGOPx(op)->op_other;
-            if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+            if ((op->op_flags & OPf_WANT) == OPf_WANT_VOID
                 || (op->op_flags & OPf_MOD)
                 || !rhs || rhs->op_next != op->op_next) {
                 return FALSE;
