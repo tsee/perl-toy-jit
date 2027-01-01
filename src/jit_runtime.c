@@ -938,12 +938,29 @@ jit_atexit_cb(pTHX_ void *ptr)
     jit_table_restore_all(aTHX);
 
     if (!jit_atomic_load_u32(&g_disabled_threads)) {
+        JitEntry   **old_buckets      = NULL;
+        size_t       old_num_buckets  = 0;
+        JitSubSlot **old_slots        = NULL;
+        size_t       old_num_slots    = 0;
+
         jit_codegen_atexit();
         JIT_LOCK();
-        g_num_rejects = 0;
-        if (g_buckets) {
-            for (i = 0; i < g_num_buckets; i++) {
-                JitEntry *e = g_buckets[i];
+        g_num_rejects      = 0;
+        old_buckets        = g_buckets;
+        old_num_buckets    = g_num_buckets;
+        g_buckets          = NULL;
+        g_num_buckets      = 0;
+        g_num_entries      = 0;
+        old_slots          = g_slot_buckets;
+        old_num_slots      = g_num_slot_buckets;
+        g_slot_buckets     = NULL;
+        g_num_slot_buckets = 0;
+        g_num_slots        = 0;
+        JIT_UNLOCK();
+
+        if (old_buckets) {
+            for (i = 0; i < old_num_buckets; i++) {
+                JitEntry *e = old_buckets[i];
                 while (e) {
                     JitEntry *next = e->next;
                     jit_region_free(aTHX_ e->region, FALSE);
@@ -951,50 +968,27 @@ jit_atexit_cb(pTHX_ void *ptr)
                     e = next;
                 }
             }
-            free(g_buckets);
-            g_buckets = NULL;
-            g_num_buckets = 0;
-            g_num_entries = 0;
+            free(old_buckets);
         }
-        if (g_slot_buckets) {
-            JitRegion **owned_regs = NULL;
-            size_t n_owned = 0, cap_owned = 0;
-            for (i = 0; i < g_num_slot_buckets; i++) {
-                JitSubSlot *s = g_slot_buckets[i];
+        if (old_slots) {
+            for (i = 0; i < old_num_slots; i++) {
+                JitSubSlot *s = old_slots[i];
                 while (s) {
                     JitSubSlot *nxt = s->next;
+                    JitRegion *oreg = (s->owns_region && s->region) ? s->region : NULL;
                     s->in_table    = 0;
-                    if (s->owns_region && s->region) {
-                        if (n_owned == cap_owned) {
-                            cap_owned = cap_owned ? cap_owned * 2 : 16;
-                            owned_regs = (JitRegion **)realloc(owned_regs,
-                                                               cap_owned * sizeof(JitRegion *));
-                        }
-                        if (owned_regs) {
-                            owned_regs[n_owned++] = s->region;
-                        }
-                        s->owns_region = 0;
-                    }
+                    s->owns_region = 0;
                     s->region      = NULL;
                     s->stateful_fn = NULL;
-                    if (s->refcnt > 0 && --s->refcnt == 0) {
-                        free(s);
+                    if (oreg) {
+                        jit_region_free(aTHX_ oreg, FALSE);
                     }
+                    jit_sub_slot_release(s);
                     s = nxt;
                 }
             }
-            free(g_slot_buckets);
-            g_slot_buckets     = NULL;
-            g_num_slot_buckets = 0;
-            g_num_slots        = 0;
-            JIT_UNLOCK();
-            for (i = 0; i < n_owned; i++) {
-                jit_region_free(aTHX_ owned_regs[i], FALSE);
-            }
-            free(owned_regs);
-            JIT_LOCK();
+            free(old_slots);
         }
-        JIT_UNLOCK();
     }
 #ifdef MULTIPLICITY
     g_owner_thx = NULL;
@@ -1258,6 +1252,7 @@ jit_profile_trampoline(pTHX)
 
     if (should_compile) {
         JitRegion *reg = jit_compile_entry(aTHX_ entry);
+        JitRegion *drop_reg = NULL;
         bool pub_loop_sub = FALSE;
         JIT_LOCK();
         if (reg && reg->code_fn && !jit_atomic_load_u32(&g_disabled_threads)) {
@@ -1271,14 +1266,15 @@ jit_profile_trampoline(pTHX)
             }
         }
         else {
-            if (reg) {
-                jit_region_free(aTHX_ reg, TRUE);
-            }
+            drop_reg      = reg;
             entry->state  = JIT_STATE_REJECTED;
             op->op_ppaddr = orig;
             g_regions_rejected++;
         }
         JIT_UNLOCK();
+        if (drop_reg) {
+            jit_region_free(aTHX_ drop_reg, TRUE);
+        }
         if (pub_loop_sub) {
             jit_sub_slot_publish(aTHX_ op, reg, JIT_SLOT_LOOP_WRAPPER, NULL);
         }
@@ -2436,6 +2432,7 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
                 slot->compile_tried = 1;
                 sreg = jit_compile_stateful_sub(aTHX_ slot);
                 if (sreg && sreg->sub_inner_fn) {
+                    JitRegion *drop_sreg = NULL;
                     JIT_LOCK();
                     if (slot->in_table && !jit_atomic_load_u32(&g_disabled_threads)) {
                         slot->kind        = JIT_SLOT_STATEFUL_SUB;
@@ -2446,9 +2443,12 @@ jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
                         g_regions_compiled++;
                     }
                     else {
-                        jit_region_free(aTHX_ sreg, TRUE);
+                        drop_sreg = sreg;
                     }
                     JIT_UNLOCK();
+                    if (drop_sreg) {
+                        jit_region_free(aTHX_ drop_sreg, TRUE);
+                    }
                 }
             }
         }

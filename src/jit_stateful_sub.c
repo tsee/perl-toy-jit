@@ -1097,6 +1097,8 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
     }
 
     ir_init(ctx, SSUB_IR_FLAGS, 128, 512);
+    ctx->mflags   = jit_codegen_cpu_mflags();
+    ctx->ret_type = IR_I32;
     ir_START();
 #ifdef MULTIPLICITY
     thx_ref     = ir_PARAM(IR_ADDR, "my_perl", 1);
