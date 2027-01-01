@@ -158,6 +158,7 @@ typedef enum {
 
     /* M8 undef, ASCII char-class regex, and cold-path exits */
     JIR_SV_SET_UNDEF,
+    JIR_SV_MATCH_CCLASS,
 
     /* Terminators */
     JIR_JMP,
@@ -282,8 +283,11 @@ typedef struct {
     U16          cap_snaps;
     U16          num_call_guards;
     JitCallGuard call_guards[JIT_MAX_CALL_GUARDS];
-    U16          num_mc_sites;
-    JitMcSite    mc_sites[JIT_MAX_MC_SITES];
+    U16           num_mc_sites;
+    JitMcSite     mc_sites[JIT_MAX_MC_SITES];
+    bool          has_regex_match;
+    U16           num_cclass_specs;
+    JitCclassSpec cclass_specs[JIT_MAX_CCLASS_SPECS];
 } JitFunc;
 
 #define JIT_DYN_KEY_RUNTIME ((U32)0xFFFFFFFFu)

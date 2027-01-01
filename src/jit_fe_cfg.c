@@ -1117,6 +1117,81 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         return TRUE;
     }
 
+    case OP_REGCOMP: {
+        OP *match_op = op->op_next;
+        OP *re_op;
+        SV *re_sv;
+        REGEXP *rx;
+        U64 lo = 0, hi = 0;
+        U8 cflags = 0;
+        if (!(op->op_flags & OPf_KIDS)
+            || !match_op || match_op->op_type != OP_MATCH
+            || cLOGOPx(op)->op_other != match_op) {
+            return FALSE;
+        }
+        re_op = cUNOPx(op)->op_first;
+        if (!re_op || re_op->op_type != OP_PADSV || re_op->op_targ == 0
+            || (re_op->op_flags & OPf_MOD)) {
+            return FALSE;
+        }
+        re_sv = PL_curpad[re_op->op_targ];
+        if (!re_sv || !SvROK(re_sv) || SvGMAGICAL(re_sv)) {
+            return FALSE;
+        }
+        rx = SvRX(re_sv);
+        if (!rx || (SV *)rx != SvRV(re_sv)) {
+            return FALSE;
+        }
+        return jit_analyze_cclass_rx(aTHX_ rx, &lo, &hi, &cflags);
+    }
+
+    case OP_MATCH: {
+        PMOP *pm = cPMOPx(op);
+        U8 want = (op->op_flags & OPf_WANT);
+        bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+        if (want != OPf_WANT_SCALAR
+            || (op->op_flags & OPf_MOD)
+            || (pm->op_pmflags & (PMf_GLOBAL | PMf_KEEP | PMf_CONTINUE
+                                  | RXf_PMf_KEEPCOPY | PMf_ONCE))) {
+            return FALSE;
+        }
+        if (!is_stacked) {
+            I32 v;
+            if (op->op_targ == 0) {
+                return FALSE;
+            }
+            v = fe_find_or_add_var(fe, op->op_targ, JIT_VAR_READ);
+            if (v < 0) {
+                return FALSE;
+            }
+        }
+        if (op->op_flags & OPf_KIDS) {
+            OP *rc = NULL;
+            OP *kid;
+            for (kid = cPMOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
+                if (kid->op_type == OP_REGCOMP) {
+                    rc = kid;
+                    break;
+                }
+            }
+            if (rc) {
+                return fe_is_whitelisted_op(aTHX_ fe, rc);
+            }
+            if (!is_stacked) {
+                return FALSE;
+            }
+        }
+        {
+            REGEXP *rx = PM_GETRE(pm);
+            U64 lo = 0, hi = 0;
+            U8 cflags = 0;
+            if (!rx) {
+                return FALSE;
+            }
+            return jit_analyze_cclass_rx(aTHX_ rx, &lo, &hi, &cflags);
+        }
+    }
+
     case OP_LT:
     case OP_LE:
     case OP_GT:
@@ -2013,6 +2088,34 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                     tsp++;
                 }
                 break;
+
+            case OP_REGCOMP:
+                break;
+
+            case OP_MATCH: {
+                bool has_rc = FALSE;
+                if (op->op_flags & OPf_KIDS) {
+                    OP *kid;
+                    for (kid = cPMOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
+                        if (kid->op_type == OP_REGCOMP) {
+                            has_rc = TRUE;
+                            break;
+                        }
+                    }
+                }
+                if (has_rc && tsp >= 1) {
+                    tsp--;
+                }
+                if ((op->op_flags & OPf_STACKED) && tsp >= 1) {
+                    tsp--;
+                }
+                if (tsp < JIT_MAX_STACK_LIVE) {
+                    tstk[tsp] = JT_BOOL;
+                    lval_pad[tsp] = 0;
+                    tsp++;
+                }
+                break;
+            }
 
             case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
             case OP_I_LT: case OP_I_LE: case OP_I_GT: case OP_I_GE: case OP_I_EQ: case OP_I_NE:

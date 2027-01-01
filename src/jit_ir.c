@@ -728,6 +728,17 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_SV_MATCH_CCLASS:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 >= fn->num_cclass_specs
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                if ((fn->cclass_specs[ins->imm_u32].flags & JIT_CCLASS_IS_DYN_QR)
+                    && !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_BR:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_BOOL)) {
                     return FALSE;
@@ -847,6 +858,7 @@ jit_ir_op_name(JitIrOp op)
     case JIR_AV_POP:             return "av_pop";
     case JIR_AV_SHIFT:           return "av_shift";
     case JIR_SV_SET_UNDEF:       return "sv_set_undef";
+    case JIR_SV_MATCH_CCLASS:    return "sv_match_cclass";
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";

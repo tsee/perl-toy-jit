@@ -449,6 +449,14 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
         }
     }
 
+    if (fn->has_regex_match) {
+        for (i = 0; i < fn->num_snaps; i++) {
+            reg->snapshots[i].has_saved_curpm     = 1;
+            reg->snapshots[i].saved_curpm_val_idx = max_live;
+        }
+        max_live++;
+    }
+
     *out_max_live = max_live;
     return TRUE;
 }
@@ -473,9 +481,18 @@ jit_cg_free_region(pTHX_ JitRegion *reg)
             }
         }
     }
+    if (!PL_dirty && reg->cclass_specs) {
+        U16 i;
+        for (i = 0; i < reg->num_cclass_specs; i++) {
+            if (reg->cclass_specs[i].expected_rx) {
+                ReREFCNT_dec(reg->cclass_specs[i].expected_rx);
+            }
+        }
+    }
     free(reg->snapshots);
     free(reg->slots_buf);
     free(reg->call_guards);
+    free(reg->cclass_specs);
     free(reg);
 }
 
@@ -660,6 +677,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 
     ir_ref thx_ref = IR_UNUSED;
     ir_ref live_buf = IR_UNUSED;
+    ir_ref saved_curpm_ref = IR_UNUSED;
     ir_ref scratch_iv_slot = IR_UNUSED;
     ir_ref scratch_sv_slot = IR_UNUSED;
     ir_ref mc_val_buf = IR_UNUSED;
@@ -749,6 +767,24 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
     }
 
+    if (fn.num_cclass_specs > 0) {
+        U16 cc_i;
+        reg->cclass_specs = (JitCclassSpec *)calloc(fn.num_cclass_specs, sizeof(JitCclassSpec));
+        if (!reg->cclass_specs) {
+            jit_cg_free_region(aTHX_ reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        memcpy(reg->cclass_specs, fn.cclass_specs,
+               (size_t)fn.num_cclass_specs * sizeof(JitCclassSpec));
+        reg->num_cclass_specs = fn.num_cclass_specs;
+        for (cc_i = 0; cc_i < reg->num_cclass_specs; cc_i++) {
+            if (reg->cclass_specs[cc_i].expected_rx) {
+                (void)ReREFCNT_inc(reg->cclass_specs[cc_i].expected_rx);
+            }
+        }
+    }
+
     if (!g_cpu_inited) {
         g_cpu_mflags = ir_cpuinfo();
         g_cpu_inited = TRUE;
@@ -769,6 +805,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
     if (max_live > 0) {
         live_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(max_live * sizeof(JitValue))));
+    }
+    if (fn.has_regex_match) {
+        saved_curpm_ref = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpm));
+        ir_STORE(ir_ADD_OFFSET(live_buf, (intptr_t)((max_live - 1) * sizeof(JitValue))),
+                 saved_curpm_ref);
     }
     scratch_iv_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
     scratch_sv_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
@@ -2479,6 +2520,176 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 break;
             }
 
+            case JIR_SV_MATCH_CCLASS: {
+                const JitCclassSpec *spec = &reg->cclass_specs[ins->imm_u32];
+                ir_ref sv = val_map[ins->op1];
+                ir_ref sf, if_pv, len, if_len1;
+                ir_ref res_vals[5];
+                ir_ref res_ends[5];
+                int n_done = 0;
+
+                if (spec->flags & JIT_CCLASS_IS_DYN_QR) {
+                    ir_ref re_sv = val_map[ins->op2];
+                    ir_ref rf = ir_LOAD_U32(ir_ADD_OFFSET(re_sv, (intptr_t)JIT_OFF_SV_FLAGS));
+                    ir_ref if_rok = ir_IF(ir_EQ(ir_AND_U32(rf, ir_CONST_U32(SVf_ROK | SVs_GMG)),
+                                                ir_CONST_U32(SVf_ROK)));
+                    ir_ref rv, if_same_rx;
+                    ir_IF_FALSE_cold(if_rok);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &fn.snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_TRUE(if_rok);
+                    rv = ir_LOAD_A(ir_ADD_OFFSET(re_sv, (intptr_t)JIT_OFF_SV_RV));
+                    if_same_rx = ir_IF(ir_NE(rv, ir_CONST_ADDR(spec->expected_rx)));
+                    ir_IF_TRUE_cold(if_same_rx);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &fn.snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_same_rx);
+                }
+
+                sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+                if_pv = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(JIT_SV_READ_PV_MASK)),
+                                    ir_CONST_U32(JIT_SV_READ_PV_EXPECT)));
+                ir_IF_TRUE_cold(if_pv);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_pv);
+
+                len = ir_LOAD_I64(ir_ADD_OFFSET(
+                    ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
+                    (intptr_t)JIT_OFF_XPV_CUR));
+                if_len1 = ir_IF(ir_EQ(len, ir_CONST_I64(1)));
+                ir_IF_TRUE(if_len1);
+                {
+                    ir_ref pv = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_PVX));
+                    ir_ref ch = ir_ZEXT_U64(ir_LOAD_U8(pv));
+                    ir_ref if_high = ir_IF(ir_UGE(ch, ir_CONST_U64(128)));
+                    ir_ref hit_ends[2];
+                    ir_ref hit_vals[2];
+                    int n_hit = 0;
+                    ir_ref matched, if_hit;
+
+                    ir_IF_TRUE_cold(if_high);
+                    if (spec->flags & JIT_CCLASS_DEOPT_HIGH) {
+                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                &fn.snaps[ins->snap_id], live_buf, val_map);
+                    }
+                    else {
+                        hit_vals[n_hit] = ir_CONST_BOOL((spec->flags & JIT_CCLASS_NON_ASCII) ? 1 : 0);
+                        hit_ends[n_hit] = ir_END();
+                        n_hit++;
+                    }
+                    ir_IF_FALSE(if_high);
+                    {
+                        ir_ref ascii_hit;
+                        if (spec->lo_mask == 0 && spec->hi_mask == 0) {
+                            ascii_hit = ir_CONST_BOOL(0);
+                        }
+                        else if (spec->hi_mask == 0) {
+                            ir_ref if_lo = ir_IF(ir_ULT(ch, ir_CONST_U64(64)));
+                            ir_ref lo_e[2], lo_v[2];
+                            ir_IF_TRUE(if_lo);
+                            lo_v[0] = ir_NE(ir_AND_U64(ir_SHR_U64(ir_CONST_U64(spec->lo_mask), ch),
+                                                       ir_CONST_U64(1)),
+                                            ir_CONST_U64(0));
+                            lo_e[0] = ir_END();
+                            ir_IF_FALSE(if_lo);
+                            lo_v[1] = ir_CONST_BOOL(0);
+                            lo_e[1] = ir_END();
+                            ir_MERGE_2(lo_e[0], lo_e[1]);
+                            ascii_hit = ir_PHI_2(IR_BOOL, lo_v[0], lo_v[1]);
+                        }
+                        else {
+                            ir_ref if_lo = ir_IF(ir_ULT(ch, ir_CONST_U64(64)));
+                            ir_ref m_e[2], m_v[2];
+                            ir_IF_TRUE(if_lo);
+                            m_v[0] = ir_NE(ir_AND_U64(ir_SHR_U64(ir_CONST_U64(spec->lo_mask), ch),
+                                                      ir_CONST_U64(1)),
+                                           ir_CONST_U64(0));
+                            m_e[0] = ir_END();
+                            ir_IF_FALSE(if_lo);
+                            m_v[1] = ir_NE(ir_AND_U64(ir_SHR_U64(ir_CONST_U64(spec->hi_mask),
+                                                                 ir_SUB_U64(ch, ir_CONST_U64(64))),
+                                                      ir_CONST_U64(1)),
+                                           ir_CONST_U64(0));
+                            m_e[1] = ir_END();
+                            ir_MERGE_2(m_e[0], m_e[1]);
+                            ascii_hit = ir_PHI_2(IR_BOOL, m_v[0], m_v[1]);
+                        }
+                        hit_vals[n_hit] = ascii_hit;
+                        hit_ends[n_hit] = ir_END();
+                        n_hit++;
+                    }
+                    if (n_hit == 2) {
+                        ir_MERGE_2(hit_ends[0], hit_ends[1]);
+                        matched = ir_PHI_2(IR_BOOL, hit_vals[0], hit_vals[1]);
+                    }
+                    else {
+                        ir_BEGIN(hit_ends[0]);
+                        matched = hit_vals[0];
+                    }
+                    if_hit = ir_IF(matched);
+                    ir_IF_TRUE(if_hit);
+                    {
+                        ir_ref ok_rec, if_rec_fail;
+#ifdef MULTIPLICITY
+                        ok_rec = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_match_cclass_record),
+                                           thx_ref, ir_CONST_ADDR(spec), sv, ir_CONST_I64(0));
+#else
+                        ok_rec = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_match_cclass_record),
+                                           ir_CONST_ADDR(spec), sv, ir_CONST_I64(0));
+#endif
+                        if_rec_fail = ir_IF(ir_EQ(ok_rec, ir_CONST_BOOL(0)));
+                        ir_IF_TRUE_cold(if_rec_fail);
+                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                &fn.snaps[ins->snap_id], live_buf, val_map);
+                        ir_IF_FALSE(if_rec_fail);
+                        res_vals[n_done] = ir_CONST_BOOL(1);
+                        res_ends[n_done] = ir_END();
+                        n_done++;
+                    }
+                    ir_IF_FALSE(if_hit);
+                    res_vals[n_done] = ir_CONST_BOOL(0);
+                    res_ends[n_done] = ir_END();
+                    n_done++;
+                }
+                ir_IF_FALSE_cold(if_len1);
+                if (spec->flags & JIT_CCLASS_ANCHORED_1) {
+                    res_vals[n_done] = ir_CONST_BOOL(0);
+                    res_ends[n_done] = ir_END();
+                    n_done++;
+                }
+                else {
+                    ir_ref if_len0 = ir_IF(ir_EQ(len, ir_CONST_I64(0)));
+                    ir_IF_TRUE(if_len0);
+                    res_vals[n_done] = ir_CONST_BOOL(0);
+                    res_ends[n_done] = ir_END();
+                    n_done++;
+                    ir_IF_FALSE(if_len0);
+                    {
+                        ir_ref ok_scan, if_scan_fail, m_iv;
+#ifdef MULTIPLICITY
+                        ok_scan = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_match_cclass_scan),
+                                            thx_ref, sv, ir_CONST_ADDR(spec), scratch_iv_slot);
+#else
+                        ok_scan = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_match_cclass_scan),
+                                            sv, ir_CONST_ADDR(spec), scratch_iv_slot);
+#endif
+                        if_scan_fail = ir_IF(ir_EQ(ok_scan, ir_CONST_BOOL(0)));
+                        ir_IF_TRUE_cold(if_scan_fail);
+                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                &fn.snaps[ins->snap_id], live_buf, val_map);
+                        ir_IF_FALSE(if_scan_fail);
+                        m_iv = ir_LOAD_I64(scratch_iv_slot);
+                        res_vals[n_done] = ir_NE(m_iv, ir_CONST_I64(0));
+                        res_ends[n_done] = ir_END();
+                        n_done++;
+                    }
+                }
+                ir_MERGE_N(n_done, res_ends);
+                val_map[cur] = ir_PHI_N(IR_BOOL, n_done, res_vals);
+                break;
+            }
+
             case JIR_SV_APPEND_SV: {
                 ir_ref ok, if_fail;
 #ifdef MULTIPLICITY
@@ -2960,6 +3171,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
                         }
                     }
+                }
+                if (fn.has_regex_match) {
+                    ir_STORE(JIT_PL_ADDR(thx_ref, curpm), saved_curpm_ref);
                 }
                 if (fn.kind == JIT_LOOP_PATTERN_B) {
 #ifdef MULTIPLICITY

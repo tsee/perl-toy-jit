@@ -917,6 +917,101 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             break;
         }
 
+        case OP_REGCOMP:
+        case OP_MATCH: {
+            bool is_dyn_qr = (t == OP_REGCOMP);
+            OP *match_op = is_dyn_qr ? op->op_next : op;
+            PMOP *pm;
+            REGEXP *rx;
+            U64 lo = 0, hi = 0;
+            U8 cflags = 0;
+            I32 snap_id, target_val, re_val = JIT_VAL_NONE, res_id;
+            U16 spec_idx;
+            bool is_stacked;
+
+            if (!match_op || match_op->op_type != OP_MATCH) {
+                return FALSE;
+            }
+            if (is_dyn_qr && fe_find_bmap(fe, match_op) >= 0) {
+                return FALSE;
+            }
+            if (fe->fn->num_cclass_specs >= JIT_MAX_CCLASS_SPECS) {
+                return FALSE;
+            }
+            pm = cPMOPx(match_op);
+            is_stacked = (match_op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+
+            /* Snapshot BEFORE consuming stack args so deopt resumes at regcomp/match */
+            snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                    cur_vals, stk, sp, -1);
+            if (snap_id < 0) return FALSE;
+
+            if (is_dyn_qr) {
+                OP *re_op = (op->op_flags & OPf_KIDS) ? cUNOPx(op)->op_first : NULL;
+                SV *re_sv;
+                if (sp < 1 || stk[sp - 1].type != JT_SV
+                    || !re_op || re_op->op_type != OP_PADSV || re_op->op_targ == 0) {
+                    return FALSE;
+                }
+                re_sv = PL_curpad[re_op->op_targ];
+                if (!re_sv || !SvROK(re_sv) || SvGMAGICAL(re_sv)) {
+                    return FALSE;
+                }
+                rx = SvRX(re_sv);
+                if (!rx || (SV *)rx != SvRV(re_sv)) {
+                    return FALSE;
+                }
+                re_val = stk[--sp].val_id;
+            }
+            else {
+                rx = PM_GETRE(pm);
+                if (!rx) return FALSE;
+            }
+
+            if (!jit_analyze_cclass_rx(aTHX_ rx, &lo, &hi, &cflags)) {
+                return FALSE;
+            }
+
+            if (is_stacked) {
+                if (sp < 1 || stk[sp - 1].type != JT_SV) {
+                    return FALSE;
+                }
+                target_val = stk[--sp].val_id;
+            }
+            else {
+                I32 v_idx = fe_find_var(fe, match_op->op_targ);
+                if (v_idx < 0 || cur_vals[v_idx] < 0
+                    || fe->fn->vars[v_idx].loop_type != JT_SV) {
+                    return FALSE;
+                }
+                target_val = cur_vals[v_idx];
+            }
+
+            spec_idx = fe->fn->num_cclass_specs++;
+            fe->fn->cclass_specs[spec_idx].lo_mask     = lo;
+            fe->fn->cclass_specs[spec_idx].hi_mask     = hi;
+            fe->fn->cclass_specs[spec_idx].flags       = (U8)(cflags | (is_dyn_qr ? JIT_CCLASS_IS_DYN_QR : 0));
+            fe->fn->cclass_specs[spec_idx].pm_op       = pm;
+            fe->fn->cclass_specs[spec_idx].expected_rx = is_dyn_qr ? rx : NULL;
+            fe->fn->has_regex_match = TRUE;
+
+            res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_MATCH_CCLASS, JT_BOOL,
+                                 target_val, re_val);
+            if (res_id < 0) return FALSE;
+            fe->fn->insns[res_id].imm_u32 = spec_idx;
+            fe->fn->insns[res_id].snap_id = snap_id;
+
+            if (sp >= JIT_MAX_STACK_LIVE) return FALSE;
+            stk[sp].val_id      = res_id;
+            stk[sp].type        = JT_BOOL;
+            stk[sp].is_pad_lval = FALSE;
+            stk[sp].is_sv_lval  = FALSE;
+            stk[sp].padix       = 0;
+            sp++;
+            op = match_op->op_next;
+            break;
+        }
+
         case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
         case OP_I_LT: case OP_I_LE: case OP_I_GT: case OP_I_GE: case OP_I_EQ: case OP_I_NE: {
             OpStackEntry lhs, rhs;

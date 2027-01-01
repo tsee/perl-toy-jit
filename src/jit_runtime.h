@@ -7,6 +7,20 @@
 #define JIT_MAX_ENTRY_DEOPTS 16
 #define JIT_MAX_MID_DEOPTS   16
 #define JIT_MAX_CALL_GUARDS  8
+#define JIT_MAX_CCLASS_SPECS 16
+
+#define JIT_CCLASS_ANCHORED_1 0x01
+#define JIT_CCLASS_NON_ASCII  0x02
+#define JIT_CCLASS_DEOPT_HIGH 0x04
+#define JIT_CCLASS_IS_DYN_QR  0x08
+
+typedef struct {
+    U64     lo_mask;
+    U64     hi_mask;
+    U8      flags;
+    PMOP   *pm_op;
+    REGEXP *expected_rx;
+} JitCclassSpec;
 
 typedef struct JitRegion JitRegion;
 
@@ -86,6 +100,8 @@ typedef struct {
     U16              loop_end_val_idx;
     U16              loop_ary_val_idx;
     U16              loop_elem_val_idx;
+    U8               has_saved_curpm;
+    U16              saved_curpm_val_idx;
     LOOP            *loop_op;
     JitRegion       *region;
     JitDeoptReason   deopt_reason;
@@ -105,6 +121,8 @@ struct JitRegion {
     DeoptSlot     *slots_buf;
     JitCallGuard  *call_guards;
     U16            num_call_guards;
+    JitCclassSpec *cclass_specs;
+    U16            num_cclass_specs;
     CV            *sub_cv;
     GV            *sub_self_gv;
     U32            sub_gen;
@@ -228,6 +246,9 @@ bool jit_sv_ord(pTHX_ SV *sv, IV *out_ord);
 bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out_pos);
 bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
 bool jit_sv_set_undef_safe(pTHX_ SV *dst);
+bool jit_analyze_cclass_rx(pTHX_ REGEXP *rx, U64 *out_lo, U64 *out_hi, U8 *out_flags);
+bool jit_sv_match_cclass_record(pTHX_ const JitCclassSpec *spec, SV *sv, IV match_pos);
+bool jit_sv_match_cclass_scan(pTHX_ SV *sv, const JitCclassSpec *spec, IV *out_match);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
                           U32 type_mask, U8 nargs);

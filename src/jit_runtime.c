@@ -152,9 +152,18 @@ jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
             }
         }
     }
+    if (release_svs && !PL_dirty && reg->cclass_specs) {
+        U16 i;
+        for (i = 0; i < reg->num_cclass_specs; i++) {
+            if (reg->cclass_specs[i].expected_rx) {
+                ReREFCNT_dec(reg->cclass_specs[i].expected_rx);
+            }
+        }
+    }
     free(reg->snapshots);
     free(reg->slots_buf);
     free(reg->call_guards);
+    free(reg->cclass_specs);
     free(reg);
 }
 
@@ -1205,6 +1214,12 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
 {
     U16 i;
     SSize_t n_stack = 0;
+    PMOP *inner_curpm = NULL;
+
+    if (snap->has_saved_curpm) {
+        inner_curpm = PL_curpm;
+        PL_curpm = (PMOP *)live_vals[snap->saved_curpm_val_idx].sv;
+    }
 
     /* 1. Rebuild elided loop context BEFORE modifying PL_curcop or pushing operands */
     if (snap->rebuild_loop_cx == JIT_REBUILD_LAZYIV
@@ -1345,6 +1360,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             cx->blk_loop.state_u.stack.basesp = mark;
             cx->blk_loop.state_u.stack.ix     = mark + 1 + cur_ix;
         }
+    }
+    if (snap->has_saved_curpm) {
+        PL_curpm = inner_curpm;
     }
     if (snap->block_depth > 0) {
         U8 bd;
@@ -1621,6 +1639,450 @@ jit_sv_set_undef_safe(pTHX_ SV *dst)
         SvPADSTALE_off(dst);
     }
     sv_set_undef(dst);
+    return TRUE;
+}
+
+static void
+jit_cclass_set_bit(U64 *lo, U64 *hi, U8 c)
+{
+    if (c < 64) {
+        *lo |= ((U64)1 << c);
+    }
+    else if (c < 128) {
+        *hi |= ((U64)1 << (c - 64));
+    }
+}
+
+static void
+jit_cclass_set_range(U64 *lo, U64 *hi, U8 a, U8 b)
+{
+    U32 c;
+    for (c = a; c <= b && c < 128; c++) {
+        jit_cclass_set_bit(lo, hi, (U8)c);
+    }
+}
+
+static int
+jit_hex_val(U8 c)
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static bool
+jit_cclass_parse_atom(const char **pp, const char *end, U8 *out_ch)
+{
+    const char *p = *pp;
+    U8 c;
+    if (p >= end) {
+        return FALSE;
+    }
+    c = (U8)*p++;
+    if (c == '\\') {
+        U8 esc;
+        if (p >= end) {
+            return FALSE;
+        }
+        esc = (U8)*p++;
+        switch (esc) {
+        case 't': *out_ch = '\t'; *pp = p; return TRUE;
+        case 'n': *out_ch = '\n'; *pp = p; return TRUE;
+        case 'r': *out_ch = '\r'; *pp = p; return TRUE;
+        case 'f': *out_ch = '\f'; *pp = p; return TRUE;
+        case 'a': *out_ch = '\a'; *pp = p; return TRUE;
+        case 'e': *out_ch = 0x1B; *pp = p; return TRUE;
+        case '0':
+            if (p < end && *p >= '0' && *p <= '7') {
+                return FALSE;
+            }
+            *out_ch = 0;
+            *pp = p;
+            return TRUE;
+        case 'x': {
+            int h1, h2, val;
+            if (p + 2 > end) {
+                return FALSE;
+            }
+            h1 = jit_hex_val((U8)p[0]);
+            h2 = jit_hex_val((U8)p[1]);
+            if (h1 < 0 || h2 < 0) {
+                return FALSE;
+            }
+            val = (h1 << 4) | h2;
+            if (val > 0x7F) {
+                return FALSE;
+            }
+            *out_ch = (U8)val;
+            *pp = p + 2;
+            return TRUE;
+        }
+        case '\\': case '-': case ']': case '[': case '^': case '/':
+        case '.': case '+': case '*': case '?': case '(': case ')':
+        case '{': case '}': case '|': case '$': case '"': case '\'':
+            *out_ch = esc;
+            *pp = p;
+            return TRUE;
+        default:
+            return FALSE;
+        }
+    }
+    if (c < 0x20 || c > 0x7E || c == '[' || c == ']') {
+        return FALSE;
+    }
+    *out_ch = c;
+    *pp = p;
+    return TRUE;
+}
+
+bool
+jit_analyze_cclass_rx(pTHX_ REGEXP *rx, U64 *out_lo, U64 *out_hi, U8 *out_flags)
+{
+    const char *p, *end;
+    STRLEN len;
+    U32 ext;
+    U64 lo = 0, hi = 0;
+    U8 flags = 0;
+    bool anchored_start = FALSE;
+    bool anchored_end = FALSE;
+    bool negated = FALSE;
+
+    if (!rx || !out_lo || !out_hi || !out_flags) {
+        return FALSE;
+    }
+    if (RX_NPARENS(rx) != 0 || SvUTF8((SV *)rx)) {
+        return FALSE;
+    }
+    ext = RX_EXTFLAGS(rx);
+    if ((ext & (RXf_PMf_FOLD | RXf_PMf_EXTENDED | RXf_PMf_EXTENDED_MORE
+                | RXf_PMf_KEEPCOPY | RXf_EVAL_SEEN | RXf_TAINTED))
+        || get_regex_charset(ext) == REGEX_LOCALE_CHARSET) {
+        return FALSE;
+    }
+    p = RX_PRECOMP_const(rx);
+    len = RX_PRELEN(rx);
+    if (!p || len == 0) {
+        return FALSE;
+    }
+    end = p + len;
+
+    /* Unwrap qr// (?^flags:...) wrapper if present */
+    if (len >= 5 && p[0] == '(' && p[1] == '?' && p[2] == '^' && end[-1] == ')') {
+        const char *q = p + 3;
+        while (q < end - 1 && *q != ':') {
+            if (*q != 'u' && *q != 'a' && *q != 'd') {
+                return FALSE;
+            }
+            q++;
+        }
+        if (q >= end - 1 || *q != ':') {
+            return FALSE;
+        }
+        p = q + 1;
+        end = end - 1;
+        if (p >= end) {
+            return FALSE;
+        }
+    }
+
+    /* Optional exact start/end anchors (\A...\z) */
+    if (end - p >= 2 && p[0] == '\\' && p[1] == 'A') {
+        anchored_start = TRUE;
+        p += 2;
+    }
+    if (end - p >= 2 && end[-2] == '\\' && end[-1] == 'z') {
+        anchored_end = TRUE;
+        end -= 2;
+    }
+    if (anchored_start != anchored_end || p >= end) {
+        return FALSE;
+    }
+    if (anchored_start) {
+        flags |= JIT_CCLASS_ANCHORED_1;
+    }
+
+    /* Single-shorthand character class: \d, \s, \w, \D, \S, \W */
+    if (end - p == 2 && p[0] == '\\') {
+        switch (p[1]) {
+        case 'd':
+            jit_cclass_set_range(&lo, &hi, '0', '9');
+            break;
+        case 's':
+            jit_cclass_set_bit(&lo, &hi, ' ');
+            jit_cclass_set_bit(&lo, &hi, '\t');
+            jit_cclass_set_bit(&lo, &hi, '\n');
+            jit_cclass_set_bit(&lo, &hi, '\r');
+            jit_cclass_set_bit(&lo, &hi, '\f');
+            jit_cclass_set_bit(&lo, &hi, '\v');
+            flags |= JIT_CCLASS_DEOPT_HIGH;
+            break;
+        case 'w':
+            jit_cclass_set_range(&lo, &hi, '0', '9');
+            jit_cclass_set_range(&lo, &hi, 'A', 'Z');
+            jit_cclass_set_range(&lo, &hi, 'a', 'z');
+            jit_cclass_set_bit(&lo, &hi, '_');
+            flags |= JIT_CCLASS_DEOPT_HIGH;
+            break;
+        case 'D':
+            jit_cclass_set_range(&lo, &hi, '0', '9');
+            lo = ~lo;
+            hi = ~hi;
+            flags |= JIT_CCLASS_NON_ASCII;
+            break;
+        case 'S':
+            jit_cclass_set_bit(&lo, &hi, ' ');
+            jit_cclass_set_bit(&lo, &hi, '\t');
+            jit_cclass_set_bit(&lo, &hi, '\n');
+            jit_cclass_set_bit(&lo, &hi, '\r');
+            jit_cclass_set_bit(&lo, &hi, '\f');
+            jit_cclass_set_bit(&lo, &hi, '\v');
+            lo = ~lo;
+            hi = ~hi;
+            flags |= JIT_CCLASS_DEOPT_HIGH;
+            break;
+        case 'W':
+            jit_cclass_set_range(&lo, &hi, '0', '9');
+            jit_cclass_set_range(&lo, &hi, 'A', 'Z');
+            jit_cclass_set_range(&lo, &hi, 'a', 'z');
+            jit_cclass_set_bit(&lo, &hi, '_');
+            lo = ~lo;
+            hi = ~hi;
+            flags |= JIT_CCLASS_DEOPT_HIGH;
+            break;
+        default:
+            return FALSE;
+        }
+        *out_lo = lo;
+        *out_hi = hi;
+        *out_flags = flags;
+        return TRUE;
+    }
+
+    /* Bracketed character class: [...] */
+    if (end - p < 3 || p[0] != '[' || end[-1] != ']') {
+        return FALSE;
+    }
+    p++;
+    end--;
+    if (p < end && *p == '^') {
+        negated = TRUE;
+        p++;
+        if (p >= end) {
+            return FALSE;
+        }
+    }
+
+    while (p < end) {
+        /* POSIX class [:...:] */
+        if (end - p >= 4 && p[0] == '[' && p[1] == ':') {
+            const char *q = p + 2;
+            STRLEN plen;
+            while (q + 1 < end && !(q[0] == ':' && q[1] == ']')) {
+                q++;
+            }
+            if (q + 1 >= end || q[0] != ':' || q[1] != ']') {
+                return FALSE;
+            }
+            plen = (STRLEN)(q - (p + 2));
+            if (plen == 6 && memcmp(p + 2, "^ascii", 6) == 0) {
+                if (negated) {
+                    return FALSE;
+                }
+                flags |= JIT_CCLASS_NON_ASCII;
+            }
+            else if (plen == 5 && memcmp(p + 2, "ascii", 5) == 0) {
+                lo = ~(U64)0;
+                hi = ~(U64)0;
+            }
+            else if (plen == 5 && memcmp(p + 2, "digit", 5) == 0) {
+                jit_cclass_set_range(&lo, &hi, '0', '9');
+            }
+            else if (plen == 6 && memcmp(p + 2, "xdigit", 6) == 0) {
+                jit_cclass_set_range(&lo, &hi, '0', '9');
+                jit_cclass_set_range(&lo, &hi, 'A', 'F');
+                jit_cclass_set_range(&lo, &hi, 'a', 'f');
+            }
+            else if (plen == 5 && memcmp(p + 2, "cntrl", 5) == 0) {
+                jit_cclass_set_range(&lo, &hi, 0x00, 0x1F);
+                jit_cclass_set_bit(&lo, &hi, 0x7F);
+                flags |= JIT_CCLASS_DEOPT_HIGH;
+            }
+            else if (plen == 5 && memcmp(p + 2, "space", 5) == 0) {
+                jit_cclass_set_bit(&lo, &hi, ' ');
+                jit_cclass_set_bit(&lo, &hi, '\t');
+                jit_cclass_set_bit(&lo, &hi, '\n');
+                jit_cclass_set_bit(&lo, &hi, '\r');
+                jit_cclass_set_bit(&lo, &hi, '\f');
+                jit_cclass_set_bit(&lo, &hi, '\v');
+                flags |= JIT_CCLASS_DEOPT_HIGH;
+            }
+            else {
+                return FALSE;
+            }
+            p = q + 2;
+            continue;
+        }
+        /* Escaped class shorthand inside [...] */
+        if (end - p >= 2 && p[0] == '\\'
+            && (p[1] == 'd' || p[1] == 's' || p[1] == 'w')) {
+            if (p[1] == 'd') {
+                jit_cclass_set_range(&lo, &hi, '0', '9');
+            }
+            else if (p[1] == 's') {
+                jit_cclass_set_bit(&lo, &hi, ' ');
+                jit_cclass_set_bit(&lo, &hi, '\t');
+                jit_cclass_set_bit(&lo, &hi, '\n');
+                jit_cclass_set_bit(&lo, &hi, '\r');
+                jit_cclass_set_bit(&lo, &hi, '\f');
+                jit_cclass_set_bit(&lo, &hi, '\v');
+                flags |= JIT_CCLASS_DEOPT_HIGH;
+            }
+            else {
+                jit_cclass_set_range(&lo, &hi, '0', '9');
+                jit_cclass_set_range(&lo, &hi, 'A', 'Z');
+                jit_cclass_set_range(&lo, &hi, 'a', 'z');
+                jit_cclass_set_bit(&lo, &hi, '_');
+                flags |= JIT_CCLASS_DEOPT_HIGH;
+            }
+            p += 2;
+            continue;
+        }
+        /* Single character or range a-b */
+        {
+            U8 c1 = 0;
+            if (!jit_cclass_parse_atom(&p, end, &c1)) {
+                return FALSE;
+            }
+            if (p + 1 < end && *p == '-') {
+                U8 c2 = 0;
+                p++;
+                if (!jit_cclass_parse_atom(&p, end, &c2) || c2 < c1) {
+                    return FALSE;
+                }
+                jit_cclass_set_range(&lo, &hi, c1, c2);
+            }
+            else {
+                jit_cclass_set_bit(&lo, &hi, c1);
+            }
+        }
+    }
+
+    if (negated) {
+        lo = ~lo;
+        hi = ~hi;
+        flags |= JIT_CCLASS_DEOPT_HIGH;
+    }
+
+    *out_lo = lo;
+    *out_hi = hi;
+    *out_flags = flags;
+    return TRUE;
+}
+
+bool
+jit_sv_match_cclass_record(pTHX_ const JitCclassSpec *spec, SV *sv, IV match_pos)
+{
+    PMOP *pm;
+    REGEXP *rx;
+    SV *copy;
+    if (!spec || !spec->pm_op || !sv || !SvPOK(sv) || SvUTF8(sv)) {
+        return FALSE;
+    }
+    pm = spec->pm_op;
+    if (spec->flags & JIT_CCLASS_IS_DYN_QR) {
+        REGEXP *cur_re;
+        if (!spec->expected_rx) {
+            return FALSE;
+        }
+        cur_re = PM_GETRE(pm);
+        if (cur_re != spec->expected_rx) {
+            PM_SETRE(pm, ReREFCNT_inc(spec->expected_rx));
+            if (cur_re) {
+                ReREFCNT_dec(cur_re);
+            }
+        }
+        rx = spec->expected_rx;
+    }
+    else {
+        rx = PM_GETRE(pm);
+        if (!rx) {
+            return FALSE;
+        }
+    }
+    if (RX_MATCH_COPIED(rx)) {
+        Safefree(RX_SUBBEG(rx));
+        RX_MATCH_COPIED_off(rx);
+    }
+    copy = RX_SAVED_COPY(rx);
+    if (copy && SvREFCNT(copy) == 1 && !SvREADONLY(copy) && !SvMAGICAL(copy)) {
+        sv_setpvn(copy, SvPVX_const(sv), SvCUR(sv));
+        SvUTF8_off(copy);
+    }
+    else {
+        if (copy) {
+            SvREFCNT_dec(copy);
+        }
+        copy = newSVpvn(SvPVX_const(sv), SvCUR(sv));
+        RX_SAVED_COPY(rx) = copy;
+    }
+    RX_EXTFLAGS(rx)      &= ~RXf_MATCH_UTF8;
+    RX_SUBBEG(rx)         = SvPVX(copy);
+    RX_SUBLEN(rx)         = (SSize_t)SvCUR(copy);
+    RX_SUBOFFSET(rx)      = 0;
+    RX_SUBCOFFSET(rx)     = 0;
+    if (RX_OFFSp(rx)) {
+        RX_OFFS_START(rx, 0) = (SSize_t)match_pos;
+        RX_OFFS_END(rx, 0)   = (SSize_t)(match_pos + 1);
+    }
+    RX_LASTPAREN(rx)      = 0;
+    RX_LASTCLOSEPAREN(rx) = 0;
+    PL_curpm              = pm;
+    return TRUE;
+}
+
+bool
+jit_sv_match_cclass_scan(pTHX_ SV *sv, const JitCclassSpec *spec, IV *out_match)
+{
+    const U8 *pv;
+    STRLEN len, i;
+    bool non_ascii, deopt_high;
+    if (!sv || !spec || !out_match
+        || (SvFLAGS(sv) & JIT_SV_READ_PV_MASK) != JIT_SV_READ_PV_EXPECT) {
+        return FALSE;
+    }
+    pv         = (const U8 *)SvPVX_const(sv);
+    len        = SvCUR(sv);
+    non_ascii  = (spec->flags & JIT_CCLASS_NON_ASCII) ? TRUE : FALSE;
+    deopt_high = (spec->flags & JIT_CCLASS_DEOPT_HIGH) ? TRUE : FALSE;
+    if ((spec->flags & JIT_CCLASS_ANCHORED_1) && len != 1) {
+        *out_match = 0;
+        return TRUE;
+    }
+    for (i = 0; i < len; i++) {
+        U8 c = pv[i];
+        bool hit;
+        if (c >= 128) {
+            if (deopt_high) {
+                return FALSE;
+            }
+            hit = non_ascii;
+        }
+        else if (c < 64) {
+            hit = ((spec->lo_mask >> c) & (U64)1) != 0;
+        }
+        else {
+            hit = ((spec->hi_mask >> (c - 64)) & (U64)1) != 0;
+        }
+        if (hit) {
+            if (!jit_sv_match_cclass_record(aTHX_ spec, sv, (IV)i)) {
+                return FALSE;
+            }
+            *out_match = 1;
+            return TRUE;
+        }
+    }
+    *out_match = 0;
     return TRUE;
 }
 
