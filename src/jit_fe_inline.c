@@ -1274,7 +1274,8 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
                 && sub_reg->sub_argc <= JIT_SUB_CALL_MAX_ARGS
                 && (sub_reg->sub_ret_type == JT_I64
                     || sub_reg->sub_ret_type == JT_F64
-                    || sub_reg->sub_ret_type == JT_SV)) {
+                    || sub_reg->sub_ret_type == JT_SV
+                    || sub_reg->sub_ret_type == JT_BOOL)) {
                 bool argc_ok = (sub_reg->sub_flags & JIT_SUB_VARIADIC)
                                ? (arg_cnt >= (int)sub_reg->sub_min_argc && arg_cnt <= (int)sub_reg->sub_argc)
                                : (arg_cnt == (int)sub_reg->sub_argc);

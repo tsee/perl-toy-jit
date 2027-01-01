@@ -2310,6 +2310,9 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                     else if (cr->sub_ret_type == JT_F64) {
                         val_map[cur] = ir_LOAD_D(scratch_sv_slot);
                     }
+                    else if (cr->sub_ret_type == JT_BOOL) {
+                        val_map[cur] = ir_NE(ir_LOAD_I64(scratch_sv_slot), ir_CONST_I64(0));
+                    }
                     else {
                         ir_ref rv = ir_LOAD_A(scratch_sv_slot);
                         if (sc->need_ret_copy && cg->fn->num_perl_call_sites > 0) {

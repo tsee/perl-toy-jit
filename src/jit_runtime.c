@@ -440,6 +440,7 @@ jit_runtime_lookup_sub_region(pTHX_ CV *cv)
     e = jit_table_find_locked(first);
     if (e && e->state == JIT_STATE_COMPILED && e->region
         && e->region->sub_cv == cv
+        && !(e->region->sub_flags & (JIT_SUB_CLONED_OK | JIT_SUB_HAS_OUTER))
         && e->region->sub_inner_fn != NULL
         && e->region->sub_alive
         && e->region->deopt_count < JIT_MAX_ENTRY_DEOPTS) {
@@ -822,7 +823,24 @@ jit_rpeep_cb(pTHX_ OP *o)
                     jit_table_register_candidate(aTHX_ cur);
                 }
                 else if (cur->op_type == OP_MULTIDEREF
-                         && cur->op_next && cur->op_next->op_type == OP_LEAVESUB) {
+                         && cur->op_next
+                         && (cur->op_next->op_type == OP_LEAVESUB
+                             || cur->op_next->op_type == OP_DEFINED
+                             || cur->op_next->op_type == OP_NOT
+                             || cur->op_next->op_type == OP_REF
+                             || cur->op_next->op_type == OP_LENGTH
+                             || cur->op_next->op_type == OP_ORD
+                             || cur->op_next->op_type == OP_DOR
+                             || cur->op_next->op_type == OP_AND
+                             || cur->op_next->op_type == OP_OR
+                             || cur->op_next->op_type == OP_COND_EXPR
+                             || cur->op_next->op_type == OP_CONST
+                             || cur->op_next->op_type == OP_PADSV
+                             || cur->op_next->op_type == OP_AELEMFAST
+                             || cur->op_next->op_type == OP_MULTIDEREF
+                             || cur->op_next->op_type == OP_UC
+                             || cur->op_next->op_type == OP_LC
+                             || cur->op_next->op_type == OP_TRANSR)) {
                     jit_table_register_candidate(aTHX_ cur);
                 }
                 else if (cur->op_type == OP_AELEMFAST
@@ -832,6 +850,9 @@ jit_rpeep_cb(pTHX_ OP *o)
                              || cur->op_next->op_type == OP_TRANSR
                              || cur->op_next->op_type == OP_UC
                              || cur->op_next->op_type == OP_LC
+                             || cur->op_next->op_type == OP_REF
+                             || cur->op_next->op_type == OP_DEFINED
+                             || cur->op_next->op_type == OP_NOT
                              || cur->op_next->op_type == OP_CONST)) {
                     jit_table_register_candidate(aTHX_ cur);
                 }
@@ -1921,17 +1942,30 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
         return FALSE;
     }
     cx = CX_CUR();
-    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || !CxHASARGS(cx)
-        || cx->blk_sub.cv != reg->sub_cv) {
+    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || !CxHASARGS(cx)) {
         return FALSE;
     }
-    if (reg->sub_self_gv) {
-        if (!isGV(reg->sub_self_gv) || !GvGP(reg->sub_self_gv)
-            || GvCVu(reg->sub_self_gv) != reg->sub_cv) {
+    if (reg->sub_flags & JIT_SUB_CLONED_OK) {
+        CV *cur_cv = cx->blk_sub.cv;
+        if (!cur_cv || SvTYPE((SV *)cur_cv) != SVt_PVCV
+            || CvISXSUB(cur_cv) || CvLVALUE(cur_cv)
+            || CvROOT(cur_cv) != reg->sub_cv_root) {
             return FALSE;
         }
+        depth = CvDEPTH(cur_cv);
     }
-    depth = CvDEPTH(reg->sub_cv);
+    else {
+        if (cx->blk_sub.cv != reg->sub_cv) {
+            return FALSE;
+        }
+        if (reg->sub_self_gv) {
+            if (!isGV(reg->sub_self_gv) || !GvGP(reg->sub_self_gv)
+                || GvCVu(reg->sub_self_gv) != reg->sub_cv) {
+                return FALSE;
+            }
+        }
+        depth = CvDEPTH(reg->sub_cv);
+    }
     if (depth < 1 || depth >= 95) {
         return FALSE;
     }
@@ -2071,6 +2105,30 @@ jit_sub_return_sv(pTHX_ SV *val)
     if (gimme != G_VOID) {
         rpp_extend(1);
         rpp_push_1(copy);
+    }
+    return retop;
+}
+
+OP *
+jit_sub_return_bool(pTHX_ IV val)
+{
+    I32 cxix = cxstack_ix;
+    PERL_CONTEXT *cx = &cxstack[cxix];
+    U8 gimme = cx->blk_gimme;
+    OP *retop = cx->blk_sub.retop;
+
+    rpp_popfree_to(PL_stack_base + cx->blk_oldsp);
+    if (PL_savestack_ix > cx->blk_oldsaveix) {
+        LEAVE_SCOPE(cx->blk_oldsaveix);
+        cx = &cxstack[cxix];
+    }
+    cx_popsub(cx);
+    cx = &cxstack[cxix];
+    cx_popblock(cx);
+    cxstack_ix--;
+    if (gimme != G_VOID) {
+        rpp_extend(1);
+        rpp_push_1(val ? &PL_sv_yes : &PL_sv_no);
     }
     return retop;
 }

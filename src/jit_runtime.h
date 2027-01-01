@@ -278,6 +278,7 @@ struct JitRegion {
     U32            refcnt;
     U8             sub_alive;
     CV            *sub_cv;
+    OP            *sub_cv_root;
     GV            *sub_self_gv;
     U32            sub_gen;
     U8             sub_argc;
@@ -297,6 +298,8 @@ struct JitRegion {
 #define JIT_SUB_VARIADIC       0x01
 #define JIT_SUB_HAS_MEM_WRITE  0x02
 #define JIT_SUB_HAS_SCRATCH_SV 0x04
+#define JIT_SUB_CLONED_OK      0x08
+#define JIT_SUB_HAS_OUTER      0x10
 
 typedef enum {
     JIT_STATE_PROFILING = 0,
@@ -483,6 +486,7 @@ OP  *jit_deopt_materialize_iter_sv(pTHX_ const DeoptSnapshot *snap,
 OP  *jit_sub_return_iv(pTHX_ IV val);
 OP  *jit_sub_return_nv(pTHX_ NV val);
 OP  *jit_sub_return_sv(pTHX_ SV *val);
+OP  *jit_sub_return_bool(pTHX_ IV val);
 bool jit_loop_can_return_sub(pTHX);
 SV  *jit_sv_mortalcopy_safe(pTHX_ SV *sv);
 OP  *jit_loop_return_sub_iv(pTHX_ IV val);
