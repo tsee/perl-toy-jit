@@ -84,3 +84,13 @@ Revision history for Perl::JIT
       callee inlining (OP_COND_EXPR and early-return OP_AND/OP_OR) and
       substr/substr_left/uc/lc/pop/shift builtins; add
       t/18-m7-sub-jit-and-calls.t.
+    - M8: add scalar-context OP_PREINC/OP_POSTINC/OP_PREDEC/OP_POSTDEC (and
+      integer variants) and OP_UNDEF (OPpTARGET_MY / JIR_SV_SET_UNDEF); add
+      fast ASCII character-class OP_MATCH and invariant qr// OP_REGCOMP
+      (JIR_SV_MATCH_CCLASS) with exact PL_curpm/RX_SAVED_COPY loop scoping;
+      support zero-arg and shared file-scoped lexical stateful callee inlining
+      (JIT_VAR_EXTERNAL_SV, DEOPT_DEST_EXT_{IV,NV,SV}, pairwise/post-fetch
+      aliasing guards); add cold-path side-exit deopts (JIR_DEOPT_COLD /
+      JIT_DEOPT_COLD_BRANCH) and short-circuit boolean join PHIs (compiling
+      JSON::PP::string, white, and number natively); add
+      t/19-m8-json-pp-and-cold-exits.t.

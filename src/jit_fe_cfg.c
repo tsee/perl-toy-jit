@@ -1586,10 +1586,14 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
             OP *oth = cLOGOPx(op)->op_other;
             OP *nxt = op->op_next;
             bool is_stmt_branch = ((op->op_flags & OPf_WANT) == OPf_WANT_VOID);
+            bool nxt_allow_cold = is_stmt_branch
+                                  || (nxt && (nxt->op_type == OP_ENTER
+                                              || nxt->op_type == OP_NEXTSTATE));
+            bool oth_allow_cold = is_stmt_branch;
             if (branch_depth >= 16) {
                 return fe_reject(fe, "discover", "branch_depth", op);
             }
-            if (!is_stmt_branch) {
+            if (!nxt_allow_cold && !oth_allow_cold) {
                 if (!fe_discover_from(aTHX_ fe, nxt, (U16)(branch_depth + 1))) {
                     return FALSE;
                 }
@@ -1610,7 +1614,8 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
                     bool have_fail_rej = (fe->rej != NULL) ? TRUE : FALSE;
                     if (have_fail_rej) saved_fail_rej = *fe->rej;
                     fe_discover_restore(fe, &snap, TRUE);
-                    if (fe_can_be_cold_exit(fe, nxt) && fe_add_cold_exit(fe, nxt)) {
+                    if (nxt_allow_cold && fe_can_be_cold_exit(fe, nxt)
+                        && fe_add_cold_exit(fe, nxt)) {
                         nxt_cold = TRUE;
                     }
                     else {
@@ -1626,7 +1631,8 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
                     bool have_fail_rej = (fe->rej != NULL) ? TRUE : FALSE;
                     if (have_fail_rej) saved_fail_rej = *fe->rej;
                     fe_discover_restore(fe, &snap, TRUE);
-                    if (!nxt_cold && fe_can_be_cold_exit(fe, oth) && fe_add_cold_exit(fe, oth)) {
+                    if (oth_allow_cold && !nxt_cold && fe_can_be_cold_exit(fe, oth)
+                        && fe_add_cold_exit(fe, oth)) {
                         /* marked oth as cold exit */
                     }
                     else {
