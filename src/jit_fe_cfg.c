@@ -987,6 +987,7 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_SUBSTR:
     case OP_SUBSTR_LEFT: {
         int argc;
+        U8 priv_argc = (U8)(op->op_private & OPpARG4_MASK);
         if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
             || !(op->op_flags & OPf_KIDS)
             || (op->op_flags & OPf_MOD)
@@ -995,8 +996,10 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             return FALSE;
         }
         argc = fe_listop_argc(op);
-        return (t == OP_SUBSTR_LEFT) ? (argc == 2 ? TRUE : FALSE)
-                                     : ((argc == 2 || argc == 3) ? TRUE : FALSE);
+        return (t == OP_SUBSTR_LEFT)
+            ? ((argc == 2 && priv_argc == 3) ? TRUE : FALSE)
+            : (((argc == 2 && priv_argc == 2) || (argc == 3 && priv_argc == 3))
+               ? TRUE : FALSE);
     }
 
     case OP_RV2AV:

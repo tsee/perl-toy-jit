@@ -800,7 +800,7 @@ ssub_discover_from(pTHX_ SsubCtx *sc, OP *op, COP *cur_cop, U16 depth,
                 k = OpSIBLING(k);
             }
             for (; k; k = OpSIBLING(k)) argc++;
-            if (argc != 3) return FALSE;
+            if (argc != 3 || (op->op_private & OPpARG4_MASK) != 3) return FALSE;
             sc->substr_ops[sc->num_substrs++] = op;
             break;
         }

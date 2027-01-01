@@ -220,12 +220,15 @@ fe_validate_callee_linear(pTHX_ CV *cv, FeCalleePlan *plan, OP *start_op,
         case OP_SUBSTR:
         case OP_SUBSTR_LEFT: {
             int argc = fe_listop_argc(op);
+            U8 priv_argc = (U8)(op->op_private & OPpARG4_MASK);
             if ((op->op_flags & OPf_MOD) || !(op->op_flags & OPf_KIDS)
                 || (op->op_private & (OPpSUBSTR_REPL_FIRST | OPpTARGET_MY))
                 || op->op_targ == 0 || !PL_curpad[op->op_targ]) {
                 return FALSE;
             }
-            if (t == OP_SUBSTR_LEFT ? (argc != 2) : (argc != 2 && argc != 3)) {
+            if (t == OP_SUBSTR_LEFT
+                ? (argc != 2 || priv_argc != 3)
+                : !((argc == 2 && priv_argc == 2) || (argc == 3 && priv_argc == 3))) {
                 return FALSE;
             }
             if (csp < argc) {

@@ -821,12 +821,15 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
         case OP_SUBSTR:
         case OP_SUBSTR_LEFT: {
             int argc = sub_listop_argc(op);
+            U8 priv_argc = (U8)(op->op_private & OPpARG4_MASK);
             if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
                 || !(op->op_flags & OPf_KIDS) || (op->op_flags & OPf_MOD)
                 || (op->op_private & (OPpSUBSTR_REPL_FIRST | OPpTARGET_MY))) {
                 return FALSE;
             }
-            if (t == OP_SUBSTR_LEFT ? (argc != 2) : (argc != 2 && argc != 3)) {
+            if (t == OP_SUBSTR_LEFT
+                ? (argc != 2 || priv_argc != 3)
+                : !((argc == 2 && priv_argc == 2) || (argc == 3 && priv_argc == 3))) {
                 return FALSE;
             }
             sc->has_scratch_sv = TRUE;
@@ -930,13 +933,37 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             sc->has_self_rec = TRUE;
             break;
         }
-        case OP_ENTERSUB:
+        case OP_ENTERSUB: {
+            OP *list_op, *kid, *last = NULL, *cv_op;
             if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
                 || (op->op_flags & OPf_MOD)
-                || !(op->op_flags & OPf_STACKED)) {
+                || !(op->op_flags & OPf_STACKED)
+                || !(op->op_flags & OPf_KIDS)) {
+                return FALSE;
+            }
+            list_op = cUNOPx(op)->op_first;
+            if (list_op && list_op->op_type == OP_NULL
+                && (list_op->op_flags & OPf_KIDS)) {
+                for (kid = cUNOPx(list_op)->op_first; kid; kid = OpSIBLING(kid)) {
+                    last = kid;
+                }
+            }
+            else {
+                for (kid = list_op; kid; kid = OpSIBLING(kid)) {
+                    last = kid;
+                }
+            }
+            if (!last) return FALSE;
+            cv_op = (last->op_type == OP_NULL && (last->op_flags & OPf_KIDS))
+                    ? cUNOPx(last)->op_first : last;
+            if (!cv_op || cv_op->op_type != OP_GV
+                || cGVOPx_gv(cv_op) == NULL
+                || GvCV(cGVOPx_gv(cv_op)) != sc->cv
+                || cv_op->op_next != op) {
                 return FALSE;
             }
             break;
+        }
         case OP_RETURN:
             if ((op->op_flags & OPf_WANT) == OPf_WANT_VOID) return FALSE;
             break;
@@ -3600,7 +3627,11 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 if (cGVOPx_gv(op) == PL_defgv && op->op_next && op->op_next->op_type == OP_RV2AV) {
                     break;
                 }
-                if (mark_sp <= 0) { ir_free(ctx); return NULL; }
+                if (mark_sp <= 0 || !op->op_next || op->op_next->op_type != OP_ENTERSUB) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                marks[mark_sp - 1].consumer_op = op->op_next;
                 break;
 
             case OP_ENTERSUB: {
@@ -3608,9 +3639,15 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 ir_ref call_args[JIT_SUB_MAX_ARGS + 4];
                 uint32_t na = 0;
                 ir_ref fn_ptr, ok, if_fail, res_v;
-                if (mark_sp <= 0) { ir_free(ctx); return NULL; }
+                if (mark_sp <= 0 || !sc->has_self_rec || rec_ret_slot == IR_UNUSED) {
+                    ir_free(ctx);
+                    return NULL;
+                }
                 mf = marks[--mark_sp];
-                if (sp != mf.stk_base + (int)sc->argc) { ir_free(ctx); return NULL; }
+                if (mf.consumer_op != op || sp != mf.stk_base + (int)sc->argc) {
+                    ir_free(ctx);
+                    return NULL;
+                }
 #ifdef MULTIPLICITY
                 call_args[na++] = thx_ref;
 #endif

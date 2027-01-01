@@ -595,4 +595,53 @@ use Perl::JIT;
               'M15b-2 loop-JIT << mid-loop deopt handles 63 (UV), 64, and -1 accurately');
 }
 
+# =========================================================================
+# Part 6: CPAN corpus regression tests (4-arg substr_left & coderef entersub)
+# =========================================================================
+
+{
+    # 6a. 4-arg mutating substr($s, 0, 1, '') compiles to OP_SUBSTR_LEFT with
+    # OPpARG4_MASK == 4 (both 0 and '' nulled out); must NOT compile as read-only!
+    sub m15_drain_substr_left ($in) {
+        use integer;
+        my $acc = 0;
+        for (my $k = 0; length($in) > 0; $k++) {
+            my $d = ord substr($in, 0, 1, '');
+            $acc += ($d & 0x1f);
+            last if $k > 100;
+        }
+        return ($acc, $in);
+    }
+    sub m15_sub_substr_left_4arg {
+        my ($s) = @_;
+        my $ch = substr($s, 0, 1, '');
+        return "$ch:$s";
+    }
+    my ($acc, $rem, $sr);
+    for (1 .. 70) {
+        ($acc, $rem) = m15_drain_substr_left('abcd');
+        $sr = m15_sub_substr_left_4arg('xyz');
+    }
+    is($acc, 1 + 2 + 3 + 4, 'M15 CPAN reg: 4-arg substr_left mutates input inside bitwise loop');
+    is($rem, '',            'M15 CPAN reg: 4-arg substr_left drains string completely');
+    is($sr,  'x:yz',        'M15 CPAN reg: 4-arg substr_left in sub-JIT preserves mutation');
+
+    # 6b. Indirect coderef call $cb->($_[0]) in a Mojo::Base-style lazy accessor
+    # must NOT be mistaken for a self-recursive OP_ENTERSUB in sub-JIT.
+    my $attr = 'lazy';
+    my $cb   = sub { return 'built:' . ($_[0]{seed} // 0) };
+    my $lazy_acc = sub {
+        return exists $_[0]{$attr} ? $_[0]{$attr} : ($_[0]{$attr} = $cb->($_[0])) if @_ == 1;
+        $_[0]{$attr} = $_[1];
+        $_[0];
+    };
+    my $last_lazy;
+    for my $i (1 .. 70) {
+        my $o = { seed => $i };
+        $last_lazy = $lazy_acc->($o);
+    }
+    is($last_lazy, 'built:70',
+       'M15 CPAN reg: indirect coderef call $cb->($_[0]) rejected cleanly by sub-JIT');
+}
+
 done_testing();

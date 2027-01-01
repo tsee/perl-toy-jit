@@ -211,4 +211,6 @@ Revision history for Perl::JIT
       including CvCLONED closures) in jit_sub.c, and numeric bitwise/shift
       ops (&, |, ^, <<, >>, feature 'bitwise', use integer ~) in both sub-JIT
       and loop JIT (JIR_BIT_{AND,OR,XOR,NOT}_I64, JIR_SHL_I64, JIR_SHR_I64);
-      add t/30-m15-dispatch-and-bitwise.t.
+      fix 4-arg mutating OP_SUBSTR_LEFT (OPpARG4_MASK == 4) miscompilation and
+      indirect coderef OP_ENTERSUB rejection in sub-JIT (caught by Mojolicious
+      corpus); add t/30-m15-dispatch-and-bitwise.t.
