@@ -231,6 +231,20 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref sret_slot = IR_UNUSED;
     ir_ref anon_val_buf = IR_UNUSED;
     ir_ref mut_iter_slot = IR_UNUSED;
+    ir_ref kb_sv_slot = IR_UNUSED;
+    ir_ref kb_byte_slot = IR_UNUSED;
+    ir_ref ro_clean_slot = IR_UNUSED;
+    ir_ref ro_truthy_vals[JIT_MAX_VARS];
+    ir_ref ro_byte_ok[JIT_MAX_VARS];
+    ir_ref ro_byte_vals[JIT_MAX_VARS];
+    ir_ref ro_qr_ok[JIT_MAX_CCLASS_SPECS];
+    bool   has_len1_substr = FALSE;
+    bool   need_ro_cache = FALSE;
+    U8     need_ro_truthy[JIT_MAX_VARS];
+    U8     need_ro_byte[JIT_MAX_VARS];
+    U8     need_ro_qr[JIT_MAX_CCLASS_SPECS];
+    I32    seed_kb_ins = -1;
+    bool   seed_kb_multi = FALSE;
     ir_ref perldb, dis_thr, cond_raw, if_raw, bail_raw_op;
 #ifdef PERL_RC_STACK
     ir_ref curstack, cs_flags, cs_info, nonrc_base, if_rc_flags, if_rc_base;
@@ -619,6 +633,86 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     memset(var_entry_vals, 0, sizeof(var_entry_vals));
     memset(val_map, 0, sizeof(val_map));
     memset(bb_info, 0, sizeof(bb_info));
+    memset(ro_truthy_vals, 0, sizeof(ro_truthy_vals));
+    memset(ro_byte_ok, 0, sizeof(ro_byte_ok));
+    memset(ro_byte_vals, 0, sizeof(ro_byte_vals));
+    memset(ro_qr_ok, 0, sizeof(ro_qr_ok));
+    memset(need_ro_truthy, 0, sizeof(need_ro_truthy));
+    memset(need_ro_byte, 0, sizeof(need_ro_byte));
+    memset(need_ro_qr, 0, sizeof(need_ro_qr));
+
+    /* Pre-scan for M15a-3 single-byte PV tracking and RO entry_var SV caching */
+    {
+        I32 si_k;
+        for (si_k = 0; si_k < (I32)fn.num_insns; si_k++) {
+            const JitIns *ik = &fn.insns[si_k];
+            if (ik->op == JIR_SV_SUBSTR
+                && ik->op3 != JIT_VAL_NONE
+                && fn.insns[ik->op3].op == JIR_CONST_I64
+                && fn.insns[ik->op3].imm_i64 == 1) {
+                has_len1_substr = TRUE;
+                if (seed_kb_ins < 0) {
+                    seed_kb_ins = si_k;
+                }
+                else if (fn.insns[seed_kb_ins].imm_ptr != ik->imm_ptr
+                         || fn.insns[seed_kb_ins].imm_u32 != ik->imm_u32) {
+                    seed_kb_multi = TRUE;
+                }
+            }
+            if (ik->op == JIR_SV_TRUTHY && ik->op1 >= 0
+                && fn.insns[ik->op1].op == JIR_ENTRY_VAR) {
+                U16 rv = (U16)fn.insns[ik->op1].imm_i64;
+                if (rv < fn.num_vars && fn.vars[rv].loop_type == JT_SV
+                    && !(fn.vars[rv].flags & JIT_VAR_WRITTEN)) {
+                    need_ro_truthy[rv] = 1;
+                    need_ro_cache = TRUE;
+                }
+            }
+            else if (ik->op == JIR_CMP_STR
+                     && (ik->cmp_op == JCMP_EQ || ik->cmp_op == JCMP_NE)) {
+                if (ik->op2 >= 0 && fn.insns[ik->op2].op == JIR_ENTRY_VAR) {
+                    U16 rv = (U16)fn.insns[ik->op2].imm_i64;
+                    if (rv < fn.num_vars && fn.vars[rv].loop_type == JT_SV
+                        && !(fn.vars[rv].flags & JIT_VAR_WRITTEN)) {
+                        need_ro_byte[rv] = 1;
+                        need_ro_cache = TRUE;
+                    }
+                }
+                if (ik->op1 >= 0 && fn.insns[ik->op1].op == JIR_ENTRY_VAR) {
+                    U16 rv = (U16)fn.insns[ik->op1].imm_i64;
+                    if (rv < fn.num_vars && fn.vars[rv].loop_type == JT_SV
+                        && !(fn.vars[rv].flags & JIT_VAR_WRITTEN)) {
+                        need_ro_byte[rv] = 1;
+                        need_ro_cache = TRUE;
+                    }
+                }
+            }
+            else if (ik->op == JIR_SV_MATCH_CCLASS
+                     && ik->imm_u32 < reg->num_cclass_specs
+                     && (reg->cclass_specs[ik->imm_u32].flags & JIT_CCLASS_IS_DYN_QR)
+                     && ik->op2 >= 0 && fn.insns[ik->op2].op == JIR_ENTRY_VAR) {
+                U16 rv = (U16)fn.insns[ik->op2].imm_i64;
+                if (rv < fn.num_vars && fn.vars[rv].loop_type == JT_SV
+                    && !(fn.vars[rv].flags & JIT_VAR_WRITTEN)) {
+                    need_ro_qr[ik->imm_u32] = 1;
+                    need_ro_cache = TRUE;
+                }
+            }
+            else if (ik->op == JIR_AV_STORE_IV || ik->op == JIR_AV_STORE_NV
+                     || ik->op == JIR_AV_STORE_SV || ik->op == JIR_HV_STORE_CONST_IV
+                     || ik->op == JIR_HV_STORE_CONST_NV || ik->op == JIR_HV_STORE_CONST_SV
+                     || ik->op == JIR_HV_STORE_DYN_IV || ik->op == JIR_HV_STORE_DYN_NV
+                     || ik->op == JIR_HV_STORE_DYN_SV || ik->op == JIR_HV_DELETE_CONST
+                     || ik->op == JIR_HV_DELETE_DYN || ik->op == JIR_AV_POP
+                     || ik->op == JIR_AV_SHIFT) {
+                need_ro_cache = FALSE;
+                memset(need_ro_truthy, 0, sizeof(need_ro_truthy));
+                memset(need_ro_byte, 0, sizeof(need_ro_byte));
+                memset(need_ro_qr, 0, sizeof(need_ro_qr));
+                break;
+            }
+        }
+    }
 
     ir_init(ctx, JIT_IR_FLAGS, 256, 1024);
     ctx->mflags   = jit_codegen_cpu_mflags();
@@ -648,6 +742,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
     if (fn.num_anon_sites > 0) {
         anon_val_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_ANON_MAX_ITEMS * sizeof(JitValue))));
+    }
+    if (has_len1_substr) {
+        kb_sv_slot   = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
+        kb_byte_slot = ir_ALLOCA(ir_CONST_I32(1));
+    }
+    if (need_ro_cache && fn.num_perl_call_sites > 0) {
+        ro_clean_slot = ir_ALLOCA(ir_CONST_I32(1));
     }
 
     /* 1. Fast prologue checks (no deopt_count write on failure) */
@@ -1294,6 +1395,250 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
     }
 
+    /* 4b. Seed M15a-3 single-byte PV cache and RO entry_var SV caches in preheader */
+    if (has_len1_substr) {
+        ir_STORE(kb_sv_slot, ir_CONST_ADDR(NULL));
+        ir_STORE(kb_byte_slot, ir_CONST_U8(0));
+        if (!seed_kb_multi && seed_kb_ins >= 0) {
+            const JitIns *sk = &fn.insns[seed_kb_ins];
+            ir_ref starg = sk->imm_ptr
+                ? ir_CONST_ADDR(sk->imm_ptr)
+                : ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(sk->imm_u32 * sizeof(SV *))));
+            ir_ref stf = ir_LOAD_U32(ir_ADD_OFFSET(starg, (intptr_t)JIT_OFF_SV_FLAGS));
+            ir_ref if_spv = ir_IF(ir_EQ(ir_AND_U32(stf, ir_CONST_U32(JIT_SV_READ_PV_MASK)),
+                                        ir_CONST_U32(JIT_SV_READ_PV_EXPECT)));
+            ir_ref se0, se1, se2;
+            ir_IF_TRUE(if_spv);
+            {
+                ir_ref sany = ir_LOAD_A(ir_ADD_OFFSET(starg, (intptr_t)JIT_OFF_SV_ANY));
+                ir_ref scur = ir_LOAD_I64(ir_ADD_OFFSET(sany, (intptr_t)JIT_OFF_XPV_CUR));
+                ir_ref if_s1 = ir_IF(ir_EQ(scur, ir_CONST_I64(1)));
+                ir_IF_TRUE(if_s1);
+                {
+                    ir_ref spv = ir_LOAD_A(ir_ADD_OFFSET(starg, (intptr_t)JIT_OFF_SV_PVX));
+                    ir_STORE(kb_sv_slot, starg);
+                    ir_STORE(kb_byte_slot, ir_LOAD_U8(spv));
+                    se0 = ir_END();
+                }
+                ir_IF_FALSE(if_s1);
+                se1 = ir_END();
+            }
+            ir_IF_FALSE(if_spv);
+            se2 = ir_END();
+            {
+                ir_ref sends[3];
+                sends[0] = se0; sends[1] = se1; sends[2] = se2;
+                ir_MERGE_N(3, sends);
+            }
+        }
+    }
+    if (need_ro_cache) {
+        U16 rv, wv, ci_q;
+        if (ro_clean_slot != IR_UNUSED) {
+            ir_STORE(ro_clean_slot, ir_CONST_U8(1));
+        }
+        for (rv = 0; rv < fn.num_vars; rv++) {
+            ir_ref sv_r, no_alias;
+            bool has_alias_chk = FALSE;
+            bool is_aliased = FALSE;
+            if (!need_ro_truthy[rv] && !need_ro_byte[rv]) continue;
+            sv_r = var_svs[rv];
+            if (sv_r == IR_UNUSED) continue;
+            no_alias = ir_CONST_BOOL(1);
+            for (wv = 0; wv < fn.num_vars; wv++) {
+                if (wv == rv || var_svs[wv] == IR_UNUSED) continue;
+                if (fn.vars[wv].flags & JIT_VAR_WRITTEN) {
+                    if (fn.vars[rv].ext_sv && fn.vars[wv].ext_sv) {
+                        if (fn.vars[rv].ext_sv == fn.vars[wv].ext_sv) {
+                            is_aliased = TRUE;
+                            break;
+                        }
+                        continue;
+                    }
+                    no_alias = ir_AND_B(no_alias, ir_NE(sv_r, var_svs[wv]));
+                    has_alias_chk = TRUE;
+                }
+            }
+            if (is_aliased) continue;
+            if (has_alias_chk && IR_IS_CONST_REF(no_alias)) {
+                if (!ctx->ir_base[no_alias].val.b) continue;
+                has_alias_chk = FALSE;
+            }
+            if (need_ro_truthy[rv]) {
+                ir_ref if_na = has_alias_chk ? ir_IF(no_alias) : IR_UNUSED;
+                ir_ref te[8], tv[8];
+                int nt = 0;
+                if (has_alias_chk) {
+                    ir_IF_TRUE(if_na);
+                }
+                {
+                    ir_ref f, if_iv, if_pok, if_null;
+                    if (!fn.vars[rv].ext_sv) {
+                        ir_ref if_f = ir_IF(ir_OR_B(ir_EQ(sv_r, JIT_PL_ADDR(thx_ref, sv_undef)),
+                                                    ir_EQ(sv_r, JIT_PL_ADDR(thx_ref, sv_no))));
+                        ir_ref if_y;
+                        ir_IF_TRUE(if_f);
+                        te[nt] = ir_END(); tv[nt] = ir_CONST_U8(1); nt++;
+                        ir_IF_FALSE(if_f);
+                        if_y = ir_IF(ir_EQ(sv_r, JIT_PL_ADDR(thx_ref, sv_yes)));
+                        ir_IF_TRUE(if_y);
+                        te[nt] = ir_END(); tv[nt] = ir_CONST_U8(2); nt++;
+                        ir_IF_FALSE(if_y);
+                    }
+                    f = ir_LOAD_U32(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_FLAGS));
+                    if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK)),
+                                        ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
+                    ir_IF_TRUE(if_iv);
+                    {
+                        ir_ref iv = ir_LOAD_I64(ir_ADD_OFFSET(
+                            ir_LOAD_A(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_ANY)),
+                            (intptr_t)JIT_OFF_XPVIV_IV));
+                        tv[nt] = ir_COND(IR_U8, ir_NE(iv, ir_CONST_I64(0)),
+                                         ir_CONST_U8(2), ir_CONST_U8(1));
+                        te[nt] = ir_END();
+                        nt++;
+                    }
+                    ir_IF_FALSE(if_iv);
+                    if_pok = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_POK | SVs_GMG | SVf_ROK)),
+                                         ir_CONST_U32(SVf_POK)));
+                    ir_IF_TRUE(if_pok);
+                    {
+                        ir_ref cur = ir_LOAD_U64(ir_ADD_OFFSET(
+                            ir_LOAD_A(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_ANY)),
+                            (intptr_t)JIT_OFF_XPV_CUR));
+                        ir_ref if_z = ir_IF(ir_EQ(cur, ir_CONST_U64(0)));
+                        ir_ref if_1;
+                        ir_IF_TRUE(if_z);
+                        te[nt] = ir_END(); tv[nt] = ir_CONST_U8(1); nt++;
+                        ir_IF_FALSE(if_z);
+                        if_1 = ir_IF(ir_EQ(cur, ir_CONST_U64(1)));
+                        ir_IF_TRUE(if_1);
+                        {
+                            ir_ref b0 = ir_LOAD_U8(ir_LOAD_A(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_PVX)));
+                            tv[nt] = ir_COND(IR_U8, ir_NE(b0, ir_CONST_U8('0')),
+                                             ir_CONST_U8(2), ir_CONST_U8(1));
+                            te[nt] = ir_END();
+                            nt++;
+                        }
+                        ir_IF_FALSE(if_1);
+                        te[nt] = ir_END(); tv[nt] = ir_CONST_U8(2); nt++;
+                    }
+                    ir_IF_FALSE(if_pok);
+                    if_null = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVTYPEMASK | SVs_GMG)),
+                                          ir_CONST_U32(SVt_NULL)));
+                    ir_IF_TRUE(if_null);
+                    te[nt] = ir_END(); tv[nt] = ir_CONST_U8(1); nt++;
+                    ir_IF_FALSE(if_null);
+                    te[nt] = ir_END(); tv[nt] = ir_CONST_U8(0); nt++;
+                }
+                {
+                    ir_ref m_ends[9], m_vals[9];
+                    int k, nm = nt;
+                    for (k = 0; k < nt; k++) { m_ends[k] = te[k]; m_vals[k] = tv[k]; }
+                    if (has_alias_chk) {
+                        ir_IF_FALSE(if_na);
+                        m_ends[nm] = ir_END(); m_vals[nm] = ir_CONST_U8(0);
+                        nm++;
+                    }
+                    ir_MERGE_N(nm, m_ends);
+                    ro_truthy_vals[rv] = ir_PHI_N(IR_U8, nm, m_vals);
+                }
+            }
+            if (need_ro_byte[rv]) {
+                ir_ref bf = ir_LOAD_U32(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref is_pv = ir_EQ(ir_AND_U32(bf, ir_CONST_U32(JIT_SV_READ_PV_MASK)),
+                                     ir_CONST_U32(JIT_SV_READ_PV_EXPECT));
+                ir_ref if_pv;
+                ir_ref be[3], bok[3], bv[3];
+                if (has_alias_chk) {
+                    is_pv = ir_AND_B(no_alias, is_pv);
+                }
+                if_pv = ir_IF(is_pv);
+                ir_IF_TRUE(if_pv);
+                {
+                    ir_ref cur = ir_LOAD_I64(ir_ADD_OFFSET(
+                        ir_LOAD_A(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_ANY)),
+                        (intptr_t)JIT_OFF_XPV_CUR));
+                    ir_ref if_1 = ir_IF(ir_EQ(cur, ir_CONST_I64(1)));
+                    ir_IF_TRUE(if_1);
+                    {
+                        ir_ref pv = ir_LOAD_A(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_PVX));
+                        ir_ref b0 = ir_LOAD_U8(pv);
+                        bok[0] = ir_CONST_BOOL(1);
+                        bv[0]  = b0;
+                        be[0]  = ir_END();
+                    }
+                    ir_IF_FALSE(if_1);
+                    be[1] = ir_END(); bok[1] = ir_CONST_BOOL(0); bv[1] = ir_CONST_U8(0);
+                }
+                ir_IF_FALSE(if_pv);
+                be[2] = ir_END(); bok[2] = ir_CONST_BOOL(0); bv[2] = ir_CONST_U8(0);
+                ir_MERGE_N(3, be);
+                ro_byte_ok[rv]   = ir_PHI_N(IR_BOOL, 3, bok);
+                ro_byte_vals[rv] = ir_PHI_N(IR_U8, 3, bv);
+            }
+        }
+        for (ci_q = 0; ci_q < reg->num_cclass_specs; ci_q++) {
+            I32 si_q;
+            U16 qv = 0;
+            bool found_qv = FALSE;
+            if (!need_ro_qr[ci_q]) continue;
+            for (si_q = 0; si_q < (I32)fn.num_insns; si_q++) {
+                const JitIns *iq = &fn.insns[si_q];
+                if (iq->op == JIR_SV_MATCH_CCLASS && iq->imm_u32 == ci_q
+                    && iq->op2 >= 0 && fn.insns[iq->op2].op == JIR_ENTRY_VAR) {
+                    qv = (U16)fn.insns[iq->op2].imm_i64;
+                    found_qv = TRUE;
+                    break;
+                }
+            }
+            if (found_qv && qv < fn.num_vars && var_svs[qv] != IR_UNUSED) {
+                ir_ref sv_q = var_svs[qv];
+                ir_ref no_alias = ir_CONST_BOOL(1);
+                bool has_qa = FALSE;
+                bool q_aliased = FALSE;
+                ir_ref qf, qcond, if_rok, qe[2], qv_r[2];
+                for (wv = 0; wv < fn.num_vars; wv++) {
+                    if (wv == qv || var_svs[wv] == IR_UNUSED) continue;
+                    if (fn.vars[wv].flags & JIT_VAR_WRITTEN) {
+                        if (fn.vars[qv].ext_sv && fn.vars[wv].ext_sv) {
+                            if (fn.vars[qv].ext_sv == fn.vars[wv].ext_sv) {
+                                q_aliased = TRUE;
+                                break;
+                            }
+                            continue;
+                        }
+                        no_alias = ir_AND_B(no_alias, ir_NE(sv_q, var_svs[wv]));
+                        has_qa = TRUE;
+                    }
+                }
+                if (q_aliased) continue;
+                if (has_qa && IR_IS_CONST_REF(no_alias)) {
+                    if (!ctx->ir_base[no_alias].val.b) continue;
+                    has_qa = FALSE;
+                }
+                qf = ir_LOAD_U32(ir_ADD_OFFSET(sv_q, (intptr_t)JIT_OFF_SV_FLAGS));
+                qcond = ir_EQ(ir_AND_U32(qf, ir_CONST_U32(SVf_ROK | SVs_GMG)),
+                              ir_CONST_U32(SVf_ROK));
+                if (has_qa) {
+                    qcond = ir_AND_B(no_alias, qcond);
+                }
+                if_rok = ir_IF(qcond);
+                ir_IF_TRUE(if_rok);
+                {
+                    ir_ref rv_p = ir_LOAD_A(ir_ADD_OFFSET(sv_q, (intptr_t)JIT_OFF_SV_RV));
+                    qv_r[0] = ir_EQ(rv_p, ir_CONST_ADDR(reg->cclass_specs[ci_q].expected_rx));
+                    qe[0]   = ir_END();
+                }
+                ir_IF_FALSE(if_rok);
+                qe[1]   = ir_END();
+                qv_r[1] = ir_CONST_BOOL(0);
+                ir_MERGE_2(qe[0], qe[1]);
+                ro_qr_ok[ci_q] = ir_PHI_2(IR_BOOL, qv_r[0], qv_r[1]);
+            }
+        }
+    }
+
     /* 5. Emit CFG blocks in RPO order */
     memset(vis, 0, sizeof(vis));
     jit_cg_dfs_rpo(&fn, fn.entry_bb, vis, rpo_rev, &rpo_cnt);
@@ -1365,6 +1710,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 cg.sret_slot         = sret_slot;
                 cg.anon_val_buf      = anon_val_buf;
                 cg.mut_iter_slot     = mut_iter_slot;
+                cg.kb_sv_slot        = kb_sv_slot;
+                cg.kb_byte_slot      = kb_byte_slot;
+                cg.ro_clean_slot     = ro_clean_slot;
+                cg.ro_truthy_vals    = ro_truthy_vals;
+                cg.ro_byte_ok        = ro_byte_ok;
+                cg.ro_byte_vals      = ro_byte_vals;
+                cg.ro_qr_ok          = ro_qr_ok;
                 cg.curpad            = curpad;
                 cg.lo_ref            = lo_ref;
                 cg.hi_ref            = hi_ref;

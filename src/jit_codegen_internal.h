@@ -43,6 +43,13 @@ typedef struct {
     ir_ref         sret_slot;
     ir_ref         anon_val_buf;
     ir_ref         mut_iter_slot;
+    ir_ref         kb_sv_slot;
+    ir_ref         kb_byte_slot;
+    ir_ref         ro_clean_slot;
+    const ir_ref  *ro_truthy_vals;
+    const ir_ref  *ro_byte_ok;
+    const ir_ref  *ro_byte_vals;
+    const ir_ref  *ro_qr_ok;
     ir_ref         curpad;
     ir_ref         lo_ref;
     ir_ref         hi_ref;
