@@ -196,3 +196,19 @@ Revision history for Perl::JIT
       caching to tools/run-hermetic-tests.pl and tools/run-cpan-corpus.pl
       (plus --jit-only and JSON/PP filter fix), and honor PERL_JIT_THRESHOLD
       overrides across t/10-t/19 and CI Valgrind (--threshold 1).
+    - M15a: optimize stateful-sub & loop dispatch and JSON::PP inner loops:
+      elide JMPENV_PUSH/__sigsetjmp via JIT_LOOP_THROW_SENTINEL on
+      no_direct_croak loop wrappers and stateful subs, collapse pad-local
+      clearing flags into JIT_CLEAR_LOCAL_BAD_FLAGS, inline writable-IV
+      JIR_CALL_PERL spills, emit direct inline 0-arg slot dispatch
+      (jit_emit_slot_0arg_fast) + inline enter_pad and 0/1-byte PV/IV pad
+      stores in jit_stateful_sub.c, and add single-byte ASCII PV tracking
+      (kb_sv/kb_byte) and preheader read-only entry_var SV caching
+      (ro_truthy/ro_byte/ro_qr with ro_clean_slot invalidation); pushes
+      d_json_pp_decode past 9x vs stock Perl 5.44.
+    - M15b: broaden CPAN coverage with outer lexical %HASH/@ARRAY multideref
+      reads and exists (MDEREF_HV_padhv_helem, MDEREF_AV_padav_aelem,
+      including CvCLONED closures) in jit_sub.c, and numeric bitwise/shift
+      ops (&, |, ^, <<, >>, feature 'bitwise', use integer ~) in both sub-JIT
+      and loop JIT (JIR_BIT_{AND,OR,XOR,NOT}_I64, JIR_SHL_I64, JIR_SHR_I64);
+      add t/30-m15-dispatch-and-bitwise.t.
