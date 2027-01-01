@@ -387,7 +387,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 args[a_i] = stk[sp - ic->argc + a_i];
             }
             sp -= ic->argc;
-            if (!fe_lower_inline_callee(aTHX_ fe, &bb_id, ic, args, mf.snap_id,
+            if (!fe_lower_inline_callee(aTHX_ fe, &bb_id, ic, args, cur_vals, mf.snap_id,
                                         &call_res, &has_res)) {
                 return FALSE;
             }

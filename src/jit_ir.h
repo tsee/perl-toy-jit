@@ -172,6 +172,7 @@ typedef enum {
 #define JIT_VAR_LOOP_LOCAL   0x08
 #define JIT_VAR_OBJECT_FIELD 0x10
 #define JIT_VAR_INVARIANT_SV 0x20
+#define JIT_VAR_EXTERNAL_SV  0x40
 
 typedef struct {
     PADOFFSET padix;
@@ -179,6 +180,7 @@ typedef struct {
     JitType   entry_type;
     JitType   loop_type;
     U32       obj_field_ix;
+    SV       *ext_sv;
 } JitVarInfo;
 
 typedef struct {

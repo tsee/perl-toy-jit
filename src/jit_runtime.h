@@ -58,6 +58,9 @@ typedef enum {
     DEOPT_DEST_PAD_IV = 0,
     DEOPT_DEST_PAD_NV,
     DEOPT_DEST_PAD_SV,
+    DEOPT_DEST_EXT_IV,
+    DEOPT_DEST_EXT_NV,
+    DEOPT_DEST_EXT_SV,
     DEOPT_DEST_STACK_IV,
     DEOPT_DEST_STACK_NV,
     DEOPT_DEST_STACK_PAD_SV,
@@ -69,6 +72,7 @@ typedef struct {
     U16           val_idx;
     PADOFFSET     padix;
     U8            is_loop_local;
+    SV           *ext_sv;
 } DeoptSlot;
 
 typedef enum {

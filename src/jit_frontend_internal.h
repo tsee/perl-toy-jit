@@ -16,6 +16,7 @@
 #define JIT_MAX_MARK_DEPTH   4
 #define JIT_MAX_INLINE_ARGS  4
 #define JIT_MAX_CALLEE_OPS   32
+#define JIT_MAX_CALLEE_LEX   8
 #define JIT_MDEREF_MAX_STEPS 8
 
 typedef struct {
@@ -24,10 +25,20 @@ typedef struct {
 } JitMethField;
 
 typedef struct {
+    PADOFFSET callee_padix;
+    SV       *sv;
+    U16       caller_var_idx;
+    U8        flags;
+    bool      force_sv;
+} JitCalleeLex;
+
+typedef struct {
     U8           argc;
     PADOFFSET    param_padix[JIT_MAX_INLINE_ARGS];
     U16          n_fields;
     JitMethField fields[JIT_MAX_VARS];
+    U16          n_lex;
+    JitCalleeLex lex[JIT_MAX_CALLEE_LEX];
     OP          *ops[JIT_MAX_CALLEE_OPS];
     U16          num_ops;
     bool         is_branching;
@@ -179,6 +190,7 @@ typedef struct {
 
 /* jit_fe_cfg.c: loop shape, op discovery, multideref decoding, type inference */
 I32         fe_find_or_add_var(FeCtx *fe, PADOFFSET padix, U8 flags);
+I32         fe_find_or_add_ext_var(pTHX_ FeCtx *fe, SV *target_sv, U8 flags, bool force_sv);
 I32         fe_find_var(const FeCtx *fe, PADOFFSET padix);
 I32         fe_add_synthetic_var(FeCtx *fe, U8 flags, JitType type);
 I32         fe_add_dyn_key_var(FeCtx *fe, U16 var_idx);
@@ -208,7 +220,8 @@ FeInlineCall *fe_find_inline_call_by_pushmark(FeCtx *fe, const OP *op);
 FeInlineCall *fe_find_inline_call_by_entersub(FeCtx *fe, const OP *op);
 bool          fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op);
 bool          fe_lower_inline_callee(pTHX_ FeCtx *fe, U16 *io_bb_id, const FeInlineCall *ic,
-                                     const OpStackEntry *args, I32 cur_call_snap,
+                                     const OpStackEntry *args, I32 *cur_vals,
+                                     I32 cur_call_snap,
                                      OpStackEntry *out_res, bool *out_has_res);
 
 /* jit_frontend.c: CFG leader mapping & shared lowering helpers */

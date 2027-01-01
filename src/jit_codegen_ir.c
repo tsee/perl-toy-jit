@@ -405,13 +405,25 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             for (k = 0; k < sp->num_pad_slots; k++) {
                 U16 vi = sp->pad_var_idx[k];
                 DeoptSlot *sl = &reg->slots_buf[slot_off++];
-                sl->padix         = fn->vars[vi].padix;
-                sl->val_idx       = live_idx++;
-                sl->is_loop_local = (fn->vars[vi].flags & JIT_VAR_LOOP_LOCAL) ? 1 : 0;
-                sl->kind          = (fn->vars[vi].loop_type == JT_F64)
-                                    ? DEOPT_DEST_PAD_NV
-                                    : ((fn->vars[vi].loop_type == JT_SV)
-                                       ? DEOPT_DEST_PAD_SV : DEOPT_DEST_PAD_IV);
+                sl->val_idx = live_idx++;
+                if (fn->vars[vi].flags & JIT_VAR_EXTERNAL_SV) {
+                    sl->padix         = 0;
+                    sl->ext_sv        = fn->vars[vi].ext_sv;
+                    sl->is_loop_local = 0;
+                    sl->kind          = (fn->vars[vi].loop_type == JT_F64)
+                                        ? DEOPT_DEST_EXT_NV
+                                        : ((fn->vars[vi].loop_type == JT_SV)
+                                           ? DEOPT_DEST_EXT_SV : DEOPT_DEST_EXT_IV);
+                }
+                else {
+                    sl->padix         = fn->vars[vi].padix;
+                    sl->ext_sv        = NULL;
+                    sl->is_loop_local = (fn->vars[vi].flags & JIT_VAR_LOOP_LOCAL) ? 1 : 0;
+                    sl->kind          = (fn->vars[vi].loop_type == JT_F64)
+                                        ? DEOPT_DEST_PAD_NV
+                                        : ((fn->vars[vi].loop_type == JT_SV)
+                                           ? DEOPT_DEST_PAD_SV : DEOPT_DEST_PAD_IV);
+                }
             }
             for (k = 0; k < sp->num_stack_slots; k++) {
                 DeoptSlot *sl = &reg->slots_buf[slot_off++];
@@ -698,6 +710,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     bool   has_written_obj_field = FALSE;
 #endif
     bool   fn_has_mem_store = FALSE;
+    bool   fn_has_container_access = FALSE;
     ir_ref var_svs[JIT_MAX_VARS];
     ir_ref var_entry_vals[JIT_MAX_VARS];
     ir_ref val_map[JIT_MAX_INSNS];
@@ -1004,6 +1017,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
     }
 #endif
+    fn_has_container_access = (fn.kind == JIT_LOOP_PATTERN_B || fn.kind == JIT_LOOP_PATTERN_LIST);
     {
         U32 iu;
         for (iu = 0; iu < fn.num_insns; iu++) {
@@ -1015,7 +1029,17 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN) {
                 fn_has_mem_store = TRUE;
-                break;
+            }
+            if (op == JIR_RV_TO_HV || op == JIR_RV_TO_AV
+                || op == JIR_HV_FETCH_CONST || op == JIR_HV_FETCH_DYN
+                || op == JIR_AV_FETCH || op == JIR_OBJ_FIELD
+                || (op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
+                || op == JIR_AV_STORE_SV
+                || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
+                || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN
+                || op == JIR_AV_POP || op == JIR_AV_SHIFT
+                || op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
+                fn_has_container_access = TRUE;
             }
         }
     }
@@ -1039,7 +1063,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_IF_FALSE(if_bad_ll);
             continue;
         }
-        sv = ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(vi->padix * sizeof(SV *))));
+        sv = (vi->flags & JIT_VAR_EXTERNAL_SV)
+             ? ir_CONST_ADDR(vi->ext_sv)
+             : ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(vi->padix * sizeof(SV *))));
         var_svs[v_idx] = sv;
         f_sv = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
 
@@ -1073,7 +1099,6 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
         else if (vi->flags & JIT_VAR_WRITTEN) {
             U32 base_rc = (vi->flags & JIT_VAR_OBJECT_FIELD) ? 2U : 1U;
-            ir_ref rc, exp_rc, if_rc;
             if (vi->loop_type == JT_SV) {
                 ir_ref bad_flags = ir_NE(ir_AND_U32(f_sv, ir_CONST_U32(
                     SVf_READONLY | SVf_PROTECT | SVs_GMG | SVs_SMG | SVs_RMG)),
@@ -1105,25 +1130,28 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_IF_TRUE_cold(if_f);
                 ir_END_list(bail_list);
                 ir_IF_FALSE(if_f);
-            }
 
-            rc = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
+                if (fn_has_container_access || (vi->flags & JIT_VAR_OBJECT_FIELD)) {
+                    ir_ref rc = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
+                    ir_ref exp_rc, if_rc;
 #ifdef PERL_RC_STACK
-            if (fn.kind == JIT_LOOP_PATTERN_A) {
-                ir_ref eq_lo = ir_ZEXT_U32(ir_EQ(sv_lo, sv));
-                ir_ref eq_hi = ir_ZEXT_U32(ir_EQ(sv_hi, sv));
-                exp_rc = ir_ADD_U32(ir_CONST_U32(base_rc), ir_ADD_U32(eq_lo, eq_hi));
-            }
-            else {
-                exp_rc = ir_CONST_U32(base_rc);
-            }
+                    if (fn.kind == JIT_LOOP_PATTERN_A) {
+                        ir_ref eq_lo = ir_ZEXT_U32(ir_EQ(sv_lo, sv));
+                        ir_ref eq_hi = ir_ZEXT_U32(ir_EQ(sv_hi, sv));
+                        exp_rc = ir_ADD_U32(ir_CONST_U32(base_rc), ir_ADD_U32(eq_lo, eq_hi));
+                    }
+                    else {
+                        exp_rc = ir_CONST_U32(base_rc);
+                    }
 #else
-            exp_rc = ir_CONST_U32(base_rc);
+                    exp_rc = ir_CONST_U32(base_rc);
 #endif
-            if_rc = ir_IF(ir_NE(rc, exp_rc));
-            ir_IF_TRUE_cold(if_rc);
-            ir_END_list(bail_list);
-            ir_IF_FALSE(if_rc);
+                    if_rc = ir_IF(ir_NE(rc, exp_rc));
+                    ir_IF_TRUE_cold(if_rc);
+                    ir_END_list(bail_list);
+                    ir_IF_FALSE(if_rc);
+                }
+            }
 #ifndef PERL_RC_STACK
             if (fn.kind == JIT_LOOP_PATTERN_LIST) {
                 ir_ref ok_na, if_na;
@@ -1156,7 +1184,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             ir_IF_TRUE_cold(if_f);
             ir_END_list(bail_list);
             ir_IF_FALSE(if_f);
-            if (fn_has_mem_store) {
+            if (fn_has_mem_store && (fn_has_container_access || (vi->flags & JIT_VAR_OBJECT_FIELD))) {
                 U32 base_rc = (vi->flags & JIT_VAR_OBJECT_FIELD) ? 2U : 1U;
                 ir_ref rc = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_REFCNT));
                 ir_ref exp_rc, if_rc;
@@ -1176,6 +1204,35 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 ir_IF_TRUE_cold(if_rc);
                 ir_END_list(bail_list);
                 ir_IF_FALSE(if_rc);
+            }
+        }
+    }
+
+    /* 3a. Pairwise distinctness for unboxed written/read vars when skipping refcnt==1 */
+    if (!fn_has_container_access) {
+        U16 vi_a, vi_b;
+        for (vi_a = 0; vi_a < fn.num_vars; vi_a++) {
+            const JitVarInfo *va = &fn.vars[vi_a];
+            if (var_svs[vi_a] == IR_UNUSED) continue;
+            for (vi_b = (U16)(vi_a + 1); vi_b < fn.num_vars; vi_b++) {
+                const JitVarInfo *vb = &fn.vars[vi_b];
+                bool need_chk = FALSE;
+                if (var_svs[vi_b] == IR_UNUSED) continue;
+                if (((va->flags & JIT_VAR_WRITTEN) && va->loop_type != JT_SV)
+                    || ((vb->flags & JIT_VAR_WRITTEN) && vb->loop_type != JT_SV)) {
+                    need_chk = TRUE;
+                }
+                else if (fn_has_mem_store
+                         && (((va->flags & JIT_VAR_WRITTEN) && vb->loop_type != JT_SV)
+                             || ((vb->flags & JIT_VAR_WRITTEN) && va->loop_type != JT_SV))) {
+                    need_chk = TRUE;
+                }
+                if (need_chk) {
+                    ir_ref if_alias = ir_IF(ir_EQ(var_svs[vi_a], var_svs[vi_b]));
+                    ir_IF_TRUE_cold(if_alias);
+                    ir_END_list(bail_list);
+                    ir_IF_FALSE(if_alias);
+                }
             }
         }
     }
@@ -3051,8 +3108,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
 
             case JIR_SV_SUBSTR: {
-                ir_ref targ    = ir_LOAD_A(ir_ADD_OFFSET(curpad,
-                                                         (intptr_t)(ins->imm_u32 * sizeof(SV *))));
+                ir_ref targ    = ins->imm_ptr
+                    ? ir_CONST_ADDR(ins->imm_ptr)
+                    : ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(ins->imm_u32 * sizeof(SV *))));
                 bool has_len   = (ins->op3 != JIT_VAL_NONE);
                 ir_ref len_ref = has_len ? val_map[ins->op3] : ir_CONST_I64(0);
                 ir_ref cargs[7];

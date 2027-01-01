@@ -5,7 +5,8 @@ fe_find_or_add_var(FeCtx *fe, PADOFFSET padix, U8 flags)
 {
     U16 i;
     for (i = 0; i < fe->fn->num_vars; i++) {
-        if (fe->fn->vars[i].padix == padix) {
+        if (!(fe->fn->vars[i].flags & JIT_VAR_EXTERNAL_SV)
+            && fe->fn->vars[i].padix == padix) {
             fe->fn->vars[i].flags |= flags;
             return (I32)i;
         }
@@ -18,6 +19,71 @@ fe_find_or_add_var(FeCtx *fe, PADOFFSET padix, U8 flags)
     fe->fn->vars[i].flags      = flags;
     fe->fn->vars[i].entry_type = JT_VOID;
     fe->fn->vars[i].loop_type  = JT_VOID;
+    fe->fn->vars[i].ext_sv     = NULL;
+    return (I32)i;
+}
+
+I32
+fe_find_or_add_ext_var(pTHX_ FeCtx *fe, SV *target_sv, U8 flags, bool force_sv)
+{
+    U16 i;
+    if (!target_sv) {
+        return -1;
+    }
+    /* First check if target_sv matches an existing caller pad var or caller pad slot */
+    for (i = 0; i < fe->fn->num_vars; i++) {
+        JitVarInfo *vi = &fe->fn->vars[i];
+        if (vi->flags & JIT_VAR_EXTERNAL_SV) {
+            if (vi->ext_sv == target_sv) {
+                vi->flags |= flags;
+                if (force_sv) {
+                    if (vi->entry_type != JT_VOID && vi->entry_type != JT_SV) return -1;
+                    vi->entry_type = JT_SV;
+                    vi->loop_type  = JT_SV;
+                }
+                return (I32)i;
+            }
+        }
+        else if (!(vi->flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL))
+                 && vi->padix != 0 && PL_curpad[vi->padix] == target_sv) {
+            vi->flags |= flags;
+            if (force_sv) {
+                if (vi->entry_type != JT_VOID && vi->entry_type != JT_SV) return -1;
+                vi->entry_type = JT_SV;
+                vi->loop_type  = JT_SV;
+            }
+            return (I32)i;
+        }
+    }
+    if (PL_comppad && AvARRAY(PL_comppad) == PL_curpad && !SvPADTMP(target_sv)) {
+        SSize_t pmax = AvFILLp(PL_comppad);
+        SSize_t p;
+        for (p = 1; p <= pmax; p++) {
+            if (PL_curpad[p] == target_sv) {
+                I32 v = fe_find_or_add_var(fe, (PADOFFSET)p, flags);
+                if (v < 0) return -1;
+                if (force_sv) {
+                    if (fe->fn->vars[v].entry_type != JT_VOID
+                        && fe->fn->vars[v].entry_type != JT_SV) {
+                        return -1;
+                    }
+                    fe->fn->vars[v].entry_type = JT_SV;
+                    fe->fn->vars[v].loop_type  = JT_SV;
+                }
+                return v;
+            }
+        }
+    }
+    if (fe->fn->num_vars >= JIT_MAX_VARS) {
+        return -1;
+    }
+    i = fe->fn->num_vars++;
+    fe->fn->vars[i].padix        = 0;
+    fe->fn->vars[i].flags        = (U8)(flags | JIT_VAR_EXTERNAL_SV);
+    fe->fn->vars[i].entry_type   = force_sv ? JT_SV : JT_VOID;
+    fe->fn->vars[i].loop_type    = force_sv ? JT_SV : JT_VOID;
+    fe->fn->vars[i].obj_field_ix = 0;
+    fe->fn->vars[i].ext_sv       = target_sv;
     return (I32)i;
 }
 
@@ -29,7 +95,8 @@ fe_find_var(const FeCtx *fe, PADOFFSET padix)
         return -1;
     }
     for (i = 0; i < fe->fn->num_vars; i++) {
-        if (fe->fn->vars[i].padix == padix) {
+        if (!(fe->fn->vars[i].flags & JIT_VAR_EXTERNAL_SV)
+            && fe->fn->vars[i].padix == padix) {
             return (I32)i;
         }
     }
@@ -1508,7 +1575,7 @@ fe_init_var_types(pTHX_ FeCtx *fe)
             }
             continue;
         }
-        sv = PL_curpad[vi->padix];
+        sv = (vi->flags & JIT_VAR_EXTERNAL_SV) ? vi->ext_sv : PL_curpad[vi->padix];
         if (!sv) {
             return FALSE;
         }

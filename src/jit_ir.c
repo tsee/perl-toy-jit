@@ -706,7 +706,7 @@ jit_ir_verify(const JitFunc *fn)
                 break;
             case JIR_SV_SUBSTR:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
-                    || ins->imm_u32 == 0
+                    || (ins->imm_u32 == 0 && !ins->imm_ptr)
                     || !jit_ir_valid_val(fn, ins->op1, JT_SV)
                     || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
                     return FALSE;

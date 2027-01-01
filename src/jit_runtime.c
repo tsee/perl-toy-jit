@@ -1401,6 +1401,15 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             }
             sv_setsv(PL_curpad[s->padix], live_vals[s->val_idx].sv);
             break;
+        case DEOPT_DEST_EXT_IV:
+            jit_sv_setiv_safe(aTHX_ s->ext_sv, live_vals[s->val_idx].iv);
+            break;
+        case DEOPT_DEST_EXT_NV:
+            jit_sv_setnv_safe(aTHX_ s->ext_sv, live_vals[s->val_idx].nv);
+            break;
+        case DEOPT_DEST_EXT_SV:
+            sv_setsv(s->ext_sv, live_vals[s->val_idx].sv);
+            break;
         case DEOPT_DEST_STACK_IV:
         case DEOPT_DEST_STACK_NV:
         case DEOPT_DEST_STACK_PAD_SV:
@@ -1431,6 +1440,9 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             case DEOPT_DEST_PAD_IV:
             case DEOPT_DEST_PAD_NV:
             case DEOPT_DEST_PAD_SV:
+            case DEOPT_DEST_EXT_IV:
+            case DEOPT_DEST_EXT_NV:
+            case DEOPT_DEST_EXT_SV:
                 break;
             }
         }
@@ -1622,6 +1634,26 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
         return FALSE;
     }
     if (dst != src) {
+        if ((SvFLAGS(dst) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+            && (SvFLAGS(src) & (SVf_POK | SVf_UTF8)) == SVf_POK
+            && SvCUR(src) < SvLEN(dst)) {
+            STRLEN slen = SvCUR(src);
+            char *dpv = SvPVX(dst);
+            if (slen == 1) {
+                dpv[0] = SvPVX_const(src)[0];
+                dpv[1] = '\0';
+            }
+            else if (slen > 0) {
+                memcpy(dpv, SvPVX_const(src), slen);
+                dpv[slen] = '\0';
+            }
+            else {
+                dpv[0] = '\0';
+            }
+            SvCUR_set(dst, slen);
+            SvPOK_only(dst);
+            return TRUE;
+        }
         sv_setsv_nomg(dst, src);
     }
     return TRUE;
@@ -2300,6 +2332,25 @@ jit_sv_substr(pTHX_ SV *src, IV off, IV len, bool has_len, SV *targ, SV **out_sv
     else {
         IV end = slen + len;
         take = (end <= start) ? 0 : (end - start);
+    }
+    if ((SvFLAGS(targ) & (SVf_POK | SVf_UTF8 | SVf_IsCOW)) == SVf_POK
+        && (STRLEN)take < SvLEN(targ)) {
+        char *dpv = SvPVX(targ);
+        if (take == 1) {
+            dpv[0] = pv[start];
+            dpv[1] = '\0';
+        }
+        else if (take > 0) {
+            memcpy(dpv, pv + start, (STRLEN)take);
+            dpv[take] = '\0';
+        }
+        else {
+            dpv[0] = '\0';
+        }
+        SvCUR_set(targ, (STRLEN)take);
+        SvPOK_only(targ);
+        *out_sv = targ;
+        return TRUE;
     }
     if (SvPADMY(targ) && !SvPADTMP(targ)) {
         SvPADSTALE_off(targ);
