@@ -1031,7 +1031,8 @@ jit_sv_is_truthy(pTHX_ SV *sv)
     if (!sv) {
         return 0;
     }
-    if (SvGMAGICAL(sv)) {
+    if (SvGMAGICAL(sv)
+        || (SvROK(sv) && (SvAMAGIC(sv) || SvOBJECT(SvRV(sv))))) {
         return -1;
     }
     return SvTRUE(sv) ? 1 : 0;

@@ -133,14 +133,15 @@ jit_stateful_enter_pad(pTHX_ CV *cv, PAD **out_comppad, SV ***out_curpad, I32 *o
     return TRUE;
 }
 
-static void
+static I32
 jit_stateful_leave_pad(pTHX_ CV *cv, PAD *old_comppad, SV **old_curpad, I32 old_depth,
                        const PADOFFSET *locals, U16 num_locals)
 {
-    jit_stateful_clear_locals(aTHX_ locals, num_locals);
+    SV **callee_pad = PL_curpad;
     CvDEPTH(cv) = old_depth;
     PL_comppad  = old_comppad;
     PL_curpad   = old_curpad;
+    return jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals);
 }
 
 static I32
@@ -942,11 +943,13 @@ ssub_emit_cold_deopt(ir_ctx *ctx, ir_ref thx_ref, CV *cv, OP *deopt_op, COP *deo
 static void
 ssub_emit_leave_pad_if_needed(ir_ctx *ctx, ir_ref thx_ref, CV *cv, bool has_locals,
                               ir_ref old_comppad_slot, ir_ref old_curpad_slot,
-                              ir_ref old_depth_slot, const JitRegion *reg)
+                              ir_ref old_depth_slot, const JitRegion *reg,
+                              bool check_exc)
 {
     if (!has_locals) return;
     {
         ir_ref args[7];
+        ir_ref cjr;
         U32 n = 0;
 #ifdef MULTIPLICITY
         args[n++] = thx_ref;
@@ -959,7 +962,13 @@ ssub_emit_leave_pad_if_needed(ir_ctx *ctx, ir_ref thx_ref, CV *cv, bool has_loca
         args[n++] = ir_LOAD_I32(old_depth_slot);
         args[n++] = ir_CONST_ADDR(reg->stateful_locals);
         args[n++] = ir_CONST_U16(reg->num_stateful_locals);
-        (void)ir_CALL_N(IR_VOID, ir_CONST_ADDR(jit_stateful_leave_pad), n, args);
+        cjr = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_leave_pad), n, args);
+        if (check_exc) {
+            ir_ref if_exc = ir_IF(ir_NE(cjr, ir_CONST_I32(0)));
+            ir_IF_TRUE_cold(if_exc);
+            ir_RETURN(ir_NEG_I32(cjr));
+            ir_IF_FALSE(if_exc);
+        }
     }
 }
 
@@ -999,7 +1008,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
     }
     cv = slot->callee_cv;
     if (SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
-        || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv)
+        || CvCLONE(cv) || CvCLONED(cv) || CvLVALUE(cv) || CvCONST(cv)
         || !CvSTART(cv) || !CvROOT(cv)) {
         return NULL;
     }
@@ -1360,7 +1369,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                     rc = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail), n, ca);
                     ssub_emit_leave_pad_if_needed(ctx, thx_ref, cv, has_locals,
                                                   old_comppad_slot, old_curpad_slot,
-                                                  old_depth_slot, reg);
+                                                  old_depth_slot, reg, FALSE);
                     ir_RETURN(rc);
                     terminated = TRUE;
                     break;
@@ -1382,7 +1391,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                 ir_IF_TRUE_cold(if_exc);
                 ssub_emit_leave_pad_if_needed(ctx, thx_ref, cv, has_locals,
                                               old_comppad_slot, old_curpad_slot,
-                                              old_depth_slot, reg);
+                                              old_depth_slot, reg, FALSE);
                 ir_RETURN(ir_NEG_I32(jr));
                 ir_IF_FALSE(if_exc);
                 if (rt->want_val == 1) {
@@ -2219,7 +2228,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                     /* Empty `return;` */
                     ssub_emit_leave_pad_if_needed(ctx, thx_ref, cv, has_locals,
                                                   old_comppad_slot, old_curpad_slot,
-                                                  old_depth_slot, reg);
+                                                  old_depth_slot, reg, TRUE);
                     ir_STORE(out_ret_ref, SSUB_PL_ADDR(thx_ref, sv_undef));
                     ir_RETURN(ir_CONST_I32(2));
                 }
@@ -2236,7 +2245,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
 #endif
                         ssub_emit_leave_pad_if_needed(ctx, thx_ref, cv, has_locals,
                                                       old_comppad_slot, old_curpad_slot,
-                                                      old_depth_slot, reg);
+                                                      old_depth_slot, reg, TRUE);
                     }
                     ir_STORE(out_ret_ref, rsv);
                     ir_RETURN(ir_CONST_I32(1));

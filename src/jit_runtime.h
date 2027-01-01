@@ -78,6 +78,7 @@ typedef struct {
     SV         *dispatch_sv;
     COP        *call_cop;
     JitSubSlot *sub_slot;
+    U32         site_sub_gen;
     U8          is_method;
     U8          want_val;
     U8          argc;
@@ -440,14 +441,15 @@ I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   const PADOFFSET *locals, U16 num_locals,
                                   const JitValue *stk_vals, const U8 *stk_types, U8 n_stk,
                                   JitStatefulRet *ret);
-I32        jit_call_slot_0arg(pTHX_ const JitPerlCallRuntime *site, SV **out_sv);
-I32        jit_call_slot_0arg_tail(pTHX_ const JitPerlCallRuntime *site, JitStatefulRet *ret);
+I32        jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv);
+I32        jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret);
 I32        jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op,
                                  PAD *saved_comppad, SV **saved_curpad,
                                  I32 saved_depth, U8 bdepth,
                                  const PADOFFSET *locals, U16 num_locals,
                                  JitStatefulRet *ret);
-void       jit_stateful_clear_locals(pTHX_ const PADOFFSET *locals, U16 num_locals);
+I32        jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_locals);
+SV        *jit_sv_mortalcopy_nomagic(pTHX_ SV *sv);
 SV        *jit_new_empty_hv_mortal(pTHX);
 SV        *jit_new_empty_av_mortal(pTHX);
 bool       jit_sv_inc_dec_iv(pTHX_ SV *sv, IV delta, bool is_post, IV *out_val);
@@ -459,7 +461,7 @@ I32        jit_sv_is_truthy(pTHX_ SV *sv);
 SV        *jit_gv_sv_fetch(pTHX_ GV *gv);
 void jit_region_retain(JitRegion *reg);
 void jit_region_release(pTHX_ JitRegion *reg, bool release_svs);
-I32  jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
+I32  jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                    const JitValue *args, SV **out_sv, SV **out_mut_iter);
 void jit_rethrow_jmpenv(pTHX_ I32 jmp_ret);
 void jit_pin_loop_elem(pTHX_ SV *sv);
