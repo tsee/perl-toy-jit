@@ -87,6 +87,9 @@ static uint32_t ir_gcm_find_lca(ir_ctx *ctx, uint32_t b1, uint32_t b2)
 {
 	uint32_t dom_depth;
 
+	if (b1 == b2) {
+		return b2;
+	}
 	dom_depth = ctx->cfg_blocks[b2].dom_depth;
 	while (ctx->cfg_blocks[b1].dom_depth > dom_depth) {
 		b1 = ctx->cfg_blocks[b1].dom_parent;

@@ -327,6 +327,7 @@ int ir_build_cfg(ir_ctx *ctx)
 
 	/* Create array of basic blocks and count successor/predecessors edges for each BB */
 	blocks = ir_mem_malloc((bb_count + 1) * sizeof(ir_block));
+	memset(&blocks[0], 0, sizeof(ir_block));
 	b = 1;
 	bb = blocks + 1;
 	count = 0;
