@@ -104,3 +104,11 @@ Revision history for Perl::JIT
       signal bailout accounting, private qr// copies, nested OP_ENTER/OP_LEAVE
       PL_curpm scoping, bounded loop mortal unwinding, and
       t/20-m8-soundness-audit.t.
+    - M9: expand whole-subroutine JIT for OP_SHIFT prologues, variadic
+      OP_PADRANGE, $_[0] multideref/aelemfast getters, scalar @_ checks,
+      body OP_SHIFT, OP_MULTIDEREF + OP_SASSIGN hash/array setters with
+      post-write atomicity, and OP_UNDEF/OP_UC/OP_LC/OP_SUBSTR/OP_INDEX;
+      add native early OP_RETURN inside JIT loops (JIR_RET_SUB, eliminating
+      all 15.6k/decode cold exits in JSON::PP::string); fix ex-helem
+      LISTOP kid counting; add t/21-m9-sub-jit-expansion.t and
+      bench/kernels/c_oo_accessors.pl.

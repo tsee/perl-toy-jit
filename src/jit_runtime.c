@@ -2579,7 +2579,7 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
         return FALSE;
     }
     cx = CX_CUR();
-    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || CxLVAL(cx) || !CxHASARGS(cx)
+    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || !CxHASARGS(cx)
         || cx->blk_sub.cv != reg->sub_cv) {
         return FALSE;
     }
@@ -2627,8 +2627,7 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
         }
         if (pt == 1) { /* JT_I64 */
             if ((SSize_t)i >= actual_argc
-                || (SvFLAGS(arg) & JIT_SV_READ_IV_MASK) != JIT_SV_READ_IV_EXPECT
-                || (SvFLAGS(arg) & SVf_NOK)) {
+                || (SvFLAGS(arg) & (JIT_SV_READ_IV_MASK | SVf_NOK | SVf_POK)) != JIT_SV_READ_IV_EXPECT) {
                 return FALSE;
             }
             out_args[i].iv = SvIVX(arg);
@@ -2637,10 +2636,10 @@ jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
             if ((SSize_t)i >= actual_argc) {
                 return FALSE;
             }
-            if ((SvFLAGS(arg) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
+            if ((SvFLAGS(arg) & (JIT_SV_READ_NV_MASK | SVf_POK)) == JIT_SV_READ_NV_EXPECT) {
                 out_args[i].nv = SvNVX(arg);
             }
-            else if ((SvFLAGS(arg) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT) {
+            else if ((SvFLAGS(arg) & (JIT_SV_READ_IV_MASK | SVf_POK)) == JIT_SV_READ_IV_EXPECT) {
                 IV iv = SvIVX(arg);
                 if (iv > 9007199254740992LL || iv < -9007199254740992LL) {
                     return FALSE;
@@ -2746,7 +2745,8 @@ jit_loop_can_return_sub(pTHX)
     }
     {
         const PERL_CONTEXT *cx = &cxstack[i];
-        if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || CxLVAL(cx)) {
+        if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx)
+            || !cx->blk_sub.cv || CvLVALUE(cx->blk_sub.cv)) {
             return FALSE;
         }
         return TRUE;

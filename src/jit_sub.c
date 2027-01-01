@@ -542,6 +542,14 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             }
             v = sub_find_var(sc, op->op_targ);
             if (v < 0) return FALSE;
+            if (op->op_next) {
+                OPCODE nt = op->op_next->op_type;
+                if (nt == OP_COND_EXPR || nt == OP_AND || nt == OP_OR || nt == OP_NOT
+                    || nt == OP_DEFINED || nt == OP_REF
+                    || nt == OP_LENGTH || nt == OP_ORD || nt == OP_UC || nt == OP_LC) {
+                    sc->vars[v].must_be_sv = TRUE;
+                }
+            }
             break;
         }
         case OP_PADSV_STORE: {
@@ -966,12 +974,11 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
         if (sc->vars[i].must_be_sv || sc->uses_defav || !arg) {
             sc->vars[i].type = JT_SV;
         }
-        else if ((SvFLAGS(arg) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT
-                 && !(SvFLAGS(arg) & SVf_NOK)) {
+        else if ((SvFLAGS(arg) & (JIT_SV_READ_IV_MASK | SVf_NOK | SVf_POK)) == JIT_SV_READ_IV_EXPECT) {
             sc->vars[i].type = JT_I64;
             if ((U8)(i + 1) > sc->min_argc) sc->min_argc = (U8)(i + 1);
         }
-        else if ((SvFLAGS(arg) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
+        else if ((SvFLAGS(arg) & (JIT_SV_READ_NV_MASK | SVf_POK)) == JIT_SV_READ_NV_EXPECT) {
             sc->vars[i].type = JT_F64;
             if ((U8)(i + 1) > sc->min_argc) sc->min_argc = (U8)(i + 1);
         }
@@ -3234,7 +3241,7 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
         return NULL;
     }
     cx = CX_CUR();
-    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || CxLVAL(cx) || !CxHASARGS(cx)) {
+    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || !CxHASARGS(cx)) {
         jit_runtime_record_reject(aTHX_ &rej);
         return NULL;
     }
