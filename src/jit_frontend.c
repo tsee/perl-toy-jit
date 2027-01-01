@@ -375,9 +375,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             OpStackEntry call_res;
             bool has_res = FALSE;
             U8 a_i;
-            if (mark_sp != 1) return FALSE;
+            if (mark_sp <= 0) return FALSE;
             mf = marks[--mark_sp];
-            fe->open_mark_snap = -1;
             ic = mf.ic;
             if (!ic || ic->entersub_op != op || mf.snap_id < 0
                 || sp != mf.stk_base + ic->argc) {
