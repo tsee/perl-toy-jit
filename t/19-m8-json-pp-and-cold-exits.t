@@ -5,7 +5,7 @@ use Test::More;
 use Scalar::Util qw(refaddr);
 
 BEGIN {
-    $ENV{PERL_JIT_THRESHOLD} = 2;
+    $ENV{PERL_JIT_THRESHOLD} //= 2;
 }
 
 use Perl::JIT;

@@ -4,7 +4,7 @@ use Test::More;
 use Hash::Util qw(lock_keys unlock_keys);
 
 BEGIN {
-    $ENV{PERL_JIT_THRESHOLD} = 2;
+    $ENV{PERL_JIT_THRESHOLD} //= 2;
 }
 
 use Perl::JIT;

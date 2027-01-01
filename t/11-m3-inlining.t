@@ -6,7 +6,7 @@ use feature 'class';
 no warnings 'experimental::class';
 
 BEGIN {
-    $ENV{PERL_JIT_THRESHOLD} = 1;
+    $ENV{PERL_JIT_THRESHOLD} //= 1;
 }
 
 use Perl::JIT;

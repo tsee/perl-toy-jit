@@ -4,7 +4,7 @@ use v5.44;
 use Test::More;
 
 BEGIN {
-    $ENV{PERL_JIT_THRESHOLD} = 2;
+    $ENV{PERL_JIT_THRESHOLD} //= 2;
 }
 
 use Perl::JIT;

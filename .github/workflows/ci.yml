@@ -195,6 +195,11 @@ jobs:
           CCFLAGS="$("$PERL" -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
           "$PERL" Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
           make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          out="$("$PERL" -w -Mblib -e 'require Perl::JIT' 2>&1)"
+          if [ -n "$out" ]; then
+            echo "Unexpected load-time warning: $out"
+            exit 1
+          fi
           prove -j4 --exec "$PERL -Mblib" t/
           PERL_JIT_THRESHOLD=1 prove -j4 --exec "$PERL -Mblib" t/
 
@@ -240,6 +245,11 @@ jobs:
           CCFLAGS="$("$PERL" -MConfig -e 'print $Config{ccflags}') -Wall -Wextra -Werror -Wno-unused-parameter"
           "$PERL" Makefile.PL "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
           make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
+          out="$("$PERL" -w -Mblib -e 'require Perl::JIT' 2>&1)"
+          if [ -n "$out" ]; then
+            echo "Unexpected load-time warning: $out"
+            exit 1
+          fi
           prove -j4 --exec "$PERL -Mblib" t/
           PERL_JIT_THRESHOLD=1 prove -j4 --exec "$PERL -Mblib" t/
 
@@ -265,4 +275,4 @@ jobs:
           make -j4 "CCFLAGS=$CCFLAGS" "OPTIMIZE=-O2 -g"
 
       - name: Run Valgrind across full test suite
-        run: perl tools/run-valgrind.pl --perl "$(which perl)" --jobs 4
+        run: perl tools/run-valgrind.pl --perl "$(which perl)" --threshold 1 --jobs 4
