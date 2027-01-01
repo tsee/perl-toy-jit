@@ -74,11 +74,13 @@ use Perl::JIT;
         }
     }
 
-    my $c0 = Perl::JIT::stats()->{regions_compiled};
-    my $b0 = Perl::JIT::stats()->{entry_bailouts};
-
     my $obj = AccessorDemo->new(x => 10, y => 20, z => 'init', w => 0, name => 'Hello.World', tag => 'abc');
     my $arr = bless [100, 200, 300], 'AccessorDemo';
+    # Trigger Perl's lazy Gv_AMupdate so AccessorDemo:: clears its initial SVf_AMAGIC bit
+    my $_prime_amagic = $obj->{x};
+
+    my $c0 = Perl::JIT::stats()->{regions_compiled};
+    my $b0 = Perl::JIT::stats()->{entry_bailouts};
 
     my ($last_gs, $last_a0, $last_sa0, $last_sx, $last_rs, $last_gz, $last_sw, $last_ga, $last_np, $last_hd, $last_ua);
     for my $i (1 .. 10) {
@@ -200,21 +202,19 @@ use Perl::JIT;
     my $d0 = Perl::JIT::stats()->{mid_deopts};
     my $ce0 = Perl::JIT::stats()->{cold_exits};
 
-    for my $r (1 .. 6) {
-        is(find_iv_pat_a(50, 144), 12, 'Pattern A early return IV') if $r == 6;
-        is(find_iv_pat_a(10, 144), -1, 'Pattern A fallthrough return') if $r == 6;
-        is(find_obj_pat_b(\@objs, 27), 'lbl_27', 'Pattern B early return SV') if $r == 6;
-        is(find_obj_pat_b(\@objs, 999), 'MISSING', 'Pattern B fallthrough') if $r == 6;
-        is(scan_pat_c("hello:world", ":"), "hello", 'Pattern C nested-if early return SV') if $r == 6;
-        is(scan_pat_c("abcdef", ":"), "abcdef", 'Pattern C fallthrough') if $r == 6;
-        is(find_pat_list("aa", "bb", "cc", "bb"), "bb", 'Pattern L early return SV') if $r == 6;
-        if ($r < 6) {
-            find_iv_pat_a(50, 144);
-            find_obj_pat_b(\@objs, 27);
-            scan_pat_c("hello:world", ":");
-            find_pat_list("aa", "bb", "cc", "bb");
-        }
+    for my $r (1 .. 5) {
+        find_iv_pat_a(50, 144);
+        find_obj_pat_b(\@objs, 27);
+        scan_pat_c("hello:world", ":");
+        find_pat_list("aa", "bb", "cc", "bb");
     }
+    is(find_iv_pat_a(50, 144), 12, 'Pattern A early return IV');
+    is(find_iv_pat_a(10, 144), -1, 'Pattern A fallthrough return');
+    is(find_obj_pat_b(\@objs, 27), 'lbl_27', 'Pattern B early return SV');
+    is(find_obj_pat_b(\@objs, 999), 'MISSING', 'Pattern B fallthrough');
+    is(scan_pat_c("hello:world", ":"), "hello", 'Pattern C nested-if early return SV');
+    is(scan_pat_c("abcdef", ":"), "abcdef", 'Pattern C fallthrough');
+    is(find_pat_list("aa", "bb", "cc", "bb"), "bb", 'Pattern L early return SV');
 
     # Void context & list context calls to loops with JIR_RET_SUB
     find_iv_pat_a(50, 144);

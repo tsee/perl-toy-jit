@@ -27,7 +27,7 @@ sub compiled_count { return Perl::JIT::stats()->{regions_compiled}; }
               'tr/A-Z_/a-z-/ on foreach $_ produces exact results');
 
     $c0 = compiled_count();
-    my ($cnt_sum, $zero_res);
+    my ($cnt_sum, $zero_res) = (0, -1);
     for my $iter (1 .. 60) {
         my @vals = ('Foo_Bar', '12345', 'ABC');
         $cnt_sum = 0;
