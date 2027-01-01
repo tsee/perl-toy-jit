@@ -95,7 +95,13 @@ typedef struct {
     HV  *bless_stash;
 } JitAnonRuntime;
 
-typedef I32 (*JitStatefulSubFn)(pTHX_ SV **out_ret);
+typedef struct {
+    SV *sv;      /* offset 0: 1-SV return value when rc == 1 */
+    AV *push_av; /* non-NULL iff caller is list-push (want == 2) */
+    U8  want;    /* 0 = G_VOID, 1 = G_SCALAR, 2 = G_LIST (into push_av) */
+} JitStatefulRet;
+
+typedef I32 (*JitStatefulSubFn)(pTHX_ JitStatefulRet *ret);
 
 typedef enum {
     JIT_SLOT_NONE         = 0,
@@ -130,7 +136,7 @@ typedef struct JitStatefulFrame {
     U8                       prologue_block_depth;
     U8                       has_ret;
     U8                       pushed_sub_cx;
-    U8                       _pad;
+    U8                       want;
     U16                      num_locals;
     const PADOFFSET         *local_padix;
     SV                      *ret_sv;
@@ -433,13 +439,14 @@ I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   I32 saved_depth, U8 bdepth,
                                   const PADOFFSET *locals, U16 num_locals,
                                   const JitValue *stk_vals, const U8 *stk_types, U8 n_stk,
-                                  SV **out_ret);
+                                  JitStatefulRet *ret);
 I32        jit_call_slot_0arg(pTHX_ const JitPerlCallRuntime *site, SV **out_sv);
+I32        jit_call_slot_0arg_tail(pTHX_ const JitPerlCallRuntime *site, JitStatefulRet *ret);
 I32        jit_stateful_run_loop(pTHX_ CV *cv, OP *enterloop_op,
                                  PAD *saved_comppad, SV **saved_curpad,
                                  I32 saved_depth, U8 bdepth,
                                  const PADOFFSET *locals, U16 num_locals,
-                                 SV **out_ret);
+                                 JitStatefulRet *ret);
 void       jit_stateful_clear_locals(pTHX_ const PADOFFSET *locals, U16 num_locals);
 SV        *jit_new_empty_hv_mortal(pTHX);
 SV        *jit_new_empty_av_mortal(pTHX);

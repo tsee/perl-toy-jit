@@ -44,6 +44,7 @@ typedef struct {
     OP  *callee_first_op;
     COP *call_cop;
     U8   want_val;
+    bool is_tail_return;
 } SsubCall;
 
 typedef struct {
@@ -145,15 +146,15 @@ jit_stateful_leave_pad(pTHX_ CV *cv, PAD *old_comppad, SV **old_curpad, I32 old_
 static I32
 jit_stateful_sub_deopt_nolocals(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                 U8 bdepth, const JitValue *stk_vals,
-                                const U8 *stk_types, U8 n_stk, SV **out_ret)
+                                const U8 *stk_types, U8 n_stk, JitStatefulRet *ret)
 {
     return jit_stateful_sub_deopt(aTHX_ cv, deopt_op, deopt_cop,
                                   PL_comppad, PL_curpad, CvDEPTH(cv),
-                                  bdepth, NULL, 0, stk_vals, stk_types, n_stk, out_ret);
+                                  bdepth, NULL, 0, stk_vals, stk_types, n_stk, ret);
 }
 
 static I32
-jit_stateful_run_loop_nolocals(pTHX_ CV *cv, OP *enterloop_op, U8 bdepth, SV **out_ret)
+jit_stateful_run_loop_nolocals(pTHX_ CV *cv, OP *enterloop_op, U8 bdepth, JitStatefulRet *ret)
 {
     PAD *saved_comppad = PL_comppad;
     SV **saved_curpad  = PL_curpad;
@@ -163,13 +164,13 @@ jit_stateful_run_loop_nolocals(pTHX_ CV *cv, OP *enterloop_op, U8 bdepth, SV **o
     if (!pl || new_d > PadlistMAX(pl) || !PadlistARRAY(pl)[new_d]) {
         return jit_stateful_sub_deopt(aTHX_ cv, enterloop_op, PL_curcop,
                                       saved_comppad, saved_curpad, saved_depth,
-                                      bdepth, NULL, 0, NULL, NULL, 0, out_ret);
+                                      bdepth, NULL, 0, NULL, NULL, 0, ret);
     }
     CvDEPTH(cv) = new_d;
     PL_comppad  = PadlistARRAY(pl)[new_d];
     PL_curpad   = PadARRAY(PL_comppad);
     return jit_stateful_run_loop(aTHX_ cv, enterloop_op, saved_comppad, saved_curpad,
-                                 saved_depth, bdepth, NULL, 0, out_ret);
+                                 saved_depth, bdepth, NULL, 0, ret);
 }
 
 static bool
@@ -491,7 +492,18 @@ ssub_discover_from(pTHX_ SsubCtx *sc, OP *op, COP *cur_cop, U16 depth,
             CV *ccv = NULL;
             if (ssub_is_zero_arg_call(aTHX_ op, &g, &es, &dsv, &ccv, &fop)) {
                 U8 want = (es->op_flags & OPf_WANT);
+                bool is_tail = FALSE;
                 if (want == OPf_WANT_LIST) return FALSE;
+                if (want == 0) { /* runtime-inherited GIMME_V (tail return) */
+                    OP *enxt = es->op_next;
+                    if (!enxt
+                        || !((enxt->op_type == OP_RETURN
+                              && (enxt->op_flags & OPf_WANT) != OPf_WANT_LIST)
+                             || enxt->op_type == OP_LEAVESUB)) {
+                        return FALSE;
+                    }
+                    is_tail = TRUE;
+                }
                 if (sc->num_calls >= SSUB_MAX_CALLS || sc->num_ops + 3 > SSUB_MAX_OPS) {
                     return FALSE;
                 }
@@ -505,6 +517,7 @@ ssub_discover_from(pTHX_ SsubCtx *sc, OP *op, COP *cur_cop, U16 depth,
                     c->callee_first_op = fop;
                     c->call_cop        = cur_cop;
                     c->want_val        = (want == OPf_WANT_VOID) ? 0 : 1;
+                    c->is_tail_return  = is_tail;
                 }
                 sc->ops[sc->num_ops++] = op;
                 sc->ops[sc->num_ops++] = g;
@@ -1308,6 +1321,30 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                 if (cidx < 0) goto compile_fail;
                 if (mark_sp > 0) mark_sp--;
                 rt = &reg->perl_call_sites[cidx];
+                if (sc.calls[cidx].is_tail_return) {
+                    OP *enxt = op->op_next;
+                    ir_ref rc;
+                    ir_ref ca[3];
+                    U32 n = 0;
+                    if (!enxt
+                        || !((enxt->op_type == OP_RETURN && mark_sp > 0
+                              && sp == mark_base[mark_sp - 1])
+                             || (enxt->op_type == OP_LEAVESUB && sp == 0))) {
+                        goto compile_fail;
+                    }
+#ifdef MULTIPLICITY
+                    ca[n++] = thx_ref;
+#endif
+                    ca[n++] = ir_CONST_ADDR(rt);
+                    ca[n++] = out_ret_ref;
+                    rc = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail), n, ca);
+                    ssub_emit_leave_pad_if_needed(ctx, thx_ref, cv, has_locals,
+                                                  old_comppad_slot, old_curpad_slot,
+                                                  old_depth_slot, reg);
+                    ir_RETURN(rc);
+                    terminated = TRUE;
+                    break;
+                }
                 if (rt->want_val == 1) {
                     ir_STORE(tmp_sv_slot, ir_CONST_ADDR(NULL));
                 }

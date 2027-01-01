@@ -109,15 +109,16 @@ use JSON::PP;
 }
 
 # =====================================================================
-# 2. Empty return vs 1-SV return in scalar & list-push contexts
+# 2. Empty return, multi-SV return & wantarray in scalar & list-push contexts
 # =====================================================================
 {
     my $cur = 0;
-    my $emit_empty = 0;
+    my $mode = 0; # 0 = 1-SV, 1 = empty return, 2 = 2-SV list (or scalar count)
 
     sub m13b_step {
         $cur++;
-        return if $emit_empty;
+        return if $mode == 1;
+        return wantarray ? ("a$cur", "b$cur") : "S$cur" if $mode == 2;
         return "v$cur";
     }
 
@@ -125,9 +126,27 @@ use JSON::PP;
         return m13b_step();
     }
 
+    sub m13b_run_list ($n) {
+        my @out;
+        for my $i (1 .. $n) {
+            $mode = ($i % 3 == 0) ? 1 : 0;
+            push @out, m13b_dispatch();
+        }
+        return \@out;
+    }
+
+    sub m13b_run_multi ($n) {
+        my @out;
+        for my $i (1 .. $n) {
+            $mode = ($i % 3 == 0) ? 1 : (($i % 3 == 2) ? 2 : 0);
+            push @out, m13b_dispatch();
+        }
+        return \@out;
+    }
+
     my @pushed;
     for my $i (1 .. 120) {
-        $emit_empty = ($i % 3 == 0) ? 1 : 0;
+        $mode = ($i % 3 == 0) ? 1 : 0;
         push @pushed, m13b_dispatch();
     }
     is(scalar(@pushed), 80, "list-context push skips empty return from stateful sub");
@@ -135,14 +154,33 @@ use JSON::PP;
     is($pushed[1], "v2", "second pushed value");
     is($pushed[2], "v4", "third pushed value skips empty i=3");
 
+    # Also warm up at default threshold (>= 50 outer loop entries)
+    my $last_list;
+    for (1 .. 70) {
+        $cur = 0;
+        $last_list = m13b_run_list(12);
+    }
+    is(scalar(@$last_list), 8, "hot list-context push skips empty return at default threshold");
+    is($last_list->[2], "v4", "hot list-context push third value skips empty i=3");
+
+    my $last_multi;
+    for (1 .. 70) {
+        $cur = 0;
+        $last_multi = m13b_run_multi(6);
+    }
+    is_deeply($last_multi, ["v1", "a2", "b2", "v4", "a5", "b5"],
+              "hot list-context tail return forwards G_ARRAY and multi-SV results");
+
     my @scalars;
+    $cur = 120;
     for my $i (1 .. 120) {
-        $emit_empty = ($i % 2 == 0) ? 1 : 0;
+        $mode = ($i % 3 == 0) ? 2 : (($i % 2 == 0) ? 1 : 0);
         my $v = m13b_dispatch();
         push @scalars, defined($v) ? $v : "UNDEF";
     }
     is($scalars[0], "v121", "scalar-context 1-SV return");
     is($scalars[1], "UNDEF", "scalar-context empty return becomes undef");
+    is($scalars[2], "S123", "scalar-context tail return forwards G_SCALAR");
 }
 
 # =====================================================================
