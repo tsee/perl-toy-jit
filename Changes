@@ -156,5 +156,28 @@ Revision history for Perl::JIT
       (src/jit_stateful_sub.[ch]) supporting loop-free DAGs (value(), word(),
       next_chr()) and prologue+compiled-loop subs (string(), object(), array())
       with recursive CvDEPTH pad frames, mid-expression stack-materializing
-      deopt, and jit_call_slot_0arg fast dispatch; speeds up d_json_pp_decode
-      3.36x -> 6.77x (74.93 ms -> 11.07 ms); add t/27-m13b-stateful-sub-jit.t.
+      deopt, and jit_call_slot_0arg fast dispatch; add
+      t/27-m13b-stateful-sub-jit.t.
+    - M13 soundness audit & CI: add 8-job GitHub Actions CI workflow (Linux
+      x86_64 gcc/clang/nothr, Linux arm64, macOS arm64, PERL_RC_STACK +
+      DEBUGGING, AddressSanitizer, Valgrind) with POSIX::uname() arch fallback;
+      harden M13a/M13b (active CV/JitRegion pinning, JMPENV guards, tail-return
+      JitStatefulRet context propagation, mid-expression markstack deopt,
+      OP_PADRANGE swap/overlap guards, PL_tainting/PERL_RC_STACK/PL_curpm
+      stateful-sub guards, SvMAGICAL fixes) and add t/28-m13-soundness-audit.t.
+    - M14a: optimize JSON::PP hot paths with inline 0/1-byte ASCII eq/ne fast
+      paths in loops and stateful subs, buffer-preserving pad-local clearing
+      (SvOK_off for <=4 KB plain buffers) + in-place PV reuse, 1-byte append
+      and substr->store fusion, inline 1-byte JIR_SV_SUBSTR and
+      JIR_SV_APPEND_SV fast paths, PL_tmps_ix unwind guard, inline direct-CV
+      (GV->GP->gp_cv/CvROOT) and g_stateful_frame preheader guards, and cached
+      JitStatefulLoopSite region dispatch; speeds up d_json_pp_decode from
+      14.27 ms (5.19x) to 8.82 ms (8.38x).
+    - M14b: expand whole-subroutine JIT for JT_BOOL predicate returns
+      (jit_sub_return_bool preserving builtin::is_bool + direct loop calls),
+      dynamic hash keys (MDEREF_INDEX_padsv on HV), read-only outer lexicals
+      loaded from PL_curpad with CvROOT-matched CvCLONED closure dispatch
+      (Mojo::Base-style shared-optree accessors), cross-branch OP_PUSHMARK
+      propagation for `return cond ? a : b`, implicit-return OP_OR/OP_AND,
+      non-boolean OP_REF, broader first-op OP_MULTIDEREF/OP_AELEMFAST
+      registration, and t/29-m14-json-pp-and-cpan-subs.t.
