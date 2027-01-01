@@ -2,8 +2,13 @@ use strict;
 use warnings;
 use Config ();
 use ExtUtils::MakeMaker;
+use POSIX ();
 
 my $arch = $Config::Config{archname} // '';
+if ($arch !~ /x86_64|amd64|aarch64|arm64/i) {
+    my $uname_m = (POSIX::uname())[4] // '';
+    $arch = "$arch $uname_m";
+}
 my ($ir_target, $dasm_arch, $dasm_flags);
 if ($arch =~ /x86_64|amd64/i) {
     $ir_target  = 'IR_TARGET_X64';
