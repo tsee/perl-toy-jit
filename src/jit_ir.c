@@ -825,6 +825,47 @@ jit_ir_verify(const JitFunc *fn)
                 }
                 break;
             }
+            case JIR_CALL_PERL: {
+                const JitPerlCallSpec *pc;
+                U8 ai;
+                U16 si;
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 >= fn->num_perl_call_sites) {
+                    return FALSE;
+                }
+                pc = &fn->perl_call_sites[ins->imm_u32];
+                if (!pc->dispatch_sv || pc->argc > JIT_PERL_CALL_MAX_ARGS) {
+                    return FALSE;
+                }
+                if (pc->want_val == 2) {
+                    if (ins->type != JT_VOID || !jit_ir_valid_val(fn, ins->op1, JT_AV)) {
+                        return FALSE;
+                    }
+                }
+                else if (ins->op1 != JIT_VAL_NONE) {
+                    return FALSE;
+                }
+                for (ai = 0; ai < pc->argc; ai++) {
+                    if (!jit_ir_valid_val(fn, pc->arg_vals[ai], (JitType)pc->arg_types[ai])) {
+                        return FALSE;
+                    }
+                }
+                for (si = 0; si < pc->num_spills; si++) {
+                    U16 v = pc->spill_vars[si];
+                    if (v >= fn->num_vars
+                        || !jit_ir_valid_val(fn, pc->spill_vals[si], fn->vars[v].loop_type)) {
+                        return FALSE;
+                    }
+                }
+                break;
+            }
+            case JIR_RELOAD_IV:
+            case JIR_RELOAD_NV:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 >= fn->num_vars) {
+                    return FALSE;
+                }
+                break;
             case JIR_CURPM_PUSH:
             case JIR_CURPM_POP:
                 if (ins->imm_u8 >= 8) {
@@ -970,6 +1011,9 @@ jit_ir_op_name(JitIrOp op)
     case JIR_SV_TRANS:           return "sv_trans";
     case JIR_SV_SUBST:           return "sv_subst";
     case JIR_CALL_SUB_JIT:       return "call_sub_jit";
+    case JIR_CALL_PERL:          return "call_perl";
+    case JIR_RELOAD_IV:          return "reload_iv";
+    case JIR_RELOAD_NV:          return "reload_nv";
     case JIR_CURPM_PUSH:         return "curpm_push";
     case JIR_CURPM_POP:          return "curpm_pop";
     case JIR_JMP:             return "jmp";
@@ -1082,6 +1126,11 @@ jit_ir_gvn(JitFunc *fn)
                 has_av_mut = TRUE;
                 has_sv_mut = TRUE;
             }
+        }
+        else if (op == JIR_CALL_PERL) {
+            has_hv_mut = TRUE;
+            has_av_mut = TRUE;
+            has_sv_mut = TRUE;
         }
         else if (op == JIR_AV_STORE_IV || op == JIR_AV_STORE_NV || op == JIR_AV_STORE_SV) {
             has_av_mut = TRUE;

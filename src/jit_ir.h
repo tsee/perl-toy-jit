@@ -169,6 +169,11 @@ typedef enum {
     /* M11 direct loop-to-sub-JIT calls */
     JIR_CALL_SUB_JIT,
 
+    /* M12 general Perl call-outs and post-call unboxed variable reloads */
+    JIR_CALL_PERL,
+    JIR_RELOAD_IV,
+    JIR_RELOAD_NV,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -202,6 +207,8 @@ typedef struct {
     U8             check_signals;
     U8             loop_iter_is_defgv;
     U8             loop_is_reversed;
+    U8             push_mark_at_base;
+    U8             mark_base_slot;
     JitDeoptReason deopt_reason;
     U16           num_pad_slots;
     U16           pad_var_idx[JIT_MAX_VARS];
@@ -283,6 +290,20 @@ typedef struct {
 } JitSubCallSite;
 
 typedef struct {
+    SV        *dispatch_sv;
+    COP       *call_cop;
+    U8         is_method;
+    U8         want_val;
+    U8         argc;
+    I32        arg_vals[JIT_PERL_CALL_MAX_ARGS];
+    U8         arg_types[JIT_PERL_CALL_MAX_ARGS];
+    PADOFFSET  arg_padix[JIT_PERL_CALL_MAX_ARGS];
+    U16        spill_vars[JIT_MAX_VARS];
+    I32        spill_vals[JIT_MAX_VARS];
+    U16        num_spills;
+} JitPerlCallSpec;
+
+typedef struct {
     JitLoopKind  kind;
     LOOP        *loop_op;
     OP          *exit_op;
@@ -324,9 +345,11 @@ typedef struct {
     JitTransSpec  trans_specs[JIT_MAX_TRANS_SPECS];
     U16            num_subst_specs;
     JitSubstSpec   subst_specs[JIT_MAX_SUBST_SPECS];
-    U16            num_sub_call_sites;
-    JitSubCallSite sub_call_sites[JIT_MAX_SUB_CALL_SITES];
-    U16            num_ret_sites;
+    U16             num_sub_call_sites;
+    JitSubCallSite  sub_call_sites[JIT_MAX_SUB_CALL_SITES];
+    U16             num_perl_call_sites;
+    JitPerlCallSpec perl_call_sites[JIT_MAX_PERL_CALL_SITES];
+    U16             num_ret_sites;
     JitRetSite    ret_sites[JIT_MAX_RET_SITES];
 } JitFunc;
 

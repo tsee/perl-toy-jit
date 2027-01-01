@@ -395,6 +395,8 @@ jit_populate_snapshots(const JitFunc *fn, JitRegion *reg, U16 *out_max_live)
             ds->check_signals      = sp->check_signals;
             ds->loop_iter_is_defgv = sp->loop_iter_is_defgv;
             ds->loop_is_reversed   = sp->loop_is_reversed;
+            ds->push_mark_at_base  = sp->push_mark_at_base;
+            ds->mark_base_slot     = sp->mark_base_slot;
             ds->region             = reg;
             ds->deopt_reason    = sp->deopt_reason;
             ds->loop_iter_padix = fn->iter_padix;
@@ -673,6 +675,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref scratch_iv_slot = IR_UNUSED;
     ir_ref scratch_sv_slot = IR_UNUSED;
     ir_ref mc_val_buf = IR_UNUSED;
+    ir_ref pc_val_buf = IR_UNUSED;
     ir_ref perldb, dis_thr, cond_raw, if_raw, bail_raw_op;
 #ifdef PERL_RC_STACK
     ir_ref curstack, cs_flags, cs_info, nonrc_base, if_rc_flags, if_rc_base;
@@ -808,6 +811,29 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         reg->num_subst_specs = fn.num_subst_specs;
     }
 
+    if (fn.num_perl_call_sites > 0) {
+        U16 pc_i;
+        reg->perl_call_sites = (JitPerlCallRuntime *)calloc(fn.num_perl_call_sites,
+                                                            sizeof(JitPerlCallRuntime));
+        if (!reg->perl_call_sites) {
+            jit_cg_free_region(aTHX_ reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        for (pc_i = 0; pc_i < fn.num_perl_call_sites; pc_i++) {
+            const JitPerlCallSpec *src_pc = &fn.perl_call_sites[pc_i];
+            JitPerlCallRuntime *dst_pc    = &reg->perl_call_sites[pc_i];
+            dst_pc->dispatch_sv = src_pc->dispatch_sv;
+            dst_pc->call_cop    = src_pc->call_cop;
+            dst_pc->is_method   = src_pc->is_method;
+            dst_pc->want_val    = src_pc->want_val;
+            dst_pc->argc        = src_pc->argc;
+            memcpy(dst_pc->arg_types, src_pc->arg_types, sizeof(dst_pc->arg_types));
+            memcpy(dst_pc->arg_padix, src_pc->arg_padix, sizeof(dst_pc->arg_padix));
+        }
+        reg->num_perl_call_sites = fn.num_perl_call_sites;
+    }
+
     /* Pin callee JitRegions referenced by JIR_CALL_SUB_JIT sites. */
     if (fn.num_sub_call_sites > 0) {
         U16 sc_i, j, n_uniq = 0;
@@ -822,7 +848,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             if ((cr->sub_flags & JIT_SUB_HAS_SCRATCH_SV)
                 && cr->sub_ret_type == JT_SV
                 && fn.sub_call_sites[sc_i].want_val
-                && same_cnt > 1) {
+                && (same_cnt > 1 || fn.num_perl_call_sites > 0)) {
                 fn.sub_call_sites[sc_i].need_ret_copy = 1;
             }
             for (j = 0; j < n_uniq; j++) {
@@ -881,6 +907,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
             if (sc->need_ret_copy) n_pin++;
         }
+        n_pin += fn.num_perl_call_sites;
         if (n_pin > 0) {
             U16 pi = 0;
             reg->pinned_svs = (SV **)calloc(n_pin, sizeof(SV *));
@@ -949,6 +976,16 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     sc->ret_copy_sv       = rsv;
                 }
             }
+            {
+                U16 pc_i;
+                for (pc_i = 0; pc_i < fn.num_perl_call_sites; pc_i++) {
+                    SV *dsv = fn.perl_call_sites[pc_i].dispatch_sv;
+                    if (dsv) {
+                        SvREFCNT_inc_simple_void_NN(dsv);
+                        reg->pinned_svs[pi++] = dsv;
+                    }
+                }
+            }
             reg->num_pinned_svs = pi;
         }
     }
@@ -983,6 +1020,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     scratch_sv_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
     if (fn.num_mc_sites > 0) {
         mc_val_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_MC_MAX_ARGS * sizeof(JitValue))));
+    }
+    if (fn.num_perl_call_sites > 0) {
+        pc_val_buf = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_PERL_CALL_MAX_ARGS * sizeof(JitValue))));
     }
 
     /* 1. Fast prologue checks (no deopt_count write on failure) */
@@ -1212,13 +1252,16 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     fn_use_rc_guard  = TRUE;
                 }
             }
-            if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
+            if (op == JIR_CALL_PERL) {
+                fn_has_mem_store = TRUE;
+                fn_has_mortals   = TRUE;
+            }
+            if ((((op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV) && fn.insns[iu].imm_u8 == 0)
+                 || (op > JIR_SV_STORE_NV && op <= JIR_HV_STORE_DYN_NV))
                 || (op == JIR_SV_MULTICONCAT && !fn.mc_sites[fn.insns[iu].imm_u32].is_padtmp)
                 || op == JIR_AV_STORE_SV
-                || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN
-                || op == JIR_AV_POP || op == JIR_AV_SHIFT
-                || op == JIR_AV_PUSH_IV || op == JIR_AV_PUSH_NV || op == JIR_AV_PUSH_SV) {
+                || op == JIR_AV_POP || op == JIR_AV_SHIFT) {
                 fn_use_rc_guard = TRUE;
             }
         }
@@ -3584,6 +3627,141 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         }
                     }
                 }
+                break;
+            }
+
+            case JIR_CALL_PERL: {
+                const JitPerlCallSpec *ps = &fn.perl_call_sites[ins->imm_u32];
+                const JitPerlCallRuntime *rt = &reg->perl_call_sites[ins->imm_u32];
+                U16 si;
+                U8 ai;
+                ir_ref out_p, jmp_ret, if_throw, sig_p, pdb_p, if_ev;
+
+                /* 1. Spill live unboxed variables back to Perl SVs before calling Perl. */
+                for (si = 0; si < ps->num_spills; si++) {
+                    U16 v = ps->spill_vars[si];
+                    ir_ref sv_dst = var_svs[v];
+                    ir_ref vv = val_map[ps->spill_vals[si]];
+                    if (fn.vars[v].loop_type == JT_F64) {
+#ifdef MULTIPLICITY
+                        ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_sv_setnv_safe), thx_ref, sv_dst, vv);
+#else
+                        ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_setnv_safe), sv_dst, vv);
+#endif
+                    }
+                    else {
+#ifdef MULTIPLICITY
+                        ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_sv_setiv_safe), thx_ref, sv_dst, vv);
+#else
+                        ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_setiv_safe), sv_dst, vv);
+#endif
+                    }
+                }
+
+                /* 2. Populate argument buffer for non-padix args. */
+                for (ai = 0; ai < ps->argc; ai++) {
+                    if (ps->arg_padix[ai] != 0) {
+                        continue;
+                    }
+                    {
+                        ir_ref slot = ir_ADD_OFFSET(pc_val_buf, (intptr_t)(ai * sizeof(JitValue)));
+                        ir_ref av   = val_map[ps->arg_vals[ai]];
+                        if (ps->arg_types[ai] == JT_BOOL) {
+                            av = ir_ZEXT_I64(av);
+                        }
+                        ir_STORE(slot, av);
+                    }
+                }
+
+                /* 3. Call Perl via jit_perl_call with JMPENV guard. */
+                out_p = (ps->want_val == 2) ? val_map[ins->op1]
+                      : ((ps->want_val == 1) ? scratch_sv_slot : ir_CONST_ADDR(NULL));
+#ifdef MULTIPLICITY
+                jmp_ret = ir_CALL_4(IR_I32, ir_CONST_ADDR(jit_perl_call),
+                                    thx_ref, ir_CONST_ADDR(rt), pc_val_buf, out_p);
+#else
+                jmp_ret = ir_CALL_3(IR_I32, ir_CONST_ADDR(jit_perl_call),
+                                    ir_CONST_ADDR(rt), pc_val_buf, out_p);
+#endif
+                if_throw = ir_IF(ir_NE(jmp_ret, ir_CONST_I32(0)));
+                ir_IF_TRUE_cold(if_throw);
+                if (fn.kind == JIT_LOOP_PATTERN_B) {
+#ifdef MULTIPLICITY
+                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), thx_ref, iter_av);
+#else
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), iter_av);
+#endif
+                }
+#ifdef MULTIPLICITY
+                ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_rethrow_jmpenv), thx_ref, jmp_ret);
+#else
+                ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_rethrow_jmpenv), jmp_ret);
+#endif
+                ir_UNREACHABLE();
+                ir_IF_FALSE(if_throw);
+
+                if (ps->want_val == 1) {
+                    val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                }
+
+                /* 4. Post-call safety: check signals/debugger and Pattern B array stability. */
+                sig_p = ir_LOAD_I32(JIT_PL_ADDR(thx_ref, sig_pending));
+                pdb_p = ir_LOAD_U32(JIT_PL_ADDR(thx_ref, perldb));
+                if_ev = ir_IF(ir_OR_B(ir_NE(sig_p, ir_CONST_I32(0)),
+                                      ir_NE(pdb_p, ir_CONST_U32(0))));
+                ir_IF_TRUE_cold(if_ev);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_ev);
+
+                if (fn.kind == JIT_LOOP_PATTERN_B) {
+                    ir_ref avf  = ir_LOAD_U32(ir_ADD_OFFSET(iter_av, (intptr_t)JIT_OFF_SV_FLAGS));
+                    ir_ref av_b = ir_LOAD_A(ir_ADD_OFFSET(iter_av, (intptr_t)JIT_OFF_AV_ARRAY));
+                    ir_ref av_f = ir_LOAD_I64(ir_ADD_OFFSET(
+                        ir_LOAD_A(ir_ADD_OFFSET(iter_av, (intptr_t)JIT_OFF_SV_ANY)),
+                        (intptr_t)JIT_OFF_XPVAV_FILL));
+                    ir_ref if_mut = ir_IF(ir_OR_B(
+                        ir_OR_B(ir_NE(ir_AND_U32(avf, ir_CONST_U32(JIT_AV_PLAIN_MASK)),
+                                      ir_CONST_U32(JIT_AV_PLAIN_EXPECT)),
+                                ir_NE(av_b, ary_base_ref)),
+                        ir_NE(av_f, ary_fill_ref)));
+                    ir_IF_TRUE_cold(if_mut);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &fn.snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_mut);
+                }
+                break;
+            }
+
+            case JIR_RELOAD_IV: {
+                ir_ref sv = var_svs[ins->imm_u32];
+                ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref if_bad = ir_IF(ir_NE(
+                    ir_AND_U32(sf, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_NOK)),
+                    ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
+                ir_IF_TRUE_cold(if_bad);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_bad);
+                val_map[cur] = ir_LOAD_I64(ir_ADD_OFFSET(
+                    ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
+                    (intptr_t)JIT_OFF_XPVIV_IV));
+                break;
+            }
+
+            case JIR_RELOAD_NV: {
+                ir_ref sv = var_svs[ins->imm_u32];
+                ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+                ir_ref if_bad = ir_IF(ir_NE(
+                    ir_AND_U32(sf, ir_CONST_U32(JIT_SV_READ_NV_MASK)),
+                    ir_CONST_U32(JIT_SV_READ_NV_EXPECT)));
+                ir_IF_TRUE_cold(if_bad);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_bad);
+                val_map[cur] = ir_LOAD_D(ir_ADD_OFFSET(
+                    ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
+                    (intptr_t)JIT_OFF_XPVNV_NV));
                 break;
             }
 

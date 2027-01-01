@@ -64,17 +64,20 @@ typedef struct {
     OP          *entersub_op;
     bool         is_method;
     bool         is_sub_jit;
+    bool         is_perl_call;
     U8           argc;
     CV          *callee_cv;
     HV          *expected_stash;
     U16          guard_idx;
     JitRegion   *sub_reg;
+    SV          *perl_dispatch_sv;
     FeCalleePlan plan;
 } FeInlineCall;
 
 typedef struct {
     OP *pushmark_op;
     OP *padav_op;
+    OP *rv2av_op;
     OP *push_op;
 } FePushSite;
 
@@ -83,6 +86,7 @@ typedef struct {
     int           stk_base;
     FeInlineCall *ic;
     OP           *push_op;
+    OP           *push_rv2av_op;
     OP           *return_op;
 } FeMarkFrame;
 
@@ -161,6 +165,7 @@ typedef struct {
     U16            num_ops;
     FeInlineCall   inline_calls[JIT_MAX_INLINE_CALLS];
     U16            num_inline_calls;
+    bool           has_perl_call;
     FePushSite     push_sites[JIT_MAX_PUSH_SITES];
     U16            num_push_sites;
     OP            *cold_exits[JIT_MAX_COLD_EXITS];
@@ -187,6 +192,11 @@ typedef struct {
     I32            in_stack_bool[JIT_MAX_BLOCKS];
     I32            out_stack_bool[JIT_MAX_BLOCKS];
     U8             in_stack_bool_val[JIT_MAX_BLOCKS];
+    bool           has_in_stack_val[JIT_MAX_BLOCKS];
+    I32            in_stack_val[JIT_MAX_BLOCKS];
+    U8             in_stack_val_type[JIT_MAX_BLOCKS];
+    I32            out_stack_val[JIT_MAX_BLOCKS];
+    U8             out_stack_val_type[JIT_MAX_BLOCKS];
 
     /* Backedges to header_bb: pred_bb -> out_vals */
     U16            backedge_preds[JIT_MAX_PREDS];
@@ -220,6 +230,7 @@ bool        jit_extract_methstart_fields(const OP *ms_op, JitMethField *out, U16
 bool        fe_detect_class_fields(pTHX_ FeCtx *fe);
 FePushSite *fe_find_push_site_by_pushmark(FeCtx *fe, const OP *op);
 FePushSite *fe_find_push_site_by_padav(FeCtx *fe, const OP *op);
+FePushSite *fe_find_push_site_by_rv2av(FeCtx *fe, const OP *op);
 FePushSite *fe_find_push_site_by_push(FeCtx *fe, const OP *op);
 bool        fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op);
 int         fe_listop_argc(const OP *op);

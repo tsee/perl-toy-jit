@@ -10,7 +10,9 @@
 #define JIT_MAX_CCLASS_SPECS   16
 #define JIT_MAX_TRANS_SPECS    16
 #define JIT_MAX_SUBST_SPECS    16
-#define JIT_MAX_SUB_CALL_SITES 16
+#define JIT_MAX_SUB_CALL_SITES  16
+#define JIT_MAX_PERL_CALL_SITES 16
+#define JIT_PERL_CALL_MAX_ARGS  12
 
 #define JIT_CCLASS_ANCHORED_1 0x01
 #define JIT_CCLASS_NON_ASCII  0x02
@@ -66,6 +68,16 @@ typedef struct {
     SV     *out_sv;
     SV     *buf_sv;
 } JitSubstSpec;
+
+typedef struct {
+    SV        *dispatch_sv;
+    COP       *call_cop;
+    U8         is_method;
+    U8         want_val;
+    U8         argc;
+    U8         arg_types[JIT_PERL_CALL_MAX_ARGS];
+    PADOFFSET  arg_padix[JIT_PERL_CALL_MAX_ARGS];
+} JitPerlCallRuntime;
 
 typedef struct JitRegion JitRegion;
 
@@ -153,6 +165,8 @@ typedef struct {
     U16              loop_elem_val_idx;
     U8               has_saved_curpm;
     U16              saved_curpm_val_idx;
+    U8               push_mark_at_base;
+    U8               mark_base_slot;
     LOOP            *loop_op;
     JitRegion       *region;
     JitDeoptReason   deopt_reason;
@@ -176,9 +190,11 @@ struct JitRegion {
     U16            num_cclass_specs;
     JitTransSpec  *trans_specs;
     U16            num_trans_specs;
-    JitSubstSpec  *subst_specs;
-    U16            num_subst_specs;
-    SV           **pinned_svs;
+    JitSubstSpec       *subst_specs;
+    U16                 num_subst_specs;
+    JitPerlCallRuntime *perl_call_sites;
+    U16                 num_perl_call_sites;
+    SV                **pinned_svs;
     U16            num_pinned_svs;
     JitRegion    **pinned_sub_regs;
     U16            num_pinned_sub_regs;
@@ -341,6 +357,9 @@ bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
 JitRegion *jit_runtime_lookup_sub_region(pTHX_ CV *cv);
 void jit_region_retain(JitRegion *reg);
 void jit_region_release(pTHX_ JitRegion *reg, bool release_svs);
+I32  jit_perl_call(pTHX_ const JitPerlCallRuntime *site,
+                   const JitValue *args, SV **out_sv);
+void jit_rethrow_jmpenv(pTHX_ I32 jmp_ret);
 OP  *jit_sub_return_iv(pTHX_ IV val);
 OP  *jit_sub_return_nv(pTHX_ NV val);
 OP  *jit_sub_return_sv(pTHX_ SV *val);

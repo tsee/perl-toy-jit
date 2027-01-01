@@ -680,7 +680,7 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
         return FALSE;
     }
     arg_cnt--; /* exclude dispatch_op */
-    if (arg_cnt > JIT_MAX_INLINE_ARGS) {
+    if (arg_cnt > JIT_PERL_CALL_MAX_ARGS) {
         return FALSE;
     }
 
@@ -693,155 +693,197 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
         || dispatch_op->op_next != entersub_op) {
         return FALSE;
     }
-    if (dispatch_op->op_type == OP_METHOD_NAMED) {
-        OP *a0 = arg0;
-        while (a0 && a0->op_type == OP_NULL && (a0->op_flags & OPf_KIDS)) {
-            a0 = cUNOPx(a0)->op_first;
-        }
-        if (arg_cnt < 1 || !a0) {
-            return FALSE;
-        }
-        if (a0->op_type == OP_PADSV
-            && !(a0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
-            && a0->op_targ != 0) {
-            invocant_padix = a0->op_targ;
-        }
-        else if (a0->op_type == OP_GVSV
-                 && fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
-                 && cGVOPx_gv(a0) == PL_defgv) {
-            invocant_padix = 0;
-        }
-        else {
-            return FALSE;
-        }
-    }
 
     memset(&cg, 0, sizeof(cg));
     memset(&ic, 0, sizeof(ic));
 
-    if (dispatch_op->op_type == OP_GV) {
-        SV *gv_sv = (SV *)cGVOPx_gv(dispatch_op);
-        if (!gv_sv) return FALSE;
-        if (isGV(gv_sv)) {
-            if (!GvGP((GV *)gv_sv)) return FALSE;
-            cv = GvCVu((GV *)gv_sv);
-            cg.gv = (GV *)gv_sv;
-        }
-        else if (SvROK(gv_sv) && SvTYPE(SvRV(gv_sv)) == SVt_PVCV) {
-            cv = (CV *)SvRV(gv_sv);
-            cg.gv = NULL;
+    /* Try Tier 1 (inline leaf) and Tier 2 (direct sub-JIT) when arg_cnt <= JIT_MAX_INLINE_ARGS */
+    if (arg_cnt <= JIT_MAX_INLINE_ARGS) {
+        bool have_cv = FALSE;
+        if (dispatch_op->op_type == OP_GV) {
+            SV *gv_sv = (SV *)cGVOPx_gv(dispatch_op);
+            if (gv_sv) {
+                if (isGV(gv_sv)) {
+                    if (GvGP((GV *)gv_sv)) {
+                        cv = GvCVu((GV *)gv_sv);
+                        cg.gv = (GV *)gv_sv;
+                    }
+                }
+                else if (SvROK(gv_sv) && SvTYPE(SvRV(gv_sv)) == SVt_PVCV) {
+                    cv = (CV *)SvRV(gv_sv);
+                    cg.gv = NULL;
+                }
+                if (cv) {
+                    cg.kind    = JIT_CGUARD_DIRECT;
+                    cg.cv      = cv;
+                    cg.cv_root = CvROOT(cv);
+                    cg.sub_gen = PL_sub_generation;
+                    have_cv    = TRUE;
+                }
+            }
         }
         else {
-            return FALSE;
+            OP *a0 = arg0;
+            bool ok_inv = FALSE;
+            while (a0 && a0->op_type == OP_NULL && (a0->op_flags & OPf_KIDS)) {
+                a0 = cUNOPx(a0)->op_first;
+            }
+            if (arg_cnt >= 1 && a0) {
+                if (a0->op_type == OP_PADSV
+                    && !(a0->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                    && a0->op_targ != 0) {
+                    invocant_padix = a0->op_targ;
+                    ok_inv = TRUE;
+                }
+                else if (a0->op_type == OP_GVSV
+                         && fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
+                         && cGVOPx_gv(a0) == PL_defgv) {
+                    invocant_padix = 0;
+                    ok_inv = TRUE;
+                }
+            }
+            if (ok_inv) {
+                SV *meth_sv = cMETHOPx_meth(dispatch_op);
+                SV *sample = meth_sv ? fe_sample_pad_sv(aTHX_ fe, invocant_padix) : NULL;
+                if (sample && SvROK(sample) && SvOBJECT(SvRV(sample))) {
+                    stash = SvSTASH(SvRV(sample));
+                    if (stash) {
+                        const char *pname = HvNAME(stash);
+                        STRLEN plen       = pname ? HvNAMELEN(stash) : 0;
+                        struct mro_meta *meta = HvMROMETA(stash);
+                        if (pname && plen > 0 && plen < sizeof(cg.pkg_name) && meta) {
+                            GV *mgv = gv_fetchmethod_sv_flags(stash, meth_sv, 0);
+                            if (mgv && isGV(mgv) && GvCV(mgv)) {
+                                cv = GvCV(mgv);
+                                is_method = TRUE;
+                                cg.kind      = JIT_CGUARD_METHOD;
+                                cg.cv        = cv;
+                                cg.stash     = stash;
+                                memcpy(cg.pkg_name, pname, plen);
+                                cg.pkg_name[plen] = '\0';
+                                cg.pkg_len   = plen;
+                                cg.pkg_utf8  = HvNAMEUTF8(stash) ? 1 : 0;
+                                cg.pkg_gen   = meta->pkg_gen;
+                                cg.cache_gen = meta->cache_gen;
+                                cg.sub_gen   = PL_sub_generation;
+                                have_cv      = TRUE;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if (!cv) return FALSE;
-        cg.kind    = JIT_CGUARD_DIRECT;
-        cg.cv      = cv;
-        cg.cv_root = CvROOT(cv);
-        cg.sub_gen = PL_sub_generation;
-    }
-    else {
-        SV *sample;
-        SV *meth_sv = cMETHOPx_meth(dispatch_op);
-        GV *mgv;
-        struct mro_meta *meta;
-        const char *pname;
-        STRLEN plen;
-        if (arg_cnt < 1 || !meth_sv) return FALSE;
-        sample = fe_sample_pad_sv(aTHX_ fe, invocant_padix);
-        if (!sample || !SvROK(sample) || !SvOBJECT(SvRV(sample))) return FALSE;
-        stash = SvSTASH(SvRV(sample));
-        if (!stash) return FALSE;
-        pname = HvNAME(stash);
-        plen  = HvNAMELEN(stash);
-        if (!pname || plen == 0 || plen >= sizeof(cg.pkg_name)) return FALSE;
-        meta = HvMROMETA(stash);
-        if (!meta) return FALSE;
-        mgv = gv_fetchmethod_sv_flags(stash, meth_sv, 0);
-        if (!mgv || !isGV(mgv)) return FALSE;
-        cv = GvCV(mgv);
-        if (!cv) return FALSE;
-        is_method = TRUE;
-        cg.kind      = JIT_CGUARD_METHOD;
-        cg.cv        = cv;
-        cg.stash     = stash;
-        memcpy(cg.pkg_name, pname, plen);
-        cg.pkg_name[plen] = '\0';
-        cg.pkg_len   = plen;
-        cg.pkg_utf8  = HvNAMEUTF8(stash) ? 1 : 0;
-        cg.pkg_gen   = meta->pkg_gen;
-        cg.cache_gen = meta->cache_gen;
-        cg.sub_gen   = PL_sub_generation;
+
+        if (have_cv && fe_validate_pure_leaf_callee(aTHX_ cv, (U8)arg_cnt, is_method, &ic.plan)) {
+            if ((entersub_op->op_flags & OPf_WANT) == OPf_WANT_VOID || ic.plan.returns_val) {
+                U16 li;
+                bool lex_ok = TRUE;
+                for (li = 0; li < ic.plan.n_lex; li++) {
+                    I32 v_idx = fe_find_or_add_ext_var(aTHX_ fe, ic.plan.lex[li].sv,
+                                                       ic.plan.lex[li].flags,
+                                                       ic.plan.lex[li].force_sv);
+                    if (v_idx < 0) {
+                        lex_ok = FALSE;
+                        break;
+                    }
+                    ic.plan.lex[li].caller_var_idx = (U16)v_idx;
+                }
+                if (lex_ok) {
+                    gidx = fe_add_call_guard(fe, &cg);
+                    if (gidx >= 0) {
+                        ic.pushmark_op    = pushmark_op;
+                        ic.dispatch_op    = dispatch_op;
+                        ic.entersub_op    = entersub_op;
+                        ic.is_method      = is_method;
+                        ic.argc           = (U8)arg_cnt;
+                        ic.callee_cv      = cv;
+                        ic.expected_stash = stash;
+                        ic.guard_idx      = (U16)gidx;
+                        fe->inline_calls[fe->num_inline_calls++] = ic;
+                        return TRUE;
+                    }
+                }
+            }
+        }
+
+        if (have_cv) {
+            /* Tier 2: direct loop-to-sub-JIT call if callee is already sub-JIT compiled */
+            JitRegion *sub_reg = jit_runtime_lookup_sub_region(aTHX_ cv);
+            if (sub_reg && sub_reg->sub_inner_fn && sub_reg->sub_alive
+                && sub_reg->sub_argc <= JIT_SUB_CALL_MAX_ARGS
+                && (sub_reg->sub_ret_type == JT_I64
+                    || sub_reg->sub_ret_type == JT_F64
+                    || sub_reg->sub_ret_type == JT_SV)) {
+                bool argc_ok = (sub_reg->sub_flags & JIT_SUB_VARIADIC)
+                               ? (arg_cnt >= (int)sub_reg->sub_min_argc && arg_cnt <= (int)sub_reg->sub_argc)
+                               : (arg_cnt == (int)sub_reg->sub_argc);
+                if (argc_ok) {
+                    gidx = fe_add_call_guard(fe, &cg);
+                    if (gidx >= 0) {
+                        memset(&ic, 0, sizeof(ic));
+                        ic.pushmark_op           = pushmark_op;
+                        ic.dispatch_op           = dispatch_op;
+                        ic.entersub_op           = entersub_op;
+                        ic.is_method             = is_method;
+                        ic.is_sub_jit            = TRUE;
+                        ic.argc                  = (U8)arg_cnt;
+                        ic.callee_cv             = cv;
+                        ic.expected_stash        = stash;
+                        ic.guard_idx             = (U16)gidx;
+                        ic.sub_reg               = sub_reg;
+                        ic.plan.returns_val      = TRUE;
+                        ic.plan.ret_type         = (JitType)sub_reg->sub_ret_type;
+                        ic.plan.ret_param_idx    = -1;
+                        ic.plan.has_sv_mem_write = (sub_reg->sub_flags & JIT_SUB_HAS_MEM_WRITE) ? TRUE : FALSE;
+                        fe->inline_calls[fe->num_inline_calls++] = ic;
+                        return TRUE;
+                    }
+                }
+            }
+        }
     }
 
-    if (!fe_validate_pure_leaf_callee(aTHX_ cv, (U8)arg_cnt, is_method, &ic.plan)) {
-        /* Fallback to direct loop-to-sub-JIT call if callee is already sub-JIT compiled */
-        JitRegion *sub_reg = jit_runtime_lookup_sub_region(aTHX_ cv);
-        bool argc_ok;
-        if (!sub_reg || !sub_reg->sub_inner_fn || !sub_reg->sub_alive
-            || sub_reg->sub_argc > JIT_SUB_CALL_MAX_ARGS
-            || (sub_reg->sub_ret_type != JT_I64
-                && sub_reg->sub_ret_type != JT_F64
-                && sub_reg->sub_ret_type != JT_SV)) {
+    /* Tier 3: general Perl call-out (JIR_CALL_PERL) for Pattern A/B/C loops */
+    {
+        U8 want = (entersub_op->op_flags & OPf_WANT);
+        SV *disp_sv = NULL;
+        bool meth_flag = (dispatch_op->op_type == OP_METHOD_NAMED) ? TRUE : FALSE;
+        bool is_push_list = (want == OPf_WANT_LIST
+                             && entersub_op->op_next
+                             && entersub_op->op_next->op_type == OP_PUSH
+                             && fe_find_push_site_by_push(fe, entersub_op->op_next) != NULL);
+        if (fe->fn->kind == JIT_LOOP_PATTERN_LIST
+            || (entersub_op->op_flags & OPf_MOD)
+            || (want != OPf_WANT_VOID && want != OPf_WANT_SCALAR && !is_push_list)) {
             return FALSE;
         }
-        argc_ok = (sub_reg->sub_flags & JIT_SUB_VARIADIC)
-                  ? (arg_cnt >= (int)sub_reg->sub_min_argc && arg_cnt <= (int)sub_reg->sub_argc)
-                  : (arg_cnt == (int)sub_reg->sub_argc);
-        if (!argc_ok) {
-            return FALSE;
+        if (meth_flag) {
+            if (arg_cnt < 1) return FALSE;
+            disp_sv = cMETHOPx_meth(dispatch_op);
+            if (!disp_sv || !SvPOK(disp_sv)) return FALSE;
         }
-        gidx = fe_add_call_guard(fe, &cg);
-        if (gidx < 0) {
-            return FALSE;
+        else {
+            disp_sv = (SV *)cGVOPx_gv(dispatch_op);
+            if (!disp_sv
+                || (!isGV(disp_sv) && !(SvROK(disp_sv) && SvTYPE(SvRV(disp_sv)) == SVt_PVCV))) {
+                return FALSE;
+            }
         }
+        memset(&ic, 0, sizeof(ic));
         ic.pushmark_op           = pushmark_op;
         ic.dispatch_op           = dispatch_op;
         ic.entersub_op           = entersub_op;
-        ic.is_method             = is_method;
-        ic.is_sub_jit            = TRUE;
+        ic.is_method             = meth_flag;
+        ic.is_perl_call          = TRUE;
         ic.argc                  = (U8)arg_cnt;
-        ic.callee_cv             = cv;
-        ic.expected_stash        = stash;
-        ic.guard_idx             = (U16)gidx;
-        ic.sub_reg               = sub_reg;
+        ic.perl_dispatch_sv      = disp_sv;
         ic.plan.returns_val      = TRUE;
-        ic.plan.ret_type         = (JitType)sub_reg->sub_ret_type;
+        ic.plan.ret_type         = JT_SV;
         ic.plan.ret_param_idx    = -1;
-        ic.plan.has_sv_mem_write = (sub_reg->sub_flags & JIT_SUB_HAS_MEM_WRITE) ? TRUE : FALSE;
+        ic.plan.has_sv_mem_write = TRUE;
         fe->inline_calls[fe->num_inline_calls++] = ic;
         return TRUE;
     }
-    if ((entersub_op->op_flags & OPf_WANT) != OPf_WANT_VOID && !ic.plan.returns_val) {
-        return FALSE;
-    }
-    {
-        U16 li;
-        for (li = 0; li < ic.plan.n_lex; li++) {
-            I32 v_idx = fe_find_or_add_ext_var(aTHX_ fe, ic.plan.lex[li].sv,
-                                               ic.plan.lex[li].flags,
-                                               ic.plan.lex[li].force_sv);
-            if (v_idx < 0) {
-                return FALSE;
-            }
-            ic.plan.lex[li].caller_var_idx = (U16)v_idx;
-        }
-    }
-    gidx = fe_add_call_guard(fe, &cg);
-    if (gidx < 0) {
-        return FALSE;
-    }
-
-    ic.pushmark_op    = pushmark_op;
-    ic.dispatch_op    = dispatch_op;
-    ic.entersub_op    = entersub_op;
-    ic.is_method      = is_method;
-    ic.argc           = (U8)arg_cnt;
-    ic.callee_cv      = cv;
-    ic.expected_stash = stash;
-    ic.guard_idx      = (U16)gidx;
-    fe->inline_calls[fe->num_inline_calls++] = ic;
-    return TRUE;
 }
 
 

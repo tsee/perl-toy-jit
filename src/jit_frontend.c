@@ -196,6 +196,14 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         stk[sp].padix       = 0;
         sp++;
     }
+    else if (fe->has_in_stack_val[bb_id]) {
+        stk[sp].val_id      = fe->in_stack_val[bb_id];
+        stk[sp].type        = (JitType)fe->in_stack_val_type[bb_id];
+        stk[sp].is_pad_lval = FALSE;
+        stk[sp].is_sv_lval  = FALSE;
+        stk[sp].padix       = 0;
+        sp++;
+    }
 
     /* Pattern B / List: load current element at top of body_bb BEFORE JIR_CHECK_SIG */
     if ((fe->fn->kind == JIT_LOOP_PATTERN_B || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
@@ -316,6 +324,16 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                         if (mark_sp != 0) return FALSE;
                         sp = 0;
                     }
+                    else if (sp == 1 && mark_sp == 0
+                             && !fe->has_in_stack_bool[tgt]
+                             && !stk[0].is_pad_lval && !stk[0].is_sv_lval
+                             && (stk[0].type == JT_I64 || stk[0].type == JT_F64
+                                 || stk[0].type == JT_SV || stk[0].type == JT_BOOL)) {
+                        fe->has_in_stack_val[tgt]     = TRUE;
+                        fe->out_stack_val[bb_id]      = stk[0].val_id;
+                        fe->out_stack_val_type[bb_id] = (U8)stk[0].type;
+                        sp = 0;
+                    }
                     else if (sp != 0) {
                         return FALSE;
                     }
@@ -400,11 +418,12 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                     cur_vals, stk, sp, -1);
             if (snap_id < 0) return FALSE;
-            marks[mark_sp].snap_id   = snap_id;
-            marks[mark_sp].stk_base  = sp;
-            marks[mark_sp].ic        = ic;
-            marks[mark_sp].push_op   = ps ? ps->push_op : NULL;
-            marks[mark_sp].return_op = ret_cons;
+            marks[mark_sp].snap_id       = snap_id;
+            marks[mark_sp].stk_base      = sp;
+            marks[mark_sp].ic            = ic;
+            marks[mark_sp].push_op       = ps ? ps->push_op : NULL;
+            marks[mark_sp].push_rv2av_op = ps ? ps->rv2av_op : NULL;
+            marks[mark_sp].return_op     = ret_cons;
             mark_sp++;
             fe->open_mark_snap = marks[0].snap_id;
             op = op->op_next;
@@ -423,7 +442,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         case OP_ENTERSUB: {
             FeMarkFrame mf;
             FeInlineCall *ic;
-            OpStackEntry args[JIT_MAX_INLINE_ARGS];
+            OpStackEntry args[JIT_PERL_CALL_MAX_ARGS];
             OpStackEntry call_res;
             bool has_res = FALSE;
             U8 a_i;
@@ -431,8 +450,137 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             mf = marks[--mark_sp];
             ic = mf.ic;
             if (!ic || ic->entersub_op != op || mf.snap_id < 0
+                || ic->argc > JIT_PERL_CALL_MAX_ARGS
                 || sp != mf.stk_base + ic->argc) {
                 return FALSE;
+            }
+            if (ic->is_perl_call) {
+                U16 site_idx, v_i;
+                JitPerlCallSpec *ps;
+                I32 call_id, post_snap;
+                U8 want_bits = (op->op_flags & OPf_WANT);
+                bool is_push_list = (want_bits == OPf_WANT_LIST);
+                bool want_val = (!is_push_list && want_bits != OPf_WANT_VOID) ? TRUE : FALSE;
+                I32 push_av_val = JIT_VAL_NONE;
+                OP *after_op = op->op_next;
+                /* Allow top-level calls or calls directly inside a push/return mark. */
+                if (mark_sp > 1 || (mark_sp == 1 && !marks[0].push_op && !marks[0].return_op)) {
+                    return FALSE;
+                }
+                if (fe->fn->num_perl_call_sites >= JIT_MAX_PERL_CALL_SITES
+                    || !ic->perl_dispatch_sv) {
+                    return FALSE;
+                }
+                for (a_i = 0; a_i < ic->argc; a_i++) {
+                    args[a_i] = stk[sp - ic->argc + a_i];
+                }
+                sp -= ic->argc;
+
+                if (is_push_list) {
+                    OP *pop_op;
+                    if (mark_sp != 1 || !marks[0].push_op || op->op_next != marks[0].push_op
+                        || sp != marks[0].stk_base + 1 || stk[sp - 1].type != JT_AV) {
+                        return FALSE;
+                    }
+                    pop_op = marks[--mark_sp].push_op;
+                    push_av_val = stk[--sp].val_id;
+                    after_op = pop_op->op_next;
+                }
+
+                site_idx = fe->fn->num_perl_call_sites++;
+                ps = &fe->fn->perl_call_sites[site_idx];
+                memset(ps, 0, sizeof(*ps));
+                ps->dispatch_sv = ic->perl_dispatch_sv;
+                ps->call_cop    = cur_cop;
+                ps->is_method   = ic->is_method ? 1 : 0;
+                ps->want_val    = is_push_list ? 2 : (want_val ? 1 : 0);
+                ps->argc        = ic->argc;
+
+                /* Spill all live unboxed non-LOOP_ITER vars before calling Perl. */
+                for (v_i = 0; v_i < fe->fn->num_vars; v_i++) {
+                    const JitVarInfo *vi = &fe->fn->vars[v_i];
+                    if ((vi->loop_type == JT_I64 || vi->loop_type == JT_F64)
+                        && !(vi->flags & JIT_VAR_LOOP_ITER)
+                        && cur_vals[v_i] >= 0) {
+                        if ((vi->flags & JIT_VAR_WRITTEN) || (vi->flags & JIT_VAR_LOOP_LOCAL)) {
+                            ps->spill_vars[ps->num_spills] = v_i;
+                            ps->spill_vals[ps->num_spills] = cur_vals[v_i];
+                            ps->num_spills++;
+                        }
+                    }
+                }
+                for (a_i = 0; a_i < ic->argc; a_i++) {
+                    JitType at = args[a_i].type;
+                    if (at != JT_SV && at != JT_I64 && at != JT_F64 && at != JT_BOOL) {
+                        return FALSE;
+                    }
+                    ps->arg_vals[a_i]  = args[a_i].val_id;
+                    ps->arg_types[a_i] = (U8)at;
+                    if (args[a_i].padix != 0) {
+                        I32 av = fe_find_var(fe, args[a_i].padix);
+                        if (av >= 0 && !(fe->fn->vars[av].flags & JIT_VAR_LOOP_ITER)) {
+                            ps->arg_padix[a_i] = args[a_i].padix;
+                        }
+                    }
+                }
+
+                call_id = jit_ir_emit(fe->fn, bb_id, JIR_CALL_PERL,
+                                      want_val ? JT_SV : JT_VOID,
+                                      push_av_val, JIT_VAL_NONE);
+                if (call_id < 0) return FALSE;
+                fe->fn->insns[call_id].imm_u32 = site_idx;
+
+                if (want_val) {
+                    if (sp >= JIT_MAX_STACK_LIVE) return FALSE;
+                    stk[sp].val_id      = call_id;
+                    stk[sp].type        = JT_SV;
+                    stk[sp].is_pad_lval = FALSE;
+                    stk[sp].is_sv_lval  = FALSE;
+                    stk[sp].padix       = 0;
+                    sp++;
+                }
+
+                /* Build post-call snapshot at after_op with zero outer pad spills
+                 * (pad memory is already authoritative after the Perl call). */
+                {
+                    I32 empty_cur[JIT_MAX_VARS];
+                    I32 saved_oms = fe->open_mark_snap;
+                    fe->open_mark_snap = -1;
+                    for (v_i = 0; v_i < JIT_MAX_VARS; v_i++) {
+                        empty_cur[v_i] = (v_i < fe->fn->num_vars
+                                          && (fe->fn->vars[v_i].flags & JIT_VAR_LOOP_ITER))
+                                         ? cur_vals[v_i] : JIT_VAL_NONE;
+                    }
+                    post_snap = fe_build_snap(fe, after_op, cur_cop, bdepth, FALSE,
+                                              empty_cur, stk, sp, -1);
+                    fe->open_mark_snap = saved_oms;
+                    if (post_snap < 0) return FALSE;
+                    if (mark_sp == 1) {
+                        fe->fn->snaps[post_snap].push_mark_at_base = 1;
+                        fe->fn->snaps[post_snap].mark_base_slot    = (U8)marks[0].stk_base;
+                    }
+                }
+                fe->fn->insns[call_id].snap_id = post_snap;
+
+                /* Reload all unboxed non-LOOP_ITER vars from Perl SVs after the call. */
+                for (v_i = 0; v_i < fe->fn->num_vars; v_i++) {
+                    const JitVarInfo *vi = &fe->fn->vars[v_i];
+                    if ((vi->loop_type == JT_I64 || vi->loop_type == JT_F64)
+                        && !(vi->flags & JIT_VAR_LOOP_ITER)
+                        && cur_vals[v_i] >= 0) {
+                        JitIrOp rop = (vi->loop_type == JT_F64) ? JIR_RELOAD_NV : JIR_RELOAD_IV;
+                        I32 rid = jit_ir_emit(fe->fn, bb_id, rop, vi->loop_type,
+                                              JIT_VAL_NONE, JIT_VAL_NONE);
+                        if (rid < 0) return FALSE;
+                        fe->fn->insns[rid].imm_u32 = v_i;
+                        fe->fn->insns[rid].snap_id = post_snap;
+                        cur_vals[v_i] = rid;
+                    }
+                }
+
+                fe->open_mark_snap = (mark_sp > 0) ? marks[0].snap_id : -1;
+                op = after_op;
+                break;
             }
             if (ic->plan.has_sv_mem_write && mark_sp > 0) {
                 return FALSE;
@@ -532,13 +680,15 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
         case OP_PADSV: {
             I32 v_idx = fe_find_var(fe, op->op_targ);
+            bool suppress_lval = (mark_sp > 0 && marks[mark_sp - 1].ic != NULL)
+                                 || (mark_sp > 0 && marks[mark_sp - 1].push_rv2av_op != NULL
+                                     && op->op_next == marks[mark_sp - 1].push_rv2av_op);
             if (v_idx < 0 || sp >= JIT_MAX_STACK_LIVE || cur_vals[v_idx] < 0) {
                 return FALSE;
             }
             stk[sp].val_id      = cur_vals[v_idx];
             stk[sp].type        = fe->fn->insns[cur_vals[v_idx]].type;
-            stk[sp].is_pad_lval = (!(mark_sp > 0 && marks[mark_sp - 1].ic != NULL)
-                                   && (op->op_flags & OPf_MOD)) ? TRUE : FALSE;
+            stk[sp].is_pad_lval = (!suppress_lval && (op->op_flags & OPf_MOD)) ? TRUE : FALSE;
             stk[sp].is_sv_lval  = FALSE;
             stk[sp].padix       = op->op_targ;
             sp++;
@@ -574,14 +724,22 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 I32 dst_sv = (fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL)
                              ? fe->loop_local_sv[v_idx] : cur_vals[v_idx];
                 I32 snap_id, st_id;
-                if (rhs_t != JT_SV || dst_sv < 0) return FALSE;
+                JitIrOp st_op;
+                if (dst_sv < 0
+                    || (rhs_t != JT_SV && rhs_t != JT_I64 && rhs_t != JT_F64)) {
+                    return FALSE;
+                }
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, -1);
                 if (snap_id < 0) return FALSE;
-                st_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_STORE_SV, JT_VOID,
-                                    dst_sv, rhs);
+                st_op = (rhs_t == JT_SV) ? JIR_SV_STORE_SV
+                      : ((rhs_t == JT_F64) ? JIR_SV_STORE_NV : JIR_SV_STORE_IV);
+                st_id = jit_ir_emit(fe->fn, bb_id, st_op, JT_VOID, dst_sv, rhs);
                 if (st_id < 0) return FALSE;
                 fe->fn->insns[st_id].snap_id = snap_id;
+                if (st_op != JIR_SV_STORE_SV) {
+                    fe->fn->insns[st_id].imm_u8 = 1;
+                }
                 cur_vals[v_idx] = dst_sv;
                 rhs = dst_sv;
                 if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
@@ -648,14 +806,22 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 I32 dst_sv = (fe->fn->vars[v_idx].flags & JIT_VAR_LOOP_LOCAL)
                              ? fe->loop_local_sv[v_idx] : cur_vals[v_idx];
                 I32 snap_id, st_id;
-                if (rhs_t != JT_SV || dst_sv < 0) return FALSE;
+                JitIrOp st_op;
+                if (dst_sv < 0
+                    || (rhs_t != JT_SV && rhs_t != JT_I64 && rhs_t != JT_F64)) {
+                    return FALSE;
+                }
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, -1);
                 if (snap_id < 0) return FALSE;
-                st_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_STORE_SV, JT_VOID,
-                                    dst_sv, rhs);
+                st_op = (rhs_t == JT_SV) ? JIR_SV_STORE_SV
+                      : ((rhs_t == JT_F64) ? JIR_SV_STORE_NV : JIR_SV_STORE_IV);
+                st_id = jit_ir_emit(fe->fn, bb_id, st_op, JT_VOID, dst_sv, rhs);
                 if (st_id < 0) return FALSE;
                 fe->fn->insns[st_id].snap_id = snap_id;
+                if (st_op != JIR_SV_STORE_SV) {
+                    fe->fn->insns[st_id].imm_u8 = 1;
+                }
                 cur_vals[v_idx] = dst_sv;
                 rhs = dst_sv;
                 sp -= 2;
@@ -1854,6 +2020,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
         case OP_RV2AV: {
             I32 snap_id, av_id, len_id;
+            bool is_push_av = (mark_sp > 0 && marks[mark_sp - 1].push_rv2av_op == op);
             if (sp < 1 || stk[sp - 1].type != JT_SV) return FALSE;
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                     cur_vals, stk, sp, -1);
@@ -1862,6 +2029,16 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                                 stk[sp - 1].val_id, JIT_VAL_NONE);
             if (av_id < 0) return FALSE;
             fe->fn->insns[av_id].snap_id = snap_id;
+            if (is_push_av) {
+                fe->fn->insns[av_id].imm_u8 = 2;
+                stk[sp - 1].val_id      = av_id;
+                stk[sp - 1].type        = JT_AV;
+                stk[sp - 1].is_pad_lval = FALSE;
+                stk[sp - 1].is_sv_lval  = FALSE;
+                stk[sp - 1].padix       = 0;
+                op = op->op_next;
+                break;
+            }
             len_id = jit_ir_emit(fe->fn, bb_id, JIR_AV_LEN, JT_I64, av_id, JIT_VAL_NONE);
             if (len_id < 0) return FALSE;
             fe->fn->insns[len_id].snap_id = snap_id;
@@ -2881,6 +3058,8 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
     for (i = 0; i < JIT_MAX_BLOCKS; i++) {
         fe.in_stack_bool[i]  = JIT_VAL_NONE;
         fe.out_stack_bool[i] = JIT_VAL_NONE;
+        fe.in_stack_val[i]   = JIT_VAL_NONE;
+        fe.out_stack_val[i]  = JIT_VAL_NONE;
         for (v = 0; v < JIT_MAX_VARS; v++) {
             fe.in_vals[i][v]  = JIT_VAL_NONE;
             fe.out_vals[i][v] = JIT_VAL_NONE;
@@ -2980,6 +3159,12 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
     }
     if (!fe_infer_types(aTHX_ &fe, rpo_rev, rpo_cnt)) {
         return fe_reject(&fe, "infer", "infer_failed", fe.entry_op);
+    }
+    for (i = 0; i < fe.num_inline_calls; i++) {
+        if (fe.inline_calls[i].is_perl_call) {
+            fe.has_perl_call = TRUE;
+            break;
+        }
     }
     for (i = 0; i < fe.num_ops; i++) {
         if (fe.ops[i]->op_type == OP_MATCH || fe.ops[i]->op_type == OP_REGCOMP
@@ -3160,7 +3345,8 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
             if (vi->flags & JIT_VAR_LOOP_LOCAL) continue;
             if ((fn->kind == JIT_LOOP_PATTERN_B || fn->kind == JIT_LOOP_PATTERN_LIST)
                 && (I32)v == fe.iter_elem_var) continue;
-            if (vi->flags & (JIT_VAR_WRITTEN | JIT_VAR_LOOP_ITER)) {
+            if ((vi->flags & (JIT_VAR_WRITTEN | JIT_VAR_LOOP_ITER))
+                || (fe.has_perl_call && (vi->loop_type == JT_I64 || vi->loop_type == JT_F64))) {
                 I32 phi = jit_ir_emit_phi(fn, fe.header_bb, vi->loop_type, 2);
                 if (phi < 0) return FALSE;
                 jit_ir_phi_set_arg(fn, phi, 0, fe.preheader_bb, fe.out_vals[fe.preheader_bb][v]);
@@ -3254,6 +3440,34 @@ jit_frontend_build_ir(pTHX_ OP *entry_op, JitFunc *fn, JitRejectInfo *rej)
                             jit_ir_phi_set_arg(fn, sb_phi, p, bb->preds[p], sb);
                         }
                         fe.in_stack_bool[bb_id] = sb_phi;
+                    }
+                }
+                else if (fe.has_in_stack_val[bb_id]) {
+                    JitType vt = (JitType)fe.out_stack_val_type[bb->preds[0]];
+                    if (vt == JT_VOID) return FALSE;
+                    if (bb->num_preds == 1) {
+                        I32 sv = fe.out_stack_val[bb->preds[0]];
+                        if (sv < 0) return FALSE;
+                        fe.in_stack_val[bb_id]      = sv;
+                        fe.in_stack_val_type[bb_id] = (U8)vt;
+                    }
+                    else {
+                        I32 sv_phi;
+                        U16 p;
+                        for (p = 0; p < bb->num_preds; p++) {
+                            if (fe.out_stack_val[bb->preds[p]] < 0
+                                || (JitType)fe.out_stack_val_type[bb->preds[p]] != vt) {
+                                return FALSE;
+                            }
+                        }
+                        sv_phi = jit_ir_emit_phi(fn, bb_id, vt, bb->num_preds);
+                        if (sv_phi < 0) return FALSE;
+                        for (p = 0; p < bb->num_preds; p++) {
+                            jit_ir_phi_set_arg(fn, sv_phi, p, bb->preds[p],
+                                               fe.out_stack_val[bb->preds[p]]);
+                        }
+                        fe.in_stack_val[bb_id]      = sv_phi;
+                        fe.in_stack_val_type[bb_id] = (U8)vt;
                     }
                 }
             }
