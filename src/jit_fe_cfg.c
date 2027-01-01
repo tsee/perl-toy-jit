@@ -969,8 +969,7 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
 
     case OP_SUBSTR:
     case OP_SUBSTR_LEFT: {
-        int argc = 0;
-        OP *kid;
+        int argc;
         if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
             || !(op->op_flags & OPf_KIDS)
             || (op->op_flags & OPf_MOD)
@@ -978,11 +977,7 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             || op->op_targ == 0) {
             return FALSE;
         }
-        for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
-            if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) {
-                argc++;
-            }
-        }
+        argc = fe_listop_argc(op);
         return (t == OP_SUBSTR_LEFT) ? (argc == 2 ? TRUE : FALSE)
                                      : ((argc == 2 || argc == 3) ? TRUE : FALSE);
     }
@@ -1055,18 +1050,13 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             && !(op->op_private & OPpTARGET_MY);
 
     case OP_INDEX: {
-        int argc = 0;
-        OP *kid;
+        int argc;
         if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
             || !(op->op_flags & OPf_KIDS) || (op->op_flags & OPf_MOD)
             || (op->op_private & OPpTARGET_MY)) {
             return FALSE;
         }
-        for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
-            if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) {
-                argc++;
-            }
-        }
+        argc = fe_listop_argc(op);
         return (argc == 2 || argc == 3) ? TRUE : FALSE;
     }
 
@@ -1320,9 +1310,26 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         return (op->op_flags & OPf_SPECIAL) != 0
             && !(op->op_flags & (OPf_KIDS | OPf_STACKED));
 
+    case OP_RETURN:
+        return (op->op_flags & OPf_WANT) != OPf_WANT_VOID
+            && !(op->op_flags & OPf_MOD);
+
     default:
         return fe_reject(fe, "discover", "unsupported_op", op);
     }
+}
+
+int
+fe_listop_argc(const OP *op)
+{
+    int argc = 0;
+    OP *kid;
+    for (kid = cLISTOPx((OP *)op)->op_first; kid; kid = OpSIBLING(kid)) {
+        if (kid->op_type == OP_PUSHMARK) continue;
+        if (kid->op_type == OP_NULL && !(kid->op_flags & OPf_KIDS)) continue;
+        argc++;
+    }
+    return argc;
 }
 
 OP *
@@ -1343,7 +1350,7 @@ fe_find_mark_consumer(OP *pushmark_op)
         else if (t == OP_PADRANGE && scan->op_next && scan->op_next->op_type == OP_PUSH) {
             depth++;
         }
-        else if (t == OP_PUSH || t == OP_ENTERSUB) {
+        else if (t == OP_PUSH || t == OP_ENTERSUB || t == OP_RETURN) {
             if (depth == 0) {
                 return scan;
             }
@@ -1586,6 +1593,18 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
                 op = op->op_next;
                 continue;
             }
+            if (cons && cons->op_type == OP_RETURN
+                && (cons->op_flags & OPf_WANT) != OPf_WANT_VOID
+                && !(cons->op_flags & OPf_MOD)
+                && (cons->op_flags & OPf_KIDS)
+                && cLISTOPx(cons)->op_first == op) {
+                OP *arg = OpSIBLING(op);
+                if (arg && OpSIBLING(arg) == NULL) {
+                    fe->ops[fe->num_ops++] = op;
+                    op = op->op_next;
+                    continue;
+                }
+            }
             return fe_reject(fe, "discover", "unsupported_op", op);
         }
         if (!fe_is_whitelisted_op(aTHX_ fe, op)) {
@@ -1597,7 +1616,7 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
             op = fe->continue_op;
             continue;
         }
-        if (op->op_type == OP_LAST) {
+        if (op->op_type == OP_LAST || op->op_type == OP_RETURN) {
             return TRUE;
         }
         if (op->op_type == OP_AND || op->op_type == OP_OR || op->op_type == OP_COND_EXPR) {
@@ -1896,6 +1915,7 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_ITER:
             case OP_NEXT:
             case OP_LAST:
+            case OP_RETURN:
                 tsp = 0;
                 break;
 
@@ -1985,11 +2005,7 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
 
             case OP_SUBSTR:
             case OP_SUBSTR_LEFT: {
-                int argc = 0;
-                OP *kid;
-                for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
-                    if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) argc++;
-                }
+                int argc = fe_listop_argc(op);
                 if (tsp >= argc && (argc == 2 || argc == 3)) {
                     tsp -= argc;
                     tstk[tsp] = JT_SV;
@@ -2066,11 +2082,7 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                 break;
 
             case OP_INDEX: {
-                int argc = 0;
-                OP *kid;
-                for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
-                    if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) argc++;
-                }
+                int argc = fe_listop_argc(op);
                 if (tsp >= argc && argc >= 2) {
                     tsp -= argc;
                     tstk[tsp] = (op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_I64;

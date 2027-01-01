@@ -482,12 +482,10 @@ static int
 sub_listop_argc(const OP *op)
 {
     int argc = 0;
-    OP *kid = cLISTOPx((OP *)op)->op_first;
-    if (kid && (kid->op_type == OP_PUSHMARK
-                || (kid->op_type == OP_NULL && kid->op_targ == OP_PUSHMARK))) {
-        kid = OpSIBLING(kid);
-    }
-    for (; kid; kid = OpSIBLING(kid)) {
+    OP *kid;
+    for (kid = cLISTOPx((OP *)op)->op_first; kid; kid = OpSIBLING(kid)) {
+        if (kid->op_type == OP_PUSHMARK) continue;
+        if (kid->op_type == OP_NULL && !(kid->op_flags & OPf_KIDS)) continue;
         argc++;
     }
     return argc;

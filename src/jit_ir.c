@@ -282,6 +282,24 @@ jit_ir_emit_ret_exit(JitFunc *fn, U16 bb_id)
 }
 
 bool
+jit_ir_emit_ret_sub(JitFunc *fn, U16 bb_id, JitType type, I32 val_id, U16 site_idx)
+{
+    JitBlock *bb;
+    I32 id;
+    if (!fn || bb_id >= fn->num_blocks || site_idx >= fn->num_ret_sites) {
+        return FALSE;
+    }
+    id = jit_ir_emit(fn, bb_id, JIR_RET_SUB, type, val_id, JIT_VAL_NONE);
+    if (id < 0) {
+        return FALSE;
+    }
+    fn->insns[id].imm_u32 = site_idx;
+    bb = &fn->blocks[bb_id];
+    bb->num_succs = 0;
+    return TRUE;
+}
+
+bool
 jit_ir_emit_deopt_cold(JitFunc *fn, U16 bb_id, I32 snap_id)
 {
     JitBlock *bb;
@@ -779,6 +797,14 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_RET_SUB:
+                if (ins->next_in_block >= 0
+                    || ins->imm_u32 >= fn->num_ret_sites
+                    || (ins->type != JT_I64 && ins->type != JT_F64 && ins->type != JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op1, ins->type)) {
+                    return FALSE;
+                }
+                break;
             case JIR_DEOPT_COLD:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
                     || ins->next_in_block >= 0) {
@@ -808,7 +834,8 @@ jit_ir_verify(const JitFunc *fn)
         {
             JitIrOp term = fn->insns[last_seen].op;
             if (term != JIR_JMP && term != JIR_BR
-                && term != JIR_RET_EXIT && term != JIR_DEOPT_COLD) {
+                && term != JIR_RET_EXIT && term != JIR_RET_SUB
+                && term != JIR_DEOPT_COLD) {
                 return FALSE;
             }
         }
@@ -911,6 +938,7 @@ jit_ir_op_name(JitIrOp op)
     case JIR_JMP:             return "jmp";
     case JIR_BR:              return "br";
     case JIR_RET_EXIT:        return "ret_exit";
+    case JIR_RET_SUB:         return "ret_sub";
     case JIR_DEOPT_COLD:      return "deopt_cold";
     default:                  return "?";
     }
@@ -1138,6 +1166,12 @@ jit_ir_gvn(JitFunc *fn)
 
     for (i = 0; i < fn->num_vars; i++) {
         fn->exit_vals[i] = jit_ir_resolve_repl(repl, fn->exit_vals[i]);
+    }
+    for (i = 0; i < fn->num_ret_sites; i++) {
+        U16 v;
+        for (v = 0; v < fn->num_vars; v++) {
+            fn->ret_sites[i].var_vals[v] = jit_ir_resolve_repl(repl, fn->ret_sites[i].var_vals[v]);
+        }
     }
 
     for (i = 0; i < fn->num_snaps; i++) {

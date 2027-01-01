@@ -81,6 +81,7 @@ typedef struct {
     int           stk_base;
     FeInlineCall *ic;
     OP           *push_op;
+    OP           *return_op;
 } FeMarkFrame;
 
 typedef struct {
@@ -219,6 +220,7 @@ FePushSite *fe_find_push_site_by_pushmark(FeCtx *fe, const OP *op);
 FePushSite *fe_find_push_site_by_padav(FeCtx *fe, const OP *op);
 FePushSite *fe_find_push_site_by_push(FeCtx *fe, const OP *op);
 bool        fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op);
+int         fe_listop_argc(const OP *op);
 OP         *fe_find_mark_consumer(OP *pushmark_op);
 bool        fe_discover_ops(pTHX_ FeCtx *fe);
 bool        fe_init_var_types(pTHX_ FeCtx *fe);

@@ -2733,3 +2733,95 @@ jit_sub_return_sv(pTHX_ SV *val)
     }
     return retop;
 }
+
+bool
+jit_loop_can_return_sub(pTHX)
+{
+    I32 i = cxstack_ix;
+    while (i >= 0 && CxTYPE(&cxstack[i]) == CXt_BLOCK) {
+        i--;
+    }
+    if (i < 0) {
+        return FALSE;
+    }
+    {
+        const PERL_CONTEXT *cx = &cxstack[i];
+        if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || CxLVAL(cx)) {
+            return FALSE;
+        }
+        return TRUE;
+    }
+}
+
+SV *
+jit_sv_mortalcopy_safe(pTHX_ SV *sv)
+{
+    return sv_mortalcopy(sv ? sv : &PL_sv_undef);
+}
+
+static void
+jit_unwind_enclosing_blocks(pTHX)
+{
+    while (cxstack_ix >= 0 && CxTYPE(&cxstack[cxstack_ix]) == CXt_BLOCK) {
+        I32 bix = cxstack_ix;
+        PERL_CONTEXT *bcx = &cxstack[bix];
+        rpp_popfree_to(PL_stack_base + bcx->blk_oldsp);
+        if (PL_savestack_ix > bcx->blk_oldsaveix) {
+            LEAVE_SCOPE(bcx->blk_oldsaveix);
+            bcx = &cxstack[bix];
+        }
+        cx_popblock(bcx);
+        cxstack_ix--;
+    }
+}
+
+OP *
+jit_loop_return_sub_iv(pTHX_ IV val)
+{
+    jit_unwind_enclosing_blocks(aTHX);
+    return jit_sub_return_iv(aTHX_ val);
+}
+
+OP *
+jit_loop_return_sub_nv(pTHX_ NV val)
+{
+    jit_unwind_enclosing_blocks(aTHX);
+    return jit_sub_return_nv(aTHX_ val);
+}
+
+OP *
+jit_loop_return_sub_sv(pTHX_ SV *val)
+{
+    I32 sub_ix = cxstack_ix;
+    U8 gimme;
+    SV *copy = NULL;
+    I32 cxix;
+    PERL_CONTEXT *cx;
+    OP *retop;
+
+    while (sub_ix >= 0 && CxTYPE(&cxstack[sub_ix]) == CXt_BLOCK) {
+        sub_ix--;
+    }
+    gimme = (sub_ix >= 0) ? cxstack[sub_ix].blk_gimme : G_VOID;
+    if (gimme != G_VOID) {
+        copy = (val && SvTEMP(val)) ? val : sv_mortalcopy(val ? val : &PL_sv_undef);
+    }
+    jit_unwind_enclosing_blocks(aTHX);
+    cxix = cxstack_ix;
+    cx = &cxstack[cxix];
+    retop = cx->blk_sub.retop;
+    rpp_popfree_to(PL_stack_base + cx->blk_oldsp);
+    if (PL_savestack_ix > cx->blk_oldsaveix) {
+        LEAVE_SCOPE(cx->blk_oldsaveix);
+        cx = &cxstack[cxix];
+    }
+    cx_popsub(cx);
+    cx = &cxstack[cxix];
+    cx_popblock(cx);
+    cxstack_ix--;
+    if (gimme != G_VOID) {
+        rpp_extend(1);
+        rpp_push_1(copy);
+    }
+    return retop;
+}

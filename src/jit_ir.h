@@ -166,6 +166,7 @@ typedef enum {
     JIR_JMP,
     JIR_BR,
     JIR_RET_EXIT,
+    JIR_RET_SUB,
     JIR_DEOPT_COLD
 } JitIrOp;
 
@@ -255,6 +256,12 @@ typedef struct {
     PADOFFSET targ_padix;
 } JitMcSite;
 
+#define JIT_MAX_RET_SITES 8
+
+typedef struct {
+    I32 var_vals[JIT_MAX_VARS];
+} JitRetSite;
+
 typedef struct {
     JitLoopKind  kind;
     LOOP        *loop_op;
@@ -293,6 +300,8 @@ typedef struct {
     bool          has_regex_match;
     U16           num_cclass_specs;
     JitCclassSpec cclass_specs[JIT_MAX_CCLASS_SPECS];
+    U16           num_ret_sites;
+    JitRetSite    ret_sites[JIT_MAX_RET_SITES];
 } JitFunc;
 
 #define JIT_DYN_KEY_RUNTIME ((U32)0xFFFFFFFFu)
@@ -314,6 +323,7 @@ bool jit_ir_phi_set_arg(JitFunc *fn, I32 phi_id, U16 arg_idx, U16 pred_bb, I32 v
 bool jit_ir_emit_jmp(JitFunc *fn, U16 bb_id, U16 target_bb);
 bool jit_ir_emit_br(JitFunc *fn, U16 bb_id, I32 cond_id, U16 true_bb, U16 false_bb);
 bool jit_ir_emit_ret_exit(JitFunc *fn, U16 bb_id);
+bool jit_ir_emit_ret_sub(JitFunc *fn, U16 bb_id, JitType type, I32 val_id, U16 site_idx);
 bool jit_ir_emit_deopt_cold(JitFunc *fn, U16 bb_id, I32 snap_id);
 
 I32  jit_ir_add_snap(JitFunc *fn, const JitSnapSpec *spec);

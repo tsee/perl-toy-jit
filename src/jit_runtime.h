@@ -282,6 +282,11 @@ bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
 OP  *jit_sub_return_iv(pTHX_ IV val);
 OP  *jit_sub_return_nv(pTHX_ NV val);
 OP  *jit_sub_return_sv(pTHX_ SV *val);
+bool jit_loop_can_return_sub(pTHX);
+SV  *jit_sv_mortalcopy_safe(pTHX_ SV *sv);
+OP  *jit_loop_return_sub_iv(pTHX_ IV val);
+OP  *jit_loop_return_sub_nv(pTHX_ NV val);
+OP  *jit_loop_return_sub_sv(pTHX_ SV *val);
 OP  *jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals);
 void jit_helper_croak(pTHX_ const char *msg);
 

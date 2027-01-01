@@ -219,17 +219,11 @@ fe_validate_callee_linear(pTHX_ CV *cv, FeCalleePlan *plan, OP *start_op,
             break;
         case OP_SUBSTR:
         case OP_SUBSTR_LEFT: {
-            int argc = 0;
-            OP *kid;
+            int argc = fe_listop_argc(op);
             if ((op->op_flags & OPf_MOD) || !(op->op_flags & OPf_KIDS)
                 || (op->op_private & (OPpSUBSTR_REPL_FIRST | OPpTARGET_MY))
                 || op->op_targ == 0 || !PL_curpad[op->op_targ]) {
                 return FALSE;
-            }
-            for (kid = cLISTOPx(op)->op_first; kid; kid = OpSIBLING(kid)) {
-                if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) {
-                    argc++;
-                }
             }
             if (t == OP_SUBSTR_LEFT ? (argc != 2) : (argc != 2 && argc != 3)) {
                 return FALSE;
@@ -979,15 +973,9 @@ fe_lower_callee_span(pTHX_ FeCtx *fe, U16 bb_id, const FeInlineCall *ic,
         }
         case OP_SUBSTR:
         case OP_SUBSTR_LEFT: {
-            int argc = 0;
-            OP *kid;
+            int argc = fe_listop_argc(cop_op);
             I32 off_id, len_id = JIT_VAL_NONE, res_id;
             SV *targ_sv = PL_curpad[cop_op->op_targ];
-            for (kid = cLISTOPx(cop_op)->op_first; kid; kid = OpSIBLING(kid)) {
-                if (kid->op_type != OP_PUSHMARK && kid->op_type != OP_NULL) {
-                    argc++;
-                }
-            }
             if (!targ_sv || csp < argc || (argc != 2 && argc != 3)
                 || cstk[csp - argc].type != JT_SV) {
                 callee_ok = FALSE;

@@ -501,8 +501,8 @@ use JSON::PP;
        'JSON::PP compiled loops had zero unexpected mid-deopts');
     is($st1->{regions_disabled}, $st0->{regions_disabled},
        'JSON::PP compiled loops stayed enabled (zero disabled)');
-    cmp_ok($st1->{cold_exits}, '>', $st0->{cold_exits},
-           'JSON::PP string() exited cleanly via planned cold exits');
+    is($st1->{cold_exits}, $st0->{cold_exits},
+       'JSON::PP ASCII string() returned natively via JIR_RET_SUB with zero cold exits');
 
     # Escapes, Unicode \uXXXX, surrogate pairs, raw UTF-8
     my $esc_json = '{"esc":"a\"b\\\\c\/d\be\ff\ng\rh\ti","uni":"\u00e9\u2603","sur":"\uD83D\uDE00","raw":"caf' . "\xC3\xA9" . '"}';
@@ -511,6 +511,8 @@ use JSON::PP;
     is($ed->{uni}, "\x{00e9}\x{2603}", 'JSON::PP \\uXXXX escapes exact');
     is($ed->{sur}, "\x{1F600}", 'JSON::PP UTF-16 surrogate pair exact');
     is($ed->{raw}, "caf\x{00e9}", 'JSON::PP raw UTF-8 string exact');
+    cmp_ok(Perl::JIT::stats()->{cold_exits}, '>', $st1->{cold_exits},
+           'JSON::PP escaped/Unicode strings exited cleanly via planned cold exits');
 
     # Relaxed mode: // comments, /* */ comments, # comments, trailing comma, raw tab
     my $relaxed_json = qq{

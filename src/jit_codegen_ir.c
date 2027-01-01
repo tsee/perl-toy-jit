@@ -1124,6 +1124,20 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
         }
     }
+    /* 2b. If loop has native early OP_RETURN, verify enclosing CXt_SUB (no eval/outer loop) */
+    if (fn.num_ret_sites > 0) {
+        ir_ref ok_ret, if_noret;
+#ifdef MULTIPLICITY
+        ok_ret = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_loop_can_return_sub), thx_ref);
+#else
+        ok_ret = ir_CALL(IR_BOOL, ir_CONST_ADDR(jit_loop_can_return_sub));
+#endif
+        if_noret = ir_IF(ir_EQ(ok_ret, ir_CONST_BOOL(0)));
+        ir_IF_TRUE_cold(if_noret);
+        ir_END_list(bail_list);
+        ir_IF_FALSE(if_noret);
+    }
+
     /* 2c. Preheader direct-sub and method-generation invalidation guards MUST run
      * BEFORE loading/dereferencing any JIT_VAR_EXTERNAL_SV captured from a callee (P0-3). */
     if (fn.num_call_guards > 0) {
@@ -3434,6 +3448,95 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
                 }
                 ir_RETURN(ir_CONST_ADDR(reg->exit_op));
+                break;
+            }
+
+            case JIR_RET_SUB: {
+                const JitRetSite *rs = &fn.ret_sites[ins->imm_u32];
+                ir_ref ret_val = val_map[ins->op1];
+                bool has_sv_ll = FALSE;
+                void *ret_helper;
+                ir_ref ret_op;
+
+                for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+                    const JitVarInfo *vi = &fn.vars[v_idx];
+                    I32 rv_id = rs->var_vals[v_idx];
+                    if ((vi->flags & JIT_VAR_LOOP_LOCAL) && vi->loop_type == JT_SV
+                        && var_svs[v_idx] != IR_UNUSED) {
+                        has_sv_ll = TRUE;
+                        continue;
+                    }
+                    if (rv_id < 0 || (vi->flags & (JIT_VAR_LOOP_LOCAL | JIT_VAR_LOOP_ITER))
+                        || !(vi->flags & JIT_VAR_WRITTEN)
+                        || vi->loop_type == JT_SV) {
+                        continue;
+                    }
+                    if (vi->entry_type == vi->loop_type) {
+                        ir_ref any_p = ir_LOAD_A(ir_ADD_OFFSET(var_svs[v_idx], (intptr_t)JIT_OFF_SV_ANY));
+                        ir_ref dst_p = ir_ADD_OFFSET(any_p, (intptr_t)(
+                            vi->loop_type == JT_F64 ? JIT_OFF_XPVNV_NV : JIT_OFF_XPVIV_IV));
+                        ir_STORE(dst_p, val_map[rv_id]);
+                    }
+                    else {
+#ifdef MULTIPLICITY
+                        ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_sv_setnv_safe),
+                                  thx_ref, var_svs[v_idx], val_map[rv_id]);
+#else
+                        ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_setnv_safe),
+                                  var_svs[v_idx], val_map[rv_id]);
+#endif
+                    }
+                }
+                if (ins->type == JT_SV && has_sv_ll) {
+#ifdef MULTIPLICITY
+                    ret_val = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_sv_mortalcopy_safe),
+                                        thx_ref, ret_val);
+#else
+                    ret_val = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(jit_sv_mortalcopy_safe),
+                                        ret_val);
+#endif
+                }
+                if (has_sv_ll) {
+                    for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
+                        const JitVarInfo *vi = &fn.vars[v_idx];
+                        if ((vi->flags & JIT_VAR_LOOP_LOCAL) && vi->loop_type == JT_SV
+                            && var_svs[v_idx] != IR_UNUSED) {
+#ifdef MULTIPLICITY
+                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_sv_clear_padlocal),
+                                      thx_ref, var_svs[v_idx]);
+#else
+                            ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_sv_clear_padlocal),
+                                      var_svs[v_idx]);
+#endif
+                        }
+                    }
+                }
+                if (fn.has_regex_match) {
+                    ir_STORE(JIT_PL_ADDR(thx_ref, curpm), saved_curpm_ref);
+                }
+                if (fn.kind == JIT_LOOP_PATTERN_B) {
+#ifdef MULTIPLICITY
+                    ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), thx_ref, iter_av);
+#else
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_av_refcnt_dec), iter_av);
+#endif
+                }
+                if (fn.kind == JIT_LOOP_PATTERN_LIST) {
+#ifdef MULTIPLICITY
+                    ir_CALL_1(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list), thx_ref);
+#else
+                    ir_CALL(IR_VOID, ir_CONST_ADDR(jit_enteriter_pop_list));
+#endif
+                }
+                if (ins->type == JT_I64)      ret_helper = (void *)jit_loop_return_sub_iv;
+                else if (ins->type == JT_F64) ret_helper = (void *)jit_loop_return_sub_nv;
+                else                          ret_helper = (void *)jit_loop_return_sub_sv;
+#ifdef MULTIPLICITY
+                ret_op = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(ret_helper), thx_ref, ret_val);
+#else
+                ret_op = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(ret_helper), ret_val);
+#endif
+                ir_RETURN(ret_op);
                 break;
             }
 
