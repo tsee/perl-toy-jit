@@ -1184,6 +1184,14 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_I_MULTIPLY:
     case OP_I_DIVIDE:
     case OP_I_MODULO:
+    case OP_BIT_AND:
+    case OP_BIT_OR:
+    case OP_BIT_XOR:
+    case OP_NBIT_AND:
+    case OP_NBIT_OR:
+    case OP_NBIT_XOR:
+    case OP_LEFT_SHIFT:
+    case OP_RIGHT_SHIFT:
         if (op->op_private & OPpTARGET_MY) {
             if (op->op_targ == 0) {
                 return FALSE;
@@ -1199,6 +1207,12 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             }
         }
         return TRUE;
+
+    case OP_COMPLEMENT:
+    case OP_NCOMPLEMENT:
+        return (op->op_private & OPpUSEINT)
+            && !(op->op_private & OPpTARGET_MY)
+            && !(op->op_flags & OPf_MOD);
 
     case OP_NEGATE:
     case OP_I_NEGATE:
@@ -1742,7 +1756,10 @@ fe_discover_call_span(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op, int dep
         if (c->op_type == OP_ADD || c->op_type == OP_SUBTRACT || c->op_type == OP_MULTIPLY
             || c->op_type == OP_DIVIDE || c->op_type == OP_MODULO
             || c->op_type == OP_I_ADD || c->op_type == OP_I_SUBTRACT
-            || c->op_type == OP_I_MULTIPLY || c->op_type == OP_I_DIVIDE || c->op_type == OP_I_MODULO) {
+            || c->op_type == OP_I_MULTIPLY || c->op_type == OP_I_DIVIDE || c->op_type == OP_I_MODULO
+            || c->op_type == OP_BIT_AND || c->op_type == OP_BIT_OR || c->op_type == OP_BIT_XOR
+            || c->op_type == OP_NBIT_AND || c->op_type == OP_NBIT_OR || c->op_type == OP_NBIT_XOR
+            || c->op_type == OP_LEFT_SHIFT || c->op_type == OP_RIGHT_SHIFT) {
             if ((c->op_flags & OPf_STACKED) || (c->op_private & OPpTARGET_MY)) {
                 return fe_reject(fe, "discover", "whitelist_failed", c);
             }
@@ -2680,6 +2697,14 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_I_MULTIPLY:
             case OP_I_DIVIDE:
             case OP_I_MODULO:
+            case OP_BIT_AND:
+            case OP_BIT_OR:
+            case OP_BIT_XOR:
+            case OP_NBIT_AND:
+            case OP_NBIT_OR:
+            case OP_NBIT_XOR:
+            case OP_LEFT_SHIFT:
+            case OP_RIGHT_SHIFT:
                 if (tsp >= 2) {
                     if (tstk[tsp - 2] == JT_F64 || tstk[tsp - 1] == JT_F64) {
                         return FALSE;
@@ -2690,6 +2715,17 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                         lval_pad[tsp] = 0;
                         tsp++;
                     }
+                }
+                break;
+
+            case OP_COMPLEMENT:
+            case OP_NCOMPLEMENT:
+                if (tsp >= 1) {
+                    if (tstk[tsp - 1] == JT_F64) {
+                        return FALSE;
+                    }
+                    tstk[tsp - 1] = JT_I64;
+                    lval_pad[tsp - 1] = 0;
                 }
                 break;
 

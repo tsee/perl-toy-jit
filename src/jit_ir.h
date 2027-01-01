@@ -66,6 +66,14 @@ typedef enum {
     JIR_DIV_I64_GUARDED,
     JIR_MOD_I64_GUARDED,
 
+    /* Numeric bitwise & shift ops (imm_u8: 1 = OPpUSEINT, 0 = guarded non-negative) */
+    JIR_BIT_AND_I64,
+    JIR_BIT_OR_I64,
+    JIR_BIT_XOR_I64,
+    JIR_SHL_I64,
+    JIR_SHR_I64,
+    JIR_BIT_NOT_I64,
+
     /* Floating-point NV arithmetic */
     JIR_ADD_F64,
     JIR_SUB_F64,

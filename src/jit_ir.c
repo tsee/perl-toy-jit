@@ -408,6 +408,25 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_BIT_AND_I64:
+            case JIR_BIT_OR_I64:
+            case JIR_BIT_XOR_I64:
+                if (ins->imm_u8 == 0 && (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps)) {
+                    return FALSE;
+                }
+                if (!jit_ir_valid_val(fn, ins->op1, JT_I64)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SHL_I64:
+            case JIR_SHR_I64:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_I64)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_I64)) {
+                    return FALSE;
+                }
+                break;
             case JIR_SELECT_I64:
             case JIR_SELECT_F64:
             case JIR_SELECT_SV: {
@@ -461,6 +480,7 @@ jit_ir_verify(const JitFunc *fn)
                 }
                 /* fallthrough */
             case JIR_NEG_I64_WRAP:
+            case JIR_BIT_NOT_I64:
             case JIR_I64_TO_F64:
                 if (!jit_ir_valid_val(fn, ins->op1, JT_I64)) {
                     return FALSE;
@@ -988,6 +1008,12 @@ jit_ir_op_name(JitIrOp op)
     case JIR_NEG_I64_WRAP:    return "neg.i64.wrap";
     case JIR_DIV_I64_GUARDED: return "div.i64.guard";
     case JIR_MOD_I64_GUARDED: return "mod.i64.guard";
+    case JIR_BIT_AND_I64:     return "bit_and.i64";
+    case JIR_BIT_OR_I64:      return "bit_or.i64";
+    case JIR_BIT_XOR_I64:     return "bit_xor.i64";
+    case JIR_SHL_I64:         return "shl.i64";
+    case JIR_SHR_I64:         return "shr.i64";
+    case JIR_BIT_NOT_I64:     return "bit_not.i64";
     case JIR_ADD_F64:         return "add.f64";
     case JIR_SUB_F64:         return "sub.f64";
     case JIR_MUL_F64:         return "mul.f64";

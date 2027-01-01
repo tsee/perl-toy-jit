@@ -909,8 +909,20 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         case OP_I_SUBTRACT:
         case OP_I_MULTIPLY:
         case OP_I_DIVIDE:
-        case OP_I_MODULO: {
-            bool is_int_op = (t == OP_MODULO || t == OP_I_ADD || t == OP_I_SUBTRACT
+        case OP_I_MODULO:
+        case OP_BIT_AND:
+        case OP_BIT_OR:
+        case OP_BIT_XOR:
+        case OP_NBIT_AND:
+        case OP_NBIT_OR:
+        case OP_NBIT_XOR:
+        case OP_LEFT_SHIFT:
+        case OP_RIGHT_SHIFT: {
+            bool is_bit_op = (t == OP_BIT_AND || t == OP_BIT_OR || t == OP_BIT_XOR
+                              || t == OP_NBIT_AND || t == OP_NBIT_OR || t == OP_NBIT_XOR
+                              || t == OP_LEFT_SHIFT || t == OP_RIGHT_SHIFT);
+            bool bit_use_int = (is_bit_op && (op->op_private & OPpUSEINT)) ? TRUE : FALSE;
+            bool is_int_op = (is_bit_op || t == OP_MODULO || t == OP_I_ADD || t == OP_I_SUBTRACT
                               || t == OP_I_MULTIPLY || t == OP_I_DIVIDE || t == OP_I_MODULO);
             bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
             bool is_targ_my = (op->op_private & OPpTARGET_MY) ? TRUE : FALSE;
@@ -970,12 +982,17 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     return FALSE;
                 }
                 res_t = JT_I64;
-                if (t == OP_I_ADD)      ir_op = JIR_ADD_I64_WRAP;
+                if (t == OP_I_ADD)           ir_op = JIR_ADD_I64_WRAP;
                 else if (t == OP_I_SUBTRACT) ir_op = JIR_SUB_I64_WRAP;
                 else if (t == OP_I_MULTIPLY) ir_op = JIR_MUL_I64_WRAP;
                 else if (t == OP_I_DIVIDE)   ir_op = JIR_DIV_I64_GUARDED;
                 else if (t == OP_MODULO)     ir_op = JIR_MOD_PERL_I64;
-                else                         ir_op = JIR_MOD_I64_GUARDED;
+                else if (t == OP_BIT_AND || t == OP_NBIT_AND) ir_op = JIR_BIT_AND_I64;
+                else if (t == OP_BIT_OR  || t == OP_NBIT_OR)  ir_op = JIR_BIT_OR_I64;
+                else if (t == OP_BIT_XOR || t == OP_NBIT_XOR) ir_op = JIR_BIT_XOR_I64;
+                else if (t == OP_LEFT_SHIFT)  ir_op = JIR_SHL_I64;
+                else if (t == OP_RIGHT_SHIFT) ir_op = JIR_SHR_I64;
+                else                          ir_op = JIR_MOD_I64_GUARDED;
             }
             else if (t == OP_DIVIDE || lhs.type == JT_F64 || rhs.type == JT_F64) {
                 res_t = JT_F64;
@@ -996,7 +1013,10 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             if (ir_op == JIR_ADD_I64_OVF || ir_op == JIR_SUB_I64_OVF
                 || ir_op == JIR_MUL_I64_OVF || ir_op == JIR_DIV_I64_GUARDED
                 || ir_op == JIR_MOD_I64_GUARDED || ir_op == JIR_MOD_PERL_I64
-                || ir_op == JIR_DIV_F64_GUARDED) {
+                || ir_op == JIR_DIV_F64_GUARDED
+                || ir_op == JIR_SHL_I64 || ir_op == JIR_SHR_I64
+                || ((ir_op == JIR_BIT_AND_I64 || ir_op == JIR_BIT_OR_I64
+                     || ir_op == JIR_BIT_XOR_I64) && !bit_use_int)) {
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, is_stacked ? (sp - 2) : -1);
                 if (snap_id < 0) return FALSE;
@@ -1009,6 +1029,9 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             res_id = jit_ir_emit(fe->fn, bb_id, ir_op, res_t, lhs.val_id, rhs.val_id);
             if (res_id < 0) return FALSE;
             fe->fn->insns[res_id].snap_id = snap_id;
+            if (is_bit_op) {
+                fe->fn->insns[res_id].imm_u8 = bit_use_int ? 1 : 0;
+            }
 
             sp -= 2;
             if (is_sv_lval_stacked) {
@@ -1024,7 +1047,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             }
             else if (is_stacked) {
                 I32 v_idx = fe_find_var(fe, lhs.padix);
-                if (v_idx < 0) return FALSE;
+                if (v_idx < 0 || fe->fn->vars[v_idx].loop_type == JT_SV) return FALSE;
                 if (res_t == JT_F64 && fe->fn->vars[v_idx].loop_type != JT_F64) {
                     fe->fn->vars[v_idx].loop_type = JT_F64;
                 }
@@ -1032,7 +1055,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             }
             else if (is_targ_my) {
                 I32 v_idx = fe_find_var(fe, op->op_targ);
-                if (v_idx < 0) return FALSE;
+                if (v_idx < 0 || fe->fn->vars[v_idx].loop_type == JT_SV) return FALSE;
                 if (res_t == JT_F64 && fe->fn->vars[v_idx].loop_type != JT_F64) {
                     fe->fn->vars[v_idx].loop_type = JT_F64;
                 }
@@ -1047,6 +1070,35 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 stk[sp].padix       = (is_stacked && !is_sv_lval_stacked) ? lhs.padix : 0;
                 sp++;
             }
+            op = op->op_next;
+            break;
+        }
+
+        case OP_COMPLEMENT:
+        case OP_NCOMPLEMENT: {
+            OpStackEntry x;
+            I32 res_id;
+            if (sp < 1 || !(op->op_private & OPpUSEINT)) return FALSE;
+            x = stk[sp - 1];
+            if (x.type == JT_SV) {
+                I32 u_snap = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                           cur_vals, stk, sp, -1);
+                if (u_snap < 0) return FALSE;
+                x.val_id = jit_ir_emit(fe->fn, bb_id, JIR_UNBOX_IV,
+                                       JT_I64, x.val_id, JIT_VAL_NONE);
+                if (x.val_id < 0) return FALSE;
+                fe->fn->insns[x.val_id].snap_id = u_snap;
+                x.type = JT_I64;
+            }
+            if (x.type != JT_I64) return FALSE;
+            res_id = jit_ir_emit(fe->fn, bb_id, JIR_BIT_NOT_I64, JT_I64,
+                                 x.val_id, JIT_VAL_NONE);
+            if (res_id < 0) return FALSE;
+            stk[sp - 1].val_id      = res_id;
+            stk[sp - 1].type        = JT_I64;
+            stk[sp - 1].is_pad_lval = FALSE;
+            stk[sp - 1].is_sv_lval  = FALSE;
+            stk[sp - 1].padix       = 0;
             op = op->op_next;
             break;
         }

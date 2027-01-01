@@ -8,6 +8,26 @@
 
 #include "jit_codegen_internal.h"
 
+static void
+cg_emit_deopt_if(JitCgCtx *cg, ir_ref cond, U16 snap_id)
+{
+    ir_ctx *ctx = cg->ctx;
+    ir_ref if_bad;
+    if (IR_IS_CONST_REF(cond)) {
+        if (!ctx->ir_base[cond].val.b) {
+            return;
+        }
+        /* Always true: keep a live non-const branch so subsequent insns in
+         * this block stay well-formed for ir_check() while always deopting. */
+        cond = ir_NE(cg->live_buf, ir_CONST_ADDR(NULL));
+    }
+    if_bad = ir_IF(cond);
+    ir_IF_TRUE_cold(if_bad);
+    jit_emit_deopt_call_idx(ctx, cg->thx_ref, cg->reg, snap_id,
+                            &cg->fn->snaps[snap_id], cg->live_buf, cg->val_map);
+    ir_IF_FALSE(if_bad);
+}
+
 void
 jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 I32 cur, const JitIns *ins)
@@ -179,6 +199,59 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             case JIR_NEG_I64_WRAP:
                 val_map[cur] = ir_NEG_I64(val_map[ins->op1]);
                 break;
+
+            case JIR_BIT_NOT_I64:
+                val_map[cur] = ir_XOR_I64(val_map[ins->op1], ir_CONST_I64(-1));
+                break;
+
+            case JIR_BIT_AND_I64:
+            case JIR_BIT_OR_I64:
+            case JIR_BIT_XOR_I64: {
+                ir_ref lv = val_map[ins->op1];
+                ir_ref rv = val_map[ins->op2];
+                if (ins->imm_u8 == 0) {
+                    cg_emit_deopt_if(cg, ir_LT(ir_OR_I64(lv, rv), ir_CONST_I64(0)),
+                                     (U16)ins->snap_id);
+                }
+                if (ins->op == JIR_BIT_AND_I64)     val_map[cur] = ir_AND_I64(lv, rv);
+                else if (ins->op == JIR_BIT_OR_I64) val_map[cur] = ir_OR_I64(lv, rv);
+                else                                val_map[cur] = ir_XOR_I64(lv, rv);
+                break;
+            }
+
+            case JIR_SHL_I64: {
+                ir_ref lv = val_map[ins->op1];
+                ir_ref rv = val_map[ins->op2];
+                if (ins->imm_u8) {
+                    cg_emit_deopt_if(cg, ir_UGE(rv, ir_CONST_I64(64)), (U16)ins->snap_id);
+                }
+                else {
+                    ir_ref hi_bits;
+                    cg_emit_deopt_if(cg, ir_OR_B(ir_LT(lv, ir_CONST_I64(0)),
+                                                 ir_UGE(rv, ir_CONST_I64(63))),
+                                     (U16)ins->snap_id);
+                    hi_bits = ir_SHR_I64(lv, ir_SUB_I64(ir_CONST_I64(63), rv));
+                    cg_emit_deopt_if(cg, ir_NE(hi_bits, ir_CONST_I64(0)), (U16)ins->snap_id);
+                }
+                val_map[cur] = ir_SHL_I64(lv, rv);
+                break;
+            }
+
+            case JIR_SHR_I64: {
+                ir_ref lv = val_map[ins->op1];
+                ir_ref rv = val_map[ins->op2];
+                if (ins->imm_u8) {
+                    cg_emit_deopt_if(cg, ir_UGE(rv, ir_CONST_I64(64)), (U16)ins->snap_id);
+                    val_map[cur] = ir_SAR_I64(lv, rv);
+                }
+                else {
+                    cg_emit_deopt_if(cg, ir_OR_B(ir_LT(lv, ir_CONST_I64(0)),
+                                                 ir_UGE(rv, ir_CONST_I64(64))),
+                                     (U16)ins->snap_id);
+                    val_map[cur] = ir_SHR_I64(lv, rv);
+                }
+                break;
+            }
 
             case JIR_MOD_PERL_I64: {
                 ir_ref a = val_map[ins->op1];
