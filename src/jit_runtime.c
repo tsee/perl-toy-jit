@@ -176,6 +176,7 @@ jit_region_free(pTHX_ JitRegion *reg, bool release_svs)
     free(reg->slots_buf);
     free(reg->call_guards);
     free(reg->cclass_specs);
+    free(reg->trans_specs);
     free(reg->pinned_svs);
     free(reg);
 }
@@ -448,8 +449,18 @@ jit_rpeep_cb(pTHX_ OP *o)
                          && (cur->op_next->op_private & OPpLVAL_INTRO)) {
                     jit_table_register_candidate(aTHX_ cur);
                 }
-                else if ((cur->op_type == OP_MULTIDEREF || cur->op_type == OP_AELEMFAST)
+                else if (cur->op_type == OP_MULTIDEREF
                          && cur->op_next && cur->op_next->op_type == OP_LEAVESUB) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
+                else if (cur->op_type == OP_AELEMFAST
+                         && PL_curpad && cGVOPx_gv(cur) == PL_defgv
+                         && cur->op_next
+                         && (cur->op_next->op_type == OP_LEAVESUB
+                             || cur->op_next->op_type == OP_TRANSR
+                             || cur->op_next->op_type == OP_UC
+                             || cur->op_next->op_type == OP_LC
+                             || cur->op_next->op_type == OP_CONST)) {
                     jit_table_register_candidate(aTHX_ cur);
                 }
                 else if (cur->op_type == OP_GV
@@ -2824,4 +2835,235 @@ jit_loop_return_sub_sv(pTHX_ SV *val)
         rpp_push_1(copy);
     }
     return retop;
+}
+
+bool
+jit_analyze_trans_op(pTHX_ const OP *op, JitTransSpec *spec)
+{
+    U8 priv;
+    const OPtrans_map *tbl;
+    U32 c;
+    PERL_UNUSED_CONTEXT;
+
+    if (!op || !spec || (op->op_type != OP_TRANS && op->op_type != OP_TRANSR)) {
+        return FALSE;
+    }
+    priv = op->op_private;
+    if ((priv & OPpTRANS_USE_SVOP)
+        || (priv & OPpTRANS_MASK) == OPpTRANS_CAN_FORCE_UTF8
+        || (priv & OPpTRANS_MASK) == OPpTRANS_GROWS) {
+        return FALSE;
+    }
+    tbl = (const OPtrans_map *)cPVOPx(op)->op_pv;
+    if (!tbl) {
+        return FALSE;
+    }
+
+    memset(spec, 0, sizeof(*spec));
+    for (c = 0; c < 256; c++) {
+        short ch = (c < tbl->size) ? tbl->map[c] : tbl->map[tbl->size];
+        if (ch < -3 || ch > 255) {
+            return FALSE;
+        }
+        spec->map[c]      = ch;
+        spec->fast_lut[c] = (ch >= 0) ? (U8)ch : (U8)c;
+    }
+
+    if (op->op_type == OP_TRANSR) {
+        spec->flags |= JIT_TRANS_IS_R;
+    }
+    if (priv & OPpTRANS_IDENTICAL) {
+        spec->flags |= JIT_TRANS_IDENTICAL;
+    }
+    if (priv & OPpTRANS_DELETE) {
+        spec->flags |= JIT_TRANS_DELETE;
+    }
+    if (priv & OPpTRANS_SQUASH) {
+        spec->flags |= JIT_TRANS_SQUASH;
+    }
+    if (!(priv & (OPpTRANS_DELETE | OPpTRANS_SQUASH))) {
+        spec->flags |= JIT_TRANS_SIMPLE_LUT;
+    }
+    if (op->op_type == OP_TRANS && (op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
+        spec->flags |= JIT_TRANS_WANT_COUNT;
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_trans_ascii(pTHX_ SV *sv, JitTransSpec *spec, IV *out_count)
+{
+    U8 flags;
+    const U8 *src;
+    STRLEN len;
+
+    if (!sv || !spec
+        || (SvFLAGS(sv) & JIT_SV_READ_PV_MASK) != JIT_SV_READ_PV_EXPECT) {
+        return FALSE;
+    }
+    flags = spec->flags;
+    len   = SvCUR(sv);
+
+    /* Case 1: Non-destructive copy into spec->out_sv (OP_TRANSR or sub-JIT lexical OP_TRANS) */
+    if (flags & JIT_TRANS_IS_R) {
+        SV *dst = spec->out_sv;
+        U8 *dp;
+        STRLEN i;
+        if (!dst) {
+            return FALSE;
+        }
+        src = (const U8 *)SvPVX_const(sv);
+        SvPOK_only(dst);
+        SvUTF8_off(dst);
+        dp = (U8 *)SvGROW(dst, len + 1);
+        if (flags & JIT_TRANS_SIMPLE_LUT) {
+            if (!out_count) {
+                const U8 *lut = spec->fast_lut;
+                for (i = 0; i < len; i++) {
+                    dp[i] = lut[src[i]];
+                }
+            }
+            else {
+                const short *map = spec->map;
+                STRLEN matches = 0;
+                for (i = 0; i < len; i++) {
+                    U8 c = src[i];
+                    short ch = map[c];
+                    if (ch >= 0) {
+                        dp[i] = (U8)ch;
+                        matches++;
+                    }
+                    else {
+                        dp[i] = c;
+                        if (ch == -3) {
+                            matches++;
+                        }
+                    }
+                }
+                *out_count = (IV)matches;
+            }
+            dp[len] = '\0';
+            SvCUR_set(dst, len);
+        }
+        else {
+            const short *map = spec->map;
+            bool squash = (flags & JIT_TRANS_SQUASH) ? TRUE : FALSE;
+            STRLEN w = 0, matches = 0;
+            int last_ch = -1;
+            for (i = 0; i < len; i++) {
+                U8 c = src[i];
+                short ch = map[c];
+                if (ch == -1) {
+                    dp[w++] = c;
+                    last_ch = -1;
+                }
+                else if (ch == -2) {
+                    matches++;
+                }
+                else {
+                    U8 outc = (ch == -3) ? c : (U8)ch;
+                    matches++;
+                    if (!squash || (int)outc != last_ch) {
+                        dp[w++] = outc;
+                        last_ch = (int)outc;
+                    }
+                }
+            }
+            dp[w] = '\0';
+            SvCUR_set(dst, w);
+            if (out_count) {
+                *out_count = (IV)matches;
+            }
+        }
+        return TRUE;
+    }
+
+    /* Case 2: Count-only OP_TRANS (OPpTRANS_IDENTICAL with no /d or /s) */
+    if ((flags & JIT_TRANS_IDENTICAL) && (flags & JIT_TRANS_SIMPLE_LUT)) {
+        if (out_count) {
+            const short *map = spec->map;
+            STRLEN i, matches = 0;
+            src = (const U8 *)SvPVX_const(sv);
+            for (i = 0; i < len; i++) {
+                if (map[src[i]] != -1) {
+                    matches++;
+                }
+            }
+            *out_count = (IV)matches;
+        }
+        return TRUE;
+    }
+
+    /* Case 3: In-place mutating OP_TRANS */
+    if (sv == &PL_sv_undef || SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)
+        || SvMAGICAL(sv) || SvTYPE(sv) > SVt_PVMG) {
+        return FALSE;
+    }
+    if (SvIsCOW(sv)) {
+        sv_force_normal_flags(sv, 0);
+    }
+    if (SvOOK(sv)) {
+        sv_backoff(sv);
+    }
+    SvPOK_only(sv);
+    SvUTF8_off(sv);
+
+    {
+        U8 *p = (U8 *)SvPVX(sv);
+        STRLEN i;
+        if (flags & JIT_TRANS_SIMPLE_LUT) {
+            if (!out_count) {
+                const U8 *lut = spec->fast_lut;
+                for (i = 0; i < len; i++) {
+                    p[i] = lut[p[i]];
+                }
+            }
+            else {
+                const short *map = spec->map;
+                STRLEN matches = 0;
+                for (i = 0; i < len; i++) {
+                    short ch = map[p[i]];
+                    if (ch >= 0) {
+                        p[i] = (U8)ch;
+                        matches++;
+                    }
+                    else if (ch == -3) {
+                        matches++;
+                    }
+                }
+                *out_count = (IV)matches;
+            }
+        }
+        else {
+            const short *map = spec->map;
+            bool squash = (flags & JIT_TRANS_SQUASH) ? TRUE : FALSE;
+            STRLEN w = 0, matches = 0;
+            int last_ch = -1;
+            for (i = 0; i < len; i++) {
+                U8 c = p[i];
+                short ch = map[c];
+                if (ch == -1) {
+                    p[w++] = c;
+                    last_ch = -1;
+                }
+                else if (ch == -2) {
+                    matches++;
+                }
+                else {
+                    U8 outc = (ch == -3) ? c : (U8)ch;
+                    matches++;
+                    if (!squash || (int)outc != last_ch) {
+                        p[w++] = outc;
+                        last_ch = (int)outc;
+                    }
+                }
+            }
+            p[w] = '\0';
+            SvCUR_set(sv, w);
+            if (out_count) {
+                *out_count = (IV)matches;
+            }
+        }
+    }
+    return TRUE;
 }

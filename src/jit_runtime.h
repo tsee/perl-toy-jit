@@ -8,6 +8,7 @@
 #define JIT_MAX_MID_DEOPTS   16
 #define JIT_MAX_CALL_GUARDS  8
 #define JIT_MAX_CCLASS_SPECS 16
+#define JIT_MAX_TRANS_SPECS  16
 
 #define JIT_CCLASS_ANCHORED_1 0x01
 #define JIT_CCLASS_NON_ASCII  0x02
@@ -22,6 +23,20 @@ typedef struct {
     REGEXP *expected_rx;
     REGEXP *priv_rx;
 } JitCclassSpec;
+
+#define JIT_TRANS_IS_R        0x01
+#define JIT_TRANS_IDENTICAL   0x02
+#define JIT_TRANS_DELETE      0x04
+#define JIT_TRANS_SQUASH      0x08
+#define JIT_TRANS_SIMPLE_LUT  0x10
+#define JIT_TRANS_WANT_COUNT  0x20
+
+typedef struct {
+    U8     flags;
+    U8     fast_lut[256];
+    short  map[256];
+    SV    *out_sv;
+} JitTransSpec;
 
 typedef struct JitRegion JitRegion;
 
@@ -130,6 +145,8 @@ struct JitRegion {
     U16            num_call_guards;
     JitCclassSpec *cclass_specs;
     U16            num_cclass_specs;
+    JitTransSpec  *trans_specs;
+    U16            num_trans_specs;
     SV           **pinned_svs;
     U16            num_pinned_svs;
     CV            *sub_cv;
@@ -266,6 +283,8 @@ void jit_unwind_tmps_above(pTHX_ SSize_t saved_ix, bool allow_destroy);
 bool jit_analyze_cclass_rx(pTHX_ REGEXP *rx, U64 *out_lo, U64 *out_hi, U8 *out_flags);
 bool jit_sv_match_cclass_record(pTHX_ JitCclassSpec *spec, SV *sv, IV match_pos);
 bool jit_sv_match_cclass_scan(pTHX_ SV *sv, JitCclassSpec *spec, IV *out_match);
+bool jit_analyze_trans_op(pTHX_ const OP *op, JitTransSpec *spec);
+bool jit_sv_trans_ascii(pTHX_ SV *sv, JitTransSpec *spec, IV *out_count);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
                           U32 type_mask, U8 nargs);

@@ -162,6 +162,9 @@ typedef enum {
     JIR_CURPM_PUSH,
     JIR_CURPM_POP,
 
+    /* M10 ASCII tr/// and s/// fast paths */
+    JIR_SV_TRANS,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,
@@ -300,6 +303,8 @@ typedef struct {
     bool          has_regex_match;
     U16           num_cclass_specs;
     JitCclassSpec cclass_specs[JIT_MAX_CCLASS_SPECS];
+    U16           num_trans_specs;
+    JitTransSpec  trans_specs[JIT_MAX_TRANS_SPECS];
     U16           num_ret_sites;
     JitRetSite    ret_sites[JIT_MAX_RET_SITES];
 } JitFunc;

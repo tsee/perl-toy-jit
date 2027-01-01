@@ -1280,6 +1280,60 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         }
     }
 
+    case OP_TRANS:
+    case OP_TRANSR: {
+        U8 want = (op->op_flags & OPf_WANT);
+        bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+        bool is_r = (op->op_type == OP_TRANSR) ? TRUE : FALSE;
+        bool is_mut;
+        JitTransSpec spec;
+        if (op->op_flags & OPf_MOD) {
+            return FALSE;
+        }
+        if (is_r) {
+            if (want != OPf_WANT_SCALAR) {
+                return FALSE;
+            }
+        }
+        else if (want != OPf_WANT_VOID && want != OPf_WANT_SCALAR) {
+            return FALSE;
+        }
+        if (!jit_analyze_trans_op(aTHX_ op, &spec)) {
+            return FALSE;
+        }
+        is_mut = (!is_r && (!(spec.flags & JIT_TRANS_IDENTICAL)
+                            || !(spec.flags & JIT_TRANS_SIMPLE_LUT))) ? TRUE : FALSE;
+        if (!is_stacked) {
+            if (op->op_targ == 0) {
+                if (!fe->fn->iter_is_defgv
+                    || fe->fn->kind == JIT_LOOP_PATTERN_A) {
+                    return FALSE;
+                }
+            }
+            else {
+                I32 v = fe_find_or_add_var(fe, op->op_targ,
+                                           is_mut ? (JIT_VAR_READ | JIT_VAR_WRITTEN) : JIT_VAR_READ);
+                if (v < 0) {
+                    return FALSE;
+                }
+                if (fe->fn->vars[v].flags & JIT_VAR_LOOP_ITER) {
+                    if (fe->fn->kind == JIT_LOOP_PATTERN_A) {
+                        return FALSE;
+                    }
+                }
+                else if (!(fe->fn->vars[v].flags & JIT_VAR_LOOP_LOCAL)) {
+                    if (fe->fn->vars[v].entry_type != JT_VOID
+                        && fe->fn->vars[v].entry_type != JT_SV) {
+                        return FALSE;
+                    }
+                    fe->fn->vars[v].entry_type = JT_SV;
+                    fe->fn->vars[v].loop_type  = JT_SV;
+                }
+            }
+        }
+        return TRUE;
+    }
+
     case OP_LT:
     case OP_LE:
     case OP_GT:
@@ -2346,6 +2400,28 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                     tstk[tsp] = JT_BOOL;
                     lval_pad[tsp] = 0;
                     tsp++;
+                }
+                break;
+            }
+
+            case OP_TRANS:
+            case OP_TRANSR: {
+                if ((op->op_flags & OPf_STACKED) && tsp >= 1) {
+                    tsp--;
+                }
+                if (t == OP_TRANSR) {
+                    if (tsp < JIT_MAX_STACK_LIVE) {
+                        tstk[tsp] = JT_SV;
+                        lval_pad[tsp] = 0;
+                        tsp++;
+                    }
+                }
+                else if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) {
+                    if (tsp < JIT_MAX_STACK_LIVE) {
+                        tstk[tsp] = JT_I64;
+                        lval_pad[tsp] = 0;
+                        tsp++;
+                    }
                 }
                 break;
             }

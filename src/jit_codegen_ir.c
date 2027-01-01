@@ -517,6 +517,7 @@ jit_cg_free_region(pTHX_ JitRegion *reg)
     free(reg->slots_buf);
     free(reg->call_guards);
     free(reg->cclass_specs);
+    free(reg->trans_specs);
     free(reg->pinned_svs);
     free(reg);
 }
@@ -817,15 +818,33 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
     }
 
-    /* Pin ext_svs (P0-3/P0-6) and allocate dedicated scratch SVs for inlined substr (P0-5). */
+    if (fn.num_trans_specs > 0) {
+        reg->trans_specs = (JitTransSpec *)calloc(fn.num_trans_specs, sizeof(JitTransSpec));
+        if (!reg->trans_specs) {
+            jit_cg_free_region(aTHX_ reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        memcpy(reg->trans_specs, fn.trans_specs,
+               (size_t)fn.num_trans_specs * sizeof(JitTransSpec));
+        reg->num_trans_specs = fn.num_trans_specs;
+    }
+
+    /* Pin ext_svs (P0-3/P0-6) and allocate dedicated scratch SVs for inlined substr / tr///r. */
     {
         U32 n_pin = 0;
         U32 iu;
+        U16 ti;
         for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
             if (fn.vars[v_idx].ext_sv) n_pin++;
         }
         for (iu = 0; iu < fn.num_insns; iu++) {
             if (fn.insns[iu].op == JIR_SV_SUBSTR && fn.insns[iu].imm_u8 == 1) {
+                n_pin++;
+            }
+        }
+        for (ti = 0; ti < reg->num_trans_specs; ti++) {
+            if (reg->trans_specs[ti].flags & JIT_TRANS_IS_R) {
                 n_pin++;
             }
         }
@@ -848,6 +867,13 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     SV *scratch = newSV(0);
                     reg->pinned_svs[pi++] = scratch;
                     fn.insns[iu].imm_ptr  = (void *)scratch;
+                }
+            }
+            for (ti = 0; ti < reg->num_trans_specs; ti++) {
+                if (reg->trans_specs[ti].flags & JIT_TRANS_IS_R) {
+                    SV *scratch = newSVpvn("", 0);
+                    reg->pinned_svs[pi++]        = scratch;
+                    reg->trans_specs[ti].out_sv  = scratch;
                 }
             }
             reg->num_pinned_svs = pi;
@@ -1091,6 +1117,14 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 || op == JIR_HV_STORE_CONST_SV || op == JIR_HV_STORE_DYN_SV
                 || op == JIR_HV_DELETE_CONST || op == JIR_HV_DELETE_DYN) {
                 fn_has_mem_store = TRUE;
+            }
+            if (op == JIR_SV_TRANS) {
+                U8 tf = fn.trans_specs[fn.insns[iu].imm_u32].flags;
+                if (!(tf & JIT_TRANS_IS_R)
+                    && (!(tf & JIT_TRANS_IDENTICAL) || !(tf & JIT_TRANS_SIMPLE_LUT))) {
+                    fn_has_mem_store = TRUE;
+                    fn_use_rc_guard  = TRUE;
+                }
             }
             if ((op >= JIR_SV_STORE_IV && op <= JIR_HV_STORE_DYN_NV)
                 || (op == JIR_SV_MULTICONCAT && !fn.mc_sites[fn.insns[iu].imm_u32].is_padtmp)
@@ -3231,6 +3265,34 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                                         &fn.snaps[ins->snap_id], live_buf, val_map);
                 ir_IF_FALSE(if_fail);
                 val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                break;
+            }
+
+            case JIR_SV_TRANS: {
+                JitTransSpec *spec = &reg->trans_specs[ins->imm_u32];
+                bool want_cnt = (spec->flags & JIT_TRANS_WANT_COUNT) ? TRUE : FALSE;
+                ir_ref cnt_ptr = want_cnt ? scratch_iv_slot : ir_CONST_ADDR(NULL);
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_trans_ascii),
+                               thx_ref, val_map[ins->op1],
+                               ir_CONST_ADDR(spec), cnt_ptr);
+#else
+                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_trans_ascii),
+                               val_map[ins->op1],
+                               ir_CONST_ADDR(spec), cnt_ptr);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &fn.snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                if (spec->flags & JIT_TRANS_IS_R) {
+                    val_map[cur] = ir_CONST_ADDR(spec->out_sv);
+                }
+                else if (want_cnt) {
+                    val_map[cur] = ir_LOAD_I64(scratch_iv_slot);
+                }
                 break;
             }
 

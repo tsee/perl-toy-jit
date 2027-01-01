@@ -1059,6 +1059,77 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             break;
         }
 
+        case OP_TRANS:
+        case OP_TRANSR: {
+            bool is_r       = (t == OP_TRANSR) ? TRUE : FALSE;
+            bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
+            bool is_mut;
+            JitTransSpec spec;
+            I32 snap_id, target_val, res_id;
+            U16 spec_idx;
+            JitType res_type;
+
+            if (fe->fn->num_trans_specs >= JIT_MAX_TRANS_SPECS
+                || !jit_analyze_trans_op(aTHX_ op, &spec)) {
+                return FALSE;
+            }
+            is_mut = (!is_r && (!(spec.flags & JIT_TRANS_IDENTICAL)
+                                || !(spec.flags & JIT_TRANS_SIMPLE_LUT))) ? TRUE : FALSE;
+            if (is_mut && mark_sp > 0) {
+                return FALSE;
+            }
+
+            snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                    cur_vals, stk, sp, -1);
+            if (snap_id < 0) return FALSE;
+
+            if (is_stacked) {
+                if (sp < 1 || stk[sp - 1].type != JT_SV) {
+                    return FALSE;
+                }
+                target_val = stk[--sp].val_id;
+            }
+            else if (op->op_targ == 0) {
+                if (!fe->fn->iter_is_defgv || fe->iter_elem_var < 0
+                    || cur_vals[fe->iter_elem_var] < 0
+                    || fe->fn->insns[cur_vals[fe->iter_elem_var]].type != JT_SV) {
+                    return FALSE;
+                }
+                target_val = cur_vals[fe->iter_elem_var];
+            }
+            else {
+                I32 v_idx = fe_find_var(fe, op->op_targ);
+                if (v_idx < 0 || cur_vals[v_idx] < 0
+                    || fe->fn->insns[cur_vals[v_idx]].type != JT_SV) {
+                    return FALSE;
+                }
+                target_val = cur_vals[v_idx];
+            }
+
+            spec_idx = fe->fn->num_trans_specs++;
+            fe->fn->trans_specs[spec_idx] = spec;
+
+            res_type = is_r ? JT_SV
+                            : ((spec.flags & JIT_TRANS_WANT_COUNT) ? JT_I64 : JT_VOID);
+            res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_TRANS, res_type,
+                                 target_val, JIT_VAL_NONE);
+            if (res_id < 0) return FALSE;
+            fe->fn->insns[res_id].imm_u32 = spec_idx;
+            fe->fn->insns[res_id].snap_id = snap_id;
+
+            if (res_type != JT_VOID) {
+                if (sp >= JIT_MAX_STACK_LIVE) return FALSE;
+                stk[sp].val_id      = res_id;
+                stk[sp].type        = res_type;
+                stk[sp].is_pad_lval = FALSE;
+                stk[sp].is_sv_lval  = FALSE;
+                stk[sp].padix       = 0;
+                sp++;
+            }
+            op = op->op_next;
+            break;
+        }
+
         case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_EQ: case OP_NE:
         case OP_I_LT: case OP_I_LE: case OP_I_GT: case OP_I_GE: case OP_I_EQ: case OP_I_NE: {
             OpStackEntry lhs, rhs;

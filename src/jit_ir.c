@@ -791,6 +791,13 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_SV_TRANS:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 >= fn->num_trans_specs
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_CURPM_PUSH:
             case JIR_CURPM_POP:
                 if (ins->imm_u8 >= 8) {
@@ -933,6 +940,7 @@ jit_ir_op_name(JitIrOp op)
     case JIR_AV_SHIFT:           return "av_shift";
     case JIR_SV_SET_UNDEF:       return "sv_set_undef";
     case JIR_SV_MATCH_CCLASS:    return "sv_match_cclass";
+    case JIR_SV_TRANS:           return "sv_trans";
     case JIR_CURPM_PUSH:         return "curpm_push";
     case JIR_CURPM_POP:          return "curpm_pop";
     case JIR_JMP:             return "jmp";
@@ -1025,6 +1033,13 @@ jit_ir_gvn(JitFunc *fn)
             || op == JIR_SV_APPEND_SV || op == JIR_SV_MULTICONCAT
             || op == JIR_SV_SET_UNDEF) {
             has_sv_mut = TRUE;
+        }
+        else if (op == JIR_SV_TRANS) {
+            U8 tf = fn->trans_specs[fn->insns[u].imm_u32].flags;
+            if (!(tf & JIT_TRANS_IS_R)
+                && (!(tf & JIT_TRANS_IDENTICAL) || !(tf & JIT_TRANS_SIMPLE_LUT))) {
+                has_sv_mut = TRUE;
+            }
         }
         else if (op == JIR_AV_STORE_IV || op == JIR_AV_STORE_NV || op == JIR_AV_STORE_SV) {
             has_av_mut = TRUE;
