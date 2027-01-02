@@ -21,5 +21,10 @@ int32_t       jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
                                       const JitPerlCallRuntime *rt,
                                       int32_t out_slot, int32_t sret_slot,
                                       bool is_tail, bool save_sf);
+int32_t       jit_emit_slot_fast(struct _ir_ctx *ctx, int32_t thx_ref,
+                                 const JitPerlCallRuntime *rt,
+                                 int32_t out_slot, int32_t sret_slot,
+                                 int32_t pc_val_buf, int32_t mut_iter_slot,
+                                 bool is_tail, bool save_sf);
 
 #endif /* PERL_JIT_CODEGEN_IR_H */

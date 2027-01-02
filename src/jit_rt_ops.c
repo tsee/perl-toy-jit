@@ -281,6 +281,9 @@ jit_sv_setiv_safe(pTHX_ SV *sv, IV val)
         SvIV_set(sv, val);
     }
     else {
+        if (SvPADMY(sv) && !SvPADTMP(sv)) {
+            SvPADSTALE_off(sv);
+        }
         sv_setiv(sv, val);
     }
 }
@@ -292,6 +295,9 @@ jit_sv_setnv_safe(pTHX_ SV *sv, NV val)
         SvNV_set(sv, val);
     }
     else {
+        if (SvPADMY(sv) && !SvPADTMP(sv)) {
+            SvPADSTALE_off(sv);
+        }
         sv_setnv(sv, val);
     }
 }
@@ -422,6 +428,14 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
         SvPADSTALE_off(dst);
     }
     if (dst != src) {
+        if (SvTYPE(dst) == SVt_IV
+            && !(SvFLAGS(dst) & (SVf_OK | SVf_FAKE))
+            && (SvFLAGS(src) & (SVf_ROK | SVprv_WEAKREF | SVs_GMG)) == SVf_ROK
+            && SvRV(src) != NULL) {
+            SvRV_set(dst, SvREFCNT_inc_simple_NN(SvRV(src)));
+            SvROK_on(dst);
+            return TRUE;
+        }
         if (SvTYPE(dst) >= SVt_PV
             && !(SvFLAGS(dst) & (SVf_IsCOW | SVf_FAKE | SVf_OOK))
             && (SvFLAGS(src) & (SVf_POK | SVf_IOK | SVf_NOK | SVp_IOK | SVp_NOK | SVf_ROK | SVf_UTF8)) == SVf_POK
@@ -447,6 +461,58 @@ jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src)
         sv_setsv_nomg(dst, src);
     }
     return TRUE;
+}
+
+bool
+jit_sv_store_ret_arg_safe(pTHX_ SV *dst, const JitStatefulRet *ret, U8 idx)
+{
+    U8 type;
+    if (!ret || idx >= ret->argc || idx >= JIT_STATEFUL_MAX_ARGS) {
+        return jit_sv_set_undef_safe(aTHX_ dst);
+    }
+    type = ret->arg_types[idx];
+    if (type == 4) { /* JT_SV */
+        return jit_sv_store_sv_safe(aTHX_ dst, ret->args[idx].sv ? ret->args[idx].sv : &PL_sv_undef);
+    }
+    if (type == 1) { /* JT_I64 */
+        return jit_sv_store_iv_safe(aTHX_ dst, ret->args[idx].iv);
+    }
+    if (type == 2) { /* JT_F64 */
+        return jit_sv_store_nv_safe(aTHX_ dst, ret->args[idx].nv);
+    }
+    if (type == 3) { /* JT_BOOL */
+        return jit_sv_store_sv_safe(aTHX_ dst, ret->args[idx].iv ? &PL_sv_yes : &PL_sv_no);
+    }
+    return jit_sv_set_undef_safe(aTHX_ dst);
+}
+
+SV *
+jit_stateful_arg_to_sv(pTHX_ const JitStatefulRet *ret, U8 idx)
+{
+    U8 at;
+    if (!ret || idx >= ret->argc || idx >= JIT_STATEFUL_MAX_ARGS) {
+        return &PL_sv_undef;
+    }
+    at = ret->arg_types[idx];
+    if (at == 4) { /* JT_SV */
+        return ret->args[idx].sv ? ret->args[idx].sv : &PL_sv_undef;
+    }
+    if (at == 1) { /* JT_I64 */
+        return sv_2mortal(newSViv(ret->args[idx].iv));
+    }
+    if (at == 2) { /* JT_F64 */
+        return sv_2mortal(newSVnv(ret->args[idx].nv));
+    }
+    if (at == 3) { /* JT_BOOL */
+        return ret->args[idx].iv ? &PL_sv_yes : &PL_sv_no;
+    }
+    return &PL_sv_undef;
+}
+
+SV *
+jit_sv_newmortal_iv(pTHX_ IV val)
+{
+    return sv_2mortal(newSViv(val));
 }
 
 bool

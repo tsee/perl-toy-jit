@@ -591,6 +591,17 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
                         int32_t out_slot, int32_t sret_slot,
                         bool is_tail, bool save_sf)
 {
+    return jit_emit_slot_fast(ctx, thx_ref, rt, out_slot, sret_slot,
+                              IR_UNUSED, IR_UNUSED, is_tail, save_sf);
+}
+
+int32_t
+jit_emit_slot_fast(struct _ir_ctx *ctx, int32_t thx_ref,
+                   const JitPerlCallRuntime *rt,
+                   int32_t out_slot, int32_t sret_slot,
+                   int32_t pc_val_buf, int32_t mut_iter_slot,
+                   bool is_tail, bool save_sf)
+{
     JitSubSlot *slot = rt ? rt->sub_slot : NULL;
     SV *dsv = rt ? rt->dispatch_sv : NULL;
     ir_ref slow_ends[16];
@@ -600,7 +611,8 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
     int n_done = 0;
     ir_ref slot_ref, cv_ref, reg_ref, kind_u8, bad_env;
 
-    if (!slot || !dsv || !isGV_with_GP(dsv)) {
+    if (!slot || !dsv || !isGV_with_GP(dsv) || rt->is_method
+        || rt->argc > JIT_STATEFUL_MAX_ARGS) {
         if (is_tail) {
 #ifdef MULTIPLICITY
             return ir_CALL_3(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail),
@@ -608,6 +620,18 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
 #else
             return ir_CALL_2(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail),
                              ir_CONST_ADDR(rt), out_slot);
+#endif
+        }
+        if (rt && rt->argc > 0) {
+            ir_ref out_arg = (out_slot != IR_UNUSED) ? out_slot : ir_CONST_ADDR(NULL);
+            ir_ref mi_arg  = (mut_iter_slot != IR_UNUSED) ? mut_iter_slot : ir_CONST_ADDR(NULL);
+            ir_ref vb_arg  = (pc_val_buf != IR_UNUSED) ? pc_val_buf : ir_CONST_ADDR(NULL);
+#ifdef MULTIPLICITY
+            return ir_CALL_5(IR_I32, ir_CONST_ADDR(jit_perl_call),
+                             thx_ref, ir_CONST_ADDR(rt), vb_arg, out_arg, mi_arg);
+#else
+            return ir_CALL_4(IR_I32, ir_CONST_ADDR(jit_perl_call),
+                             ir_CONST_ADDR(rt), vb_arg, out_arg, mi_arg);
 #endif
         }
         {
@@ -734,15 +758,41 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
             }
 
             if (is_tail) {
+                ir_STORE(ir_ADD_OFFSET(out_slot, (intptr_t)offsetof(JitStatefulRet, argc)),
+                         ir_CONST_U8(0));
                 ret_arg = out_slot;
             }
             else {
+                U8 ai;
                 ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, sv)),
                          ir_CONST_ADDR(NULL));
                 ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, push_av)),
                          ir_CONST_ADDR(NULL));
                 ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, want)),
                          ir_CONST_U8(rt->want_val));
+                ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitStatefulRet, argc)),
+                         ir_CONST_U8(rt->argc));
+                for (ai = 0; ai < rt->argc; ai++) {
+                    ir_ref at_addr = ir_ADD_OFFSET(sret_slot,
+                        (intptr_t)(offsetof(JitStatefulRet, arg_types) + ai));
+                    ir_ref av_addr = ir_ADD_OFFSET(sret_slot,
+                        (intptr_t)(offsetof(JitStatefulRet, args) + ai * sizeof(JitValue)));
+                    if (rt->arg_padix[ai] != 0) {
+                        ir_ref cpad = ir_LOAD_A(JIT_PL_ADDR(thx_ref, curpad));
+                        ir_ref psv  = ir_LOAD_A(ir_ADD_OFFSET(cpad,
+                                        (intptr_t)(rt->arg_padix[ai] * sizeof(SV *))));
+                        ir_ref safe = ir_COND(IR_ADDR, ir_NE(psv, ir_CONST_ADDR(NULL)),
+                                              psv, JIT_PL_ADDR(thx_ref, sv_undef));
+                        ir_STORE(at_addr, ir_CONST_U8(4)); /* JT_SV */
+                        ir_STORE(av_addr, safe);
+                    }
+                    else {
+                        ir_ref raw = ir_LOAD_I64(ir_ADD_OFFSET(pc_val_buf,
+                                         (intptr_t)(ai * sizeof(JitValue))));
+                        ir_STORE(at_addr, ir_CONST_U8(rt->arg_types[ai]));
+                        ir_STORE(av_addr, raw);
+                    }
+                }
                 ret_arg = sret_slot;
             }
 
@@ -797,7 +847,7 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
         }
 
         ir_IF_FALSE(if_ssub);
-        if (!is_tail && rt->want_val == 0) {
+        if (!is_tail && rt->want_val == 0 && rt->argc == 0) {
             ir_ref if_lw = ir_IF(ir_EQ(kind_u8, ir_CONST_U8(JIT_SLOT_LOOP_WRAPPER)));
             ir_IF_FALSE_cold(if_lw);
             slow_ends[n_slow++] = ir_END();
@@ -956,6 +1006,18 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
         ca[na++] = ir_CONST_ADDR(rt);
         ca[na++] = out_slot;
         done_vals[n_done] = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_call_slot_0arg_tail), na, ca);
+    }
+    else if (rt->argc > 0) {
+        ir_ref ca[5];
+        U32 na = 0;
+#ifdef MULTIPLICITY
+        ca[na++] = thx_ref;
+#endif
+        ca[na++] = ir_CONST_ADDR(rt);
+        ca[na++] = (pc_val_buf != IR_UNUSED) ? pc_val_buf : ir_CONST_ADDR(NULL);
+        ca[na++] = (rt->want_val == 1 && out_slot != IR_UNUSED) ? out_slot : ir_CONST_ADDR(NULL);
+        ca[na++] = (mut_iter_slot != IR_UNUSED) ? mut_iter_slot : ir_CONST_ADDR(NULL);
+        done_vals[n_done] = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_perl_call), na, ca);
     }
     else {
         ir_ref ca[3];

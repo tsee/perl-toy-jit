@@ -2537,13 +2537,15 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                     }
                 }
 
-                /* 3. Call Perl via jit_perl_call with JMPENV guard. */
+                /* 3. Call Perl via jit_emit_slot_fast (0..4 arg direct) or jit_perl_call. */
                 out_p = (ps->want_val == 2) ? val_map[ins->op1]
                       : ((ps->want_val == 1) ? scratch_sv_slot : ir_CONST_ADDR(NULL));
-                if (ps->argc == 0 && !ps->is_method && ps->want_val != 2 && rt->sub_slot) {
-                    jmp_ret = jit_emit_slot_0arg_fast(ctx, thx_ref, rt,
-                                                      (ps->want_val == 1) ? scratch_sv_slot : IR_UNUSED,
-                                                      cg->sret_slot, FALSE, TRUE);
+                if (!ps->is_method && ps->argc <= JIT_STATEFUL_MAX_ARGS
+                    && ps->iter_arg_mask == 0 && ps->want_val != 2 && rt->sub_slot) {
+                    jmp_ret = jit_emit_slot_fast(ctx, thx_ref, rt,
+                                                 (ps->want_val == 1) ? scratch_sv_slot : IR_UNUSED,
+                                                 cg->sret_slot, pc_val_buf, mut_iter_slot,
+                                                 FALSE, TRUE);
                 }
                 else {
 #ifdef MULTIPLICITY

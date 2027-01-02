@@ -78,6 +78,9 @@ typedef struct {
     SV         *dispatch_sv;
     COP        *call_cop;
     JitSubSlot *sub_slot;
+    HV         *cached_stash;     /* M17: monomorphic method stash cache (pinned) */
+    U32         cached_pkg_gen;   /* M17: expected HvMROMETA(cached_stash)->pkg_gen */
+    U32         cached_cache_gen; /* M17: expected HvMROMETA(cached_stash)->cache_gen */
     U32         site_sub_gen;
     U8          is_method;
     U8          want_val;
@@ -97,10 +100,21 @@ typedef struct {
     HV  *bless_stash;
 } JitAnonRuntime;
 
+typedef union {
+    IV  iv;
+    NV  nv;
+    SV *sv;
+} JitValue;
+
+#define JIT_STATEFUL_MAX_ARGS 4
+
 typedef struct {
-    SV *sv;      /* offset 0: 1-SV return value when rc == 1 */
-    AV *push_av; /* non-NULL iff caller is list-push (want == 2) */
-    U8  want;    /* 0 = G_VOID, 1 = G_SCALAR, 2 = G_LIST (into push_av) */
+    SV       *sv;                              /* offset 0: 1-SV return value when rc == 1 */
+    AV       *push_av;                         /* non-NULL iff caller is list-push (want == 2) */
+    U8        want;                            /* 0 = G_VOID, 1 = G_SCALAR, 2 = G_LIST (into push_av) */
+    U8        argc;                            /* 0..JIT_STATEFUL_MAX_ARGS */
+    U8        arg_types[JIT_STATEFUL_MAX_ARGS];/* JT_I64=1, JT_F64=2, JT_BOOL=3, JT_SV=4 */
+    JitValue  args[JIT_STATEFUL_MAX_ARGS];
 } JitStatefulRet;
 
 typedef I32 (*JitStatefulSubFn)(pTHX_ JitStatefulRet *ret);
@@ -121,8 +135,10 @@ typedef struct JitStatefulFrame {
     U8                       has_ret;
     U8                       pushed_sub_cx;
     U8                       want;
+    U8                       prologue_shifted;
     U16                      num_locals;
     const PADOFFSET         *local_padix;
+    const JitStatefulRet    *call_ret;
     SV                      *ret_sv;
 } JitStatefulFrame;
 
@@ -152,6 +168,7 @@ typedef struct {
     const PADOFFSET *locals;
     U16              num_locals;
     U8               bdepth;
+    U8               prologue_shifted;
     JitRegion       *cached_reg;
 } JitStatefulLoopSite;
 
@@ -183,12 +200,6 @@ typedef enum {
     JIT_DEOPT_TYPE_GUARD  = 2,
     JIT_DEOPT_COLD_BRANCH = 3
 } JitDeoptReason;
-
-typedef union {
-    IV  iv;
-    NV  nv;
-    SV *sv;
-} JitValue;
 
 typedef enum {
     DEOPT_DEST_PAD_IV = 0,
@@ -292,6 +303,7 @@ struct JitRegion {
     U8             loop_sub_eligible;
     U8             has_perl_calls;
     U8             no_direct_croak;
+    U8             ssub_no_arg_alias;
     U16                  num_stateful_locals;
     PADOFFSET           *stateful_locals;
     JitStatefulLoopSite *stateful_loop_sites;
@@ -471,13 +483,20 @@ void       jit_sub_slot_publish(pTHX_ OP *first_op, JitRegion *reg, U8 kind,
 JitRegion *jit_runtime_lookup_op_region(pTHX_ OP *entry_op);
 I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   PAD *saved_comppad, SV **saved_curpad,
-                                  I32 saved_depth, U8 bdepth,
+                                  I32 saved_depth, U8 bdepth, U8 prologue_shifted,
                                   const PADOFFSET *locals, U16 num_locals,
                                   const JitValue *stk_vals, const U8 *stk_types, U8 n_stk,
                                   const U8 *mark_offs, U8 n_marks,
                                   JitStatefulRet *ret);
 I32        jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv);
 I32        jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret);
+I32        jit_call_slot_narg(pTHX_ JitPerlCallRuntime *site,
+                              const JitStatefulRet *call_args, SV **out_sv);
+I32        jit_call_slot_narg_tail(pTHX_ JitPerlCallRuntime *site,
+                                   JitStatefulRet *ret);
+bool       jit_sv_store_ret_arg_safe(pTHX_ SV *dst, const JitStatefulRet *ret, U8 idx);
+SV        *jit_stateful_arg_to_sv(pTHX_ const JitStatefulRet *ret, U8 idx);
+SV        *jit_sv_newmortal_iv(pTHX_ IV val);
 I32        jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
                                              CV *cv, OP *next_op,
                                              PAD *saved_comppad, SV **saved_curpad,
