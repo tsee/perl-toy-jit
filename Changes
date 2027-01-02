@@ -323,5 +323,11 @@ Revision history for Perl::JIT
         jit_deopt_materialize() before pushing inner CXt_BLOCK frames so
         exiting an inner if/elsif block after mid-deopt does not wipe out
         depth-0 loop-body `my` locals (found by YAML::PP::Render).
+      - Reuse OP_POS/OP_JOIN/OP_SPRINTF PADTMPs, pinned numeric box SVs, and
+        pinned JIR_RX_CAPTURE scratch SVs to eliminate per-token mortal churn,
+        inline PL_tmps_ix loads at loop entry, keep need_ro_cache active across
+        JIR_SV_MATCH_GENERAL/JIR_SV_POS_SET, and drop spurious JIT_EFF_MAY_CROAK
+        so JSON::PP::white() retains JIT_SLOT_LOOP_WRAPPER (d_json_pp_decode
+        8.29x, d_lexer_tokenizer 1.05x).
       - Add t/36-m21-regex-loops-and-builtins.t (54 tests) and Tier D
         benchmark bench/macro/d_lexer_tokenizer.pl.

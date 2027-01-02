@@ -827,6 +827,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 pid = jit_ir_emit(fe->fn, bb_id, JIR_SV_POS_GET, JT_SV,
                                   stk[sp - 1].val_id, JIT_VAL_NONE);
                 if (pid < 0) return FALSE;
+                fe->fn->insns[pid].imm_u32 = (U32)op->op_targ;
                 fe->fn->insns[pid].snap_id = snap_id;
                 stk[sp - 1].val_id      = pid;
                 stk[sp - 1].type        = JT_SV;
@@ -2751,7 +2752,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             memset(as, 0, sizeof(*as));
             as->is_hash = (t == OP_ANONHASH) ? 1
                         : ((t == OP_JOIN) ? 2 : ((t == OP_SPRINTF) ? 3 : 0));
-            as->nitems  = (U8)nitems;
+            as->nitems     = (U8)nitems;
+            as->targ_padix = (t == OP_JOIN || t == OP_SPRINTF) ? op->op_targ : 0;
             for (k = 0; k < nitems; k++) {
                 OpStackEntry e = stk[mf.stk_base + k];
                 if (t == OP_JOIN && k > 0 && e.type == JT_AV) {

@@ -1407,51 +1407,60 @@ jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
         }
 
         saved_op = PL_op;
-        if (is_stacked) {
-            rpp_extend(regcomp_op ? 2 : 1);
-            rpp_push_1(target);
-        }
-        if (regcomp_op) {
-            rpp_extend(1);
-            rpp_push_1(re_sv);
-            PL_op = regcomp_op;
-            PL_op = PL_op->op_ppaddr(aTHX);
-            if (UNLIKELY(PL_op != (OP *)pm)) {
-                if (is_stacked) {
-                    rpp_popfree_1();
-                }
-                if (swap_slot) {
-                    *swap_slot = saved_slot_sv;
-                }
-                PL_op = saved_op;
-                return FALSE;
+        {
+            SSize_t old_tmps = PL_tmps_ix;
+            if (is_stacked) {
+                rpp_extend(regcomp_op ? 2 : 1);
+                rpp_push_1(target);
             }
-        }
-        else {
-            PL_op = (OP *)pm;
-        }
+            if (regcomp_op) {
+                rpp_extend(1);
+                rpp_push_1(re_sv);
+                PL_op = regcomp_op;
+                PL_op = PL_op->op_ppaddr(aTHX);
+                if (UNLIKELY(PL_op != (OP *)pm)) {
+                    if (is_stacked) {
+                        rpp_popfree_1();
+                    }
+                    if (swap_slot) {
+                        *swap_slot = saved_slot_sv;
+                    }
+                    PL_op = saved_op;
+                    if (UNLIKELY(PL_tmps_ix > old_tmps)) {
+                        jit_unwind_tmps_above(aTHX_ old_tmps, FALSE);
+                    }
+                    return FALSE;
+                }
+            }
+            else {
+                PL_op = (OP *)pm;
+            }
 
-        (void)PL_op->op_ppaddr(aTHX);
-        if (swap_slot) {
-            *swap_slot = saved_slot_sv;
-        }
-        if (want == OPf_WANT_SCALAR) {
-            SV *res = *PL_stack_sp;
-            if (out_matched) {
-                *out_matched = (res && SvTRUE_NN(res)) ? 1 : 0;
+            (void)PL_op->op_ppaddr(aTHX);
+            if (swap_slot) {
+                *swap_slot = saved_slot_sv;
             }
-            rpp_popfree_1();
+            if (want == OPf_WANT_SCALAR) {
+                SV *res = *PL_stack_sp;
+                if (out_matched) {
+                    *out_matched = (res && SvTRUE_NN(res)) ? 1 : 0;
+                }
+                rpp_popfree_1();
+            }
+            else if (out_matched) {
+                *out_matched = 0;
+            }
+            PL_op = saved_op;
+            if (UNLIKELY(PL_tmps_ix > old_tmps)) {
+                jit_unwind_tmps_above(aTHX_ old_tmps, FALSE);
+            }
         }
-        else if (out_matched) {
-            *out_matched = 0;
-        }
-        PL_op = saved_op;
     }
     return TRUE;
 }
 
 bool
-jit_sv_pos_get(pTHX_ SV *sv, SV **out_sv)
+jit_sv_pos_get(pTHX_ SV *sv, SV *targ, SV **out_sv)
 {
     MAGIC *mg;
     SSize_t off;
@@ -1467,7 +1476,13 @@ jit_sv_pos_get(pTHX_ SV *sv, SV **out_sv)
     if (SvUTF8(sv) && (mg->mg_flags & MGf_BYTES)) {
         off = (SSize_t)sv_pos_b2u_flags(sv, (STRLEN)off, 0);
     }
-    *out_sv = sv_2mortal(newSViv((IV)off));
+    if (LIKELY(targ != NULL && !SvREADONLY(targ) && !SvMAGICAL(targ))) {
+        sv_setiv(targ, (IV)off);
+        *out_sv = targ;
+    }
+    else {
+        *out_sv = sv_2mortal(newSViv((IV)off));
+    }
     return TRUE;
 }
 
@@ -1553,7 +1568,7 @@ jit_sv_pos_set(pTHX_ SV *target, SV *val_sv, IV val_iv, bool is_iv)
 }
 
 SV *
-jit_rx_capture_get(pTHX_ GV *gv, I32 paren)
+jit_rx_capture_get(pTHX_ GV *gv, I32 paren, SV *scratch)
 {
     if (paren >= 0) {
         PMOP *pm = PL_curpm;
@@ -1572,6 +1587,16 @@ jit_rx_capture_get(pTHX_ GV *gv, I32 paren)
             if (s < 0 || e < s) {
                 return &PL_sv_undef;
             }
+            if (LIKELY(scratch != NULL)) {
+                sv_setpvn(scratch, RX_SUBBEG(rx) + s, (STRLEN)(e - s));
+                if (RX_MATCH_UTF8(rx)) {
+                    SvUTF8_on(scratch);
+                }
+                else {
+                    SvUTF8_off(scratch);
+                }
+                return scratch;
+            }
             res = sv_2mortal(newSVpvn(RX_SUBBEG(rx) + s, (STRLEN)(e - s)));
             if (RX_MATCH_UTF8(rx)) {
                 SvUTF8_on(res);
@@ -1585,7 +1610,14 @@ jit_rx_capture_get(pTHX_ GV *gv, I32 paren)
             return &PL_sv_undef;
         }
         mg_get(sv);
-        return SvOK(sv) ? sv_mortalcopy(sv) : &PL_sv_undef;
+        if (!SvOK(sv)) {
+            return &PL_sv_undef;
+        }
+        if (scratch != NULL) {
+            sv_setsv_nomg(scratch, sv);
+            return scratch;
+        }
+        return sv_mortalcopy(sv);
     }
     return &PL_sv_undef;
 }
@@ -1680,16 +1712,30 @@ jit_sv_join(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
         sep_sv = vals[0].sv;
     }
     else if (rt->item_types[0] == 1) {
-        sep_sv = sv_2mortal(newSViv(vals[0].iv));
+        sep_sv = rt->box_svs[0] ? rt->box_svs[0] : sv_2mortal(newSViv(vals[0].iv));
+        if (rt->box_svs[0]) sv_setiv(sep_sv, vals[0].iv);
     }
     else if (rt->item_types[0] == 2) {
-        sep_sv = sv_2mortal(newSVnv(vals[0].nv));
+        sep_sv = rt->box_svs[0] ? rt->box_svs[0] : sv_2mortal(newSVnv(vals[0].nv));
+        if (rt->box_svs[0]) sv_setnv(sep_sv, vals[0].nv);
     }
     else {
         sep_sv = vals[0].iv ? &PL_sv_yes : &PL_sv_no;
     }
 
-    res = sv_2mortal(newSVpvs(""));
+    if (LIKELY(rt->targ_padix != 0 && PL_curpad != NULL)) {
+        SV *t = PL_curpad[rt->targ_padix];
+        if (LIKELY(t != NULL && !SvREADONLY(t) && !SvMAGICAL(t))) {
+            sv_setpvs(t, "");
+            res = t;
+        }
+        else {
+            res = sv_2mortal(newSVpvs(""));
+        }
+    }
+    else {
+        res = sv_2mortal(newSVpvs(""));
+    }
     for (i = 1; i < rt->nitems; i++) {
         U8 ty = rt->item_types[i];
         if (ty == 5) { /* JT_AV */
@@ -1700,6 +1746,12 @@ jit_sv_join(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
                 ev.sv = AvARRAY(av)[k] ? AvARRAY(av)[k] : &PL_sv_undef;
                 (void)jit_join_append_scalar(aTHX_ res, sep_sv, &first, 4, ev);
             }
+        }
+        else if (ty == 2 && rt->box_svs[i]) {
+            JitValue ev;
+            sv_setnv(rt->box_svs[i], vals[i].nv);
+            ev.sv = rt->box_svs[i];
+            (void)jit_join_append_scalar(aTHX_ res, sep_sv, &first, 4, ev);
         }
         else {
             (void)jit_join_append_scalar(aTHX_ res, sep_sv, &first, ty, vals[i]);
@@ -1814,10 +1866,12 @@ jit_sv_sprintf(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
         fmt_sv = vals[0].sv;
     }
     else if (rt->item_types[0] == 1) {
-        fmt_sv = sv_2mortal(newSViv(vals[0].iv));
+        fmt_sv = rt->box_svs[0] ? rt->box_svs[0] : sv_2mortal(newSViv(vals[0].iv));
+        if (rt->box_svs[0]) sv_setiv(fmt_sv, vals[0].iv);
     }
     else if (rt->item_types[0] == 2) {
-        fmt_sv = sv_2mortal(newSVnv(vals[0].nv));
+        fmt_sv = rt->box_svs[0] ? rt->box_svs[0] : sv_2mortal(newSVnv(vals[0].nv));
+        if (rt->box_svs[0]) sv_setnv(fmt_sv, vals[0].nv);
     }
     else {
         fmt_sv = vals[0].iv ? &PL_sv_yes : &PL_sv_no;
@@ -1860,17 +1914,40 @@ jit_sv_sprintf(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
             sargs[i] = vals[i].sv;
         }
         else if (ty == 1) {
-            sargs[i] = sv_2mortal(newSViv(vals[i].iv));
+            if (LIKELY(rt->box_svs[i] != NULL)) {
+                sv_setiv(rt->box_svs[i], vals[i].iv);
+                sargs[i] = rt->box_svs[i];
+            }
+            else {
+                sargs[i] = sv_2mortal(newSViv(vals[i].iv));
+            }
         }
         else if (ty == 2) {
-            sargs[i] = sv_2mortal(newSVnv(vals[i].nv));
+            if (LIKELY(rt->box_svs[i] != NULL)) {
+                sv_setnv(rt->box_svs[i], vals[i].nv);
+                sargs[i] = rt->box_svs[i];
+            }
+            else {
+                sargs[i] = sv_2mortal(newSVnv(vals[i].nv));
+            }
         }
         else {
             sargs[i] = vals[i].iv ? &PL_sv_yes : &PL_sv_no;
         }
     }
 
-    res = sv_2mortal(newSV(0));
+    if (LIKELY(rt->targ_padix != 0 && PL_curpad != NULL)) {
+        SV *t = PL_curpad[rt->targ_padix];
+        if (LIKELY(t != NULL && !SvREADONLY(t) && !SvMAGICAL(t))) {
+            res = t;
+        }
+        else {
+            res = sv_2mortal(newSV(0));
+        }
+    }
+    else {
+        res = sv_2mortal(newSV(0));
+    }
     do_sprintf(res, (SSize_t)rt->nitems, sargs);
     return res;
 }

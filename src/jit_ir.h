@@ -339,12 +339,13 @@ typedef struct {
 } JitPerlCallSpec;
 
 typedef struct {
-    U8   is_hash;
-    U8   nitems;
-    I32  item_vals[JIT_ANON_MAX_ITEMS];
-    U8   item_types[JIT_ANON_MAX_ITEMS];
-    SV  *const_keys[JIT_ANON_MAX_ITEMS / 2];
-    HV  *bless_stash;
+    U8        is_hash;
+    U8        nitems;
+    PADOFFSET targ_padix;
+    I32       item_vals[JIT_ANON_MAX_ITEMS];
+    U8        item_types[JIT_ANON_MAX_ITEMS];
+    SV       *const_keys[JIT_ANON_MAX_ITEMS / 2];
+    HV       *bless_stash;
 } JitAnonSite;
 
 typedef struct {

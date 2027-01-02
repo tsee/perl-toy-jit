@@ -432,6 +432,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             U8 p;
             dst_as->is_hash             = src_as->is_hash;
             dst_as->nitems              = src_as->nitems;
+            dst_as->targ_padix          = src_as->targ_padix;
             dst_as->stash_needs_recheck = (fn.num_perl_call_sites > 0) ? 1 : 0;
             dst_as->bless_stash         = src_as->bless_stash;
             memcpy(dst_as->item_types, src_as->item_types, sizeof(dst_as->item_types));
@@ -527,10 +528,32 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             for (p = 0; p < (U8)(fn.anon_sites[iu].nitems / 2); p++) {
                 if (fn.anon_sites[iu].const_keys[p]) n_pin++;
             }
+            if (fn.anon_sites[iu].is_hash >= 2) {
+                for (p = 0; p < fn.anon_sites[iu].nitems; p++) {
+                    if (fn.anon_sites[iu].item_types[p] == JT_I64
+                        || fn.anon_sites[iu].item_types[p] == JT_F64) {
+                        n_pin++;
+                    }
+                }
+            }
         }
         for (iu = 0; iu < fn.num_insns; iu++) {
             if (fn.insns[iu].op == JIR_BLESS && fn.insns[iu].imm_ptr) {
                 n_pin++;
+            }
+            else if (fn.insns[iu].op == JIR_RX_CAPTURE && fn.num_perl_call_sites == 0) {
+                bool returned_directly = FALSE;
+                U32 rk;
+                for (rk = 0; rk < fn.num_insns; rk++) {
+                    if (fn.insns[rk].op == JIR_RET_SUB && fn.insns[rk].op1 == (I32)iu) {
+                        returned_directly = TRUE;
+                        break;
+                    }
+                }
+                if (!returned_directly) {
+                    fn.insns[iu].imm_u8 = 1;
+                    n_pin++;
+                }
             }
         }
         if (n_pin > 0) {
@@ -624,12 +647,29 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                             reg->pinned_svs[pi++] = ksv;
                         }
                     }
+                    if (fn.anon_sites[as_i].is_hash >= 2) {
+                        for (p = 0; p < fn.anon_sites[as_i].nitems; p++) {
+                            U8 ty = fn.anon_sites[as_i].item_types[p];
+                            if (ty == JT_I64 || ty == JT_F64) {
+                                SV *bsv = (ty == JT_I64) ? newSViv(0) : newSVnv(0.0);
+                                SvPADTMP_on(bsv);
+                                reg->pinned_svs[pi++]            = bsv;
+                                reg->anon_sites[as_i].box_svs[p] = bsv;
+                            }
+                        }
+                    }
                 }
                 for (iu = 0; iu < fn.num_insns; iu++) {
                     if (fn.insns[iu].op == JIR_BLESS && fn.insns[iu].imm_ptr) {
                         SV *ssv = (SV *)fn.insns[iu].imm_ptr;
                         SvREFCNT_inc_simple_void_NN(ssv);
                         reg->pinned_svs[pi++] = ssv;
+                    }
+                    else if (fn.insns[iu].op == JIR_RX_CAPTURE && fn.insns[iu].imm_u8 == 1) {
+                        SV *sc = newSVpvn("", 0);
+                        SvPADTMP_on(sc);
+                        reg->pinned_svs[pi++] = sc;
+                        fn.insns[iu].imm_i64  = (I64)(intptr_t)sc;
                     }
                 }
             }
@@ -727,6 +767,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     else {
                         tgt = ik->op1;
                     }
+                }
+                else if (ik->op == JIR_SV_MATCH_GENERAL || ik->op == JIR_SV_POS_SET) {
+                    tgt_safe = TRUE;
                 }
                 else {
                     tgt = ik->op1;
@@ -1080,9 +1123,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             }
             if (op == JIR_ANONHASH || op == JIR_ANONLIST
                 || op == JIR_SV_BLESSED || op == JIR_SV_REFTYPE
-                || op == JIR_SV_MATCH_GENERAL || op == JIR_SV_POS_GET
-                || op == JIR_RX_CAPTURE || op == JIR_SV_JOIN
-                || op == JIR_SV_SPRINTF) {
+                || (op == JIR_SV_POS_GET && fn.insns[iu].imm_u32 == 0)
+                || (op == JIR_RX_CAPTURE && fn.insns[iu].imm_u8 == 0)
+                || ((op == JIR_SV_JOIN || op == JIR_SV_SPRINTF)
+                    && fn.anon_sites[fn.insns[iu].imm_u32].targ_padix == 0)) {
                 fn_has_mortals = TRUE;
             }
             if ((((op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV) && fn.insns[iu].imm_u8 == 0)
@@ -1487,11 +1531,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
 
     if (fn_has_mortals) {
-#ifdef MULTIPLICITY
-        entry_tmps_ix_ref = ir_CALL_1(IR_I64, ir_CONST_ADDR(jit_get_tmps_ix), thx_ref);
-#else
-        entry_tmps_ix_ref = ir_CALL(IR_I64, ir_CONST_ADDR(jit_get_tmps_ix));
-#endif
+        entry_tmps_ix_ref = ir_LOAD_I64(JIT_PL_ADDR(thx_ref, tmps_ix));
     }
 
     /* 4b. Seed M15a-3 single-byte PV cache and RO entry_var SV caches in preheader */

@@ -1530,13 +1530,16 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             }
 
             case JIR_SV_POS_GET: {
+                ir_ref targ_ref = ins->imm_u32
+                    ? ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(ins->imm_u32 * sizeof(SV *))))
+                    : ir_CONST_ADDR(NULL);
                 ir_ref ok, if_fail;
 #ifdef MULTIPLICITY
-                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_get),
-                               thx_ref, val_map[ins->op1], scratch_sv_slot);
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_get),
+                               thx_ref, val_map[ins->op1], targ_ref, scratch_sv_slot);
 #else
-                ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_get),
-                               val_map[ins->op1], scratch_sv_slot);
+                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_get),
+                               val_map[ins->op1], targ_ref, scratch_sv_slot);
 #endif
                 if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
                 ir_IF_TRUE_cold(if_fail);
@@ -1571,14 +1574,17 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 
             case JIR_RX_CAPTURE: {
                 I32 paren = (I32)ins->imm_u32;
+                ir_ref sc_ref = ins->imm_u8
+                    ? ir_CONST_ADDR((void *)(intptr_t)ins->imm_i64)
+                    : ir_CONST_ADDR(NULL);
 #ifdef MULTIPLICITY
-                val_map[cur] = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_rx_capture_get),
+                val_map[cur] = ir_CALL_4(IR_ADDR, ir_CONST_ADDR(jit_rx_capture_get),
                                          thx_ref, ir_CONST_ADDR(ins->imm_ptr),
-                                         ir_CONST_I32(paren));
+                                         ir_CONST_I32(paren), sc_ref);
 #else
-                val_map[cur] = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_rx_capture_get),
+                val_map[cur] = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_rx_capture_get),
                                          ir_CONST_ADDR(ins->imm_ptr),
-                                         ir_CONST_I32(paren));
+                                         ir_CONST_I32(paren), sc_ref);
 #endif
                 break;
             }

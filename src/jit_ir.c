@@ -1052,10 +1052,6 @@ jit_ir_op_effects(JitIrOp op)
     case JIR_DIV_F64_GUARDED:
     case JIR_ANONHASH:
     case JIR_ANONLIST:
-    case JIR_SV_JOIN:
-    case JIR_SV_SPRINTF:
-    case JIR_SV_POS_GET:
-    case JIR_RX_CAPTURE:
         return JIT_EFF_MAY_CROAK;
 
     case JIR_BLESS:
@@ -1071,17 +1067,21 @@ jit_ir_op_effects(JitIrOp op)
     case JIR_SV_LC:
     case JIR_SV_SUBSTR:
     case JIR_SV_REF_STR:
+    case JIR_SV_MATCH_GENERAL:
+    case JIR_SV_POS_SET:
         return JIT_EFF_MAY_MUTATE_SV;
 
     case JIR_SV_ISA:
     case JIR_SV_BLESSED:
     case JIR_SV_REFTYPE:
+    case JIR_SV_POS_GET:
+    case JIR_RX_CAPTURE:
+    case JIR_SV_JOIN:
+    case JIR_SV_SPRINTF:
         return JIT_EFF_NONE;
 
     case JIR_SV_TRANS:
     case JIR_SV_SUBST:
-    case JIR_SV_MATCH_GENERAL:
-    case JIR_SV_POS_SET:
         return JIT_EFF_MAY_CROAK | JIT_EFF_MAY_MUTATE_SV;
 
     case JIR_AV_STORE_IV:

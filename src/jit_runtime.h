@@ -102,13 +102,15 @@ typedef struct {
 } JitPerlCallRuntime;
 
 typedef struct {
-    U8   is_hash;
-    U8   nitems;
-    U8   stash_needs_recheck;
-    U8   item_types[JIT_ANON_MAX_ITEMS];
-    SV  *const_keys[JIT_ANON_MAX_ITEMS / 2];
-    U32  key_hashes[JIT_ANON_MAX_ITEMS / 2];
-    HV  *bless_stash;
+    U8        is_hash;
+    U8        nitems;
+    U8        stash_needs_recheck;
+    PADOFFSET targ_padix;
+    U8        item_types[JIT_ANON_MAX_ITEMS];
+    SV       *const_keys[JIT_ANON_MAX_ITEMS / 2];
+    U32       key_hashes[JIT_ANON_MAX_ITEMS / 2];
+    SV       *box_svs[JIT_ANON_MAX_ITEMS];
+    HV       *bless_stash;
 } JitAnonRuntime;
 
 typedef union {
@@ -515,9 +517,9 @@ bool jit_sv_subst_ascii(pTHX_ SV *sv, SV *repl_sv, JitSubstSpec *spec,
 bool jit_classify_capture_gv(pTHX_ GV *gv, I32 *out_paren);
 bool jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
                           SV *re_sv, IV *out_matched);
-bool jit_sv_pos_get(pTHX_ SV *sv, SV **out_sv);
+bool jit_sv_pos_get(pTHX_ SV *sv, SV *targ, SV **out_sv);
 bool jit_sv_pos_set(pTHX_ SV *target, SV *val_sv, IV val_iv, bool is_iv);
-SV  *jit_rx_capture_get(pTHX_ GV *gv, I32 paren);
+SV  *jit_rx_capture_get(pTHX_ GV *gv, I32 paren, SV *scratch);
 SV  *jit_sv_join(pTHX_ const JitAnonRuntime *rt, const JitValue *vals);
 SV  *jit_sv_sprintf(pTHX_ const JitAnonRuntime *rt, const JitValue *vals);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
