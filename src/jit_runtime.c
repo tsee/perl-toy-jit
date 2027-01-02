@@ -3606,6 +3606,11 @@ jit_slot_try_compile(pTHX_ JitSubSlot *slot, CV *active_cv)
     if (++slot->call_count >= g_threshold) {
         JitRegion *sreg;
         slot->compile_tried = 1;
+        /* Do not shadow an already-compiled stateless jit_sub.c region (which
+         * handles native self-recursion faster than stateful call-outs). */
+        if (jit_runtime_lookup_sub_region(aTHX_ active_cv) != NULL) {
+            return;
+        }
         sreg = jit_compile_stateful_sub(aTHX_ slot, active_cv);
         if (sreg && sreg->sub_inner_fn) {
             JitRegion *drop_sreg = NULL;

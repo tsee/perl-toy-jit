@@ -15,7 +15,7 @@ package Bench::CallGraph::Pricing {
         return ($raw > $self->{cap}) ? $self->{cap} : $raw;
     }
     sub apply_discount ($self, $amt, $tier) {
-        my $disc = ($tier > 1) ? int($amt / 10) : 0;
+        my $disc = ($tier > 1) ? $tier * $self->{rate} : 0;
         return $amt - $disc;
     }
     sub compute ($self, $qty, $tier) {
@@ -30,7 +30,7 @@ package Bench::CallGraph::Pricing {
 package Bench::CallGraph::BulkPricing {
     our @ISA = ('Bench::CallGraph::Pricing');
     sub apply_discount ($self, $amt, $tier) {
-        my $disc = ($tier > 0) ? int($amt / 5) : 0;
+        my $disc = ($tier > 0) ? $tier * 7 + $self->{fee} : 0;
         return $amt - $disc;
     }
 }
