@@ -1502,6 +1502,19 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 fe->fn->insns[res_id].imm_u32 = spec_idx;
                 fe->fn->insns[res_id].snap_id = snap_id;
             }
+            else if (!is_dyn_qr
+                     && rx != NULL
+                     && fe->fn->num_tok_rx_specs < JIT_MAX_TOK_RX_SPECS
+                     && jit_analyze_tok_rx(aTHX_ pm, rx,
+                                           &fe->fn->tok_rx_specs[fe->fn->num_tok_rx_specs])) {
+                U16 tok_idx = fe->fn->num_tok_rx_specs++;
+                res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_MATCH_TOK,
+                                     (want == OPf_WANT_SCALAR) ? JT_BOOL : JT_VOID,
+                                     target_val, -1);
+                if (res_id < 0) return FALSE;
+                fe->fn->insns[res_id].imm_u32 = tok_idx;
+                fe->fn->insns[res_id].snap_id = snap_id;
+            }
             else {
                 res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_MATCH_GENERAL,
                                      (want == OPf_WANT_SCALAR) ? JT_BOOL : JT_VOID,

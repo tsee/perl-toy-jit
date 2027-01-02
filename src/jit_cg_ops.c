@@ -1502,6 +1502,29 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 break;
             }
 
+            case JIR_SV_MATCH_TOK: {
+                const JitTokRxSpec *tspec = &reg->tok_rx_specs[ins->imm_u32];
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_match_tok_rx),
+                               thx_ref, val_map[ins->op1],
+                               ir_CONST_ADDR(tspec), scratch_iv_slot);
+#else
+                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_match_tok_rx),
+                               val_map[ins->op1],
+                               ir_CONST_ADDR(tspec), scratch_iv_slot);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                if (ins->type == JT_BOOL) {
+                    val_map[cur] = ir_NE(ir_LOAD_I64(scratch_iv_slot), ir_CONST_I64(0));
+                }
+                break;
+            }
+
             case JIR_SV_MATCH_GENERAL: {
                 bool is_dyn = (ins->imm_u8 & 1) ? TRUE : FALSE;
                 ir_ref rc_ref = ir_CONST_ADDR(is_dyn ? (void *)(intptr_t)ins->imm_i64 : NULL);

@@ -370,6 +370,18 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         }
     }
 
+    if (fn.num_tok_rx_specs > 0) {
+        reg->tok_rx_specs = (JitTokRxSpec *)calloc(fn.num_tok_rx_specs, sizeof(JitTokRxSpec));
+        if (!reg->tok_rx_specs) {
+            jit_cg_free_region(aTHX_ reg);
+            jit_ir_free(&fn);
+            return NULL;
+        }
+        memcpy(reg->tok_rx_specs, fn.tok_rx_specs,
+               (size_t)fn.num_tok_rx_specs * sizeof(JitTokRxSpec));
+        reg->num_tok_rx_specs = fn.num_tok_rx_specs;
+    }
+
     if (fn.num_trans_specs > 0) {
         reg->trans_specs = (JitTransSpec *)calloc(fn.num_trans_specs, sizeof(JitTransSpec));
         if (!reg->trans_specs) {
@@ -800,7 +812,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         tgt = ik->op1;
                     }
                 }
-                else if (ik->op == JIR_SV_MATCH_GENERAL || ik->op == JIR_SV_POS_SET) {
+                else if (ik->op == JIR_SV_MATCH_GENERAL || ik->op == JIR_SV_MATCH_TOK
+                         || ik->op == JIR_SV_POS_SET) {
                     tgt_safe = TRUE;
                 }
                 else {

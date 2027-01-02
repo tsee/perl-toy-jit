@@ -480,6 +480,14 @@ jit_ir_verify(const JitFunc *fn)
                 }
                 break;
             }
+            case JIR_SV_MATCH_TOK:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || ins->imm_u32 >= fn->num_tok_rx_specs
+                    || (ins->type != JT_BOOL && ins->type != JT_VOID)
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_SV_MATCH_GENERAL:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
                     || !ins->imm_ptr
@@ -1070,6 +1078,7 @@ jit_ir_op_effects(JitIrOp op)
     case JIR_SV_SUBSTR:
     case JIR_SV_REF_STR:
     case JIR_SV_MATCH_GENERAL:
+    case JIR_SV_MATCH_TOK:
     case JIR_SV_POS_SET:
         return JIT_EFF_MAY_MUTATE_SV;
 
@@ -1214,6 +1223,7 @@ jit_ir_op_name(JitIrOp op)
     case JIR_SV_BLESSED:         return "sv_blessed";
     case JIR_SV_REFTYPE:         return "sv_reftype";
     case JIR_SV_MATCH_GENERAL:   return "sv_match_general";
+    case JIR_SV_MATCH_TOK:       return "sv_match_tok";
     case JIR_SV_POS_GET:         return "sv_pos_get";
     case JIR_SV_POS_SET:         return "sv_pos_set";
     case JIR_RX_CAPTURE:         return "rx_capture";

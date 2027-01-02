@@ -3,6 +3,7 @@
 #include "perl.h"
 #include "XSUB.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "jit_perl_offsets.h"
@@ -834,10 +835,12 @@ mg_discover_from(pTHX_ MgCtx *mc, OP *op, COP *cur_cop, U16 depth, bool seen_cal
         case OP_MULTIPLY:
         case OP_DIVIDE:
         case OP_MODULO:
+        case OP_POW:
             if (op->op_flags & OPf_STACKED) return FALSE;
             break;
 
         case OP_NEGATE:
+        case OP_SQRT:
         case OP_NOT:
         case OP_DEFINED:
         case OP_LENGTH:
@@ -1879,6 +1882,47 @@ jit_compile_mapgrep_entry(pTHX_ JitEntry *entry)
                     ir_IF_FALSE(if_bad);
                     stk[sp].ref         = ir_MOD_I64(ia, ib);
                     stk[sp].type        = JT_I64;
+                    stk[sp].is_alias_sv = FALSE;
+                    sp++;
+                    op = op->op_next;
+                    break;
+                }
+
+                case OP_POW: {
+                    MgVal a, bv;
+                    ir_ref fa, fb;
+                    if (sp < 2) goto compile_fail;
+                    bv = stk[--sp];
+                    a  = stk[--sp];
+                    fa = mg_unbox_f64(&se, a);
+                    fb = mg_unbox_f64(&se, bv);
+                    if (fa == IR_UNUSED || fb == IR_UNUSED) goto compile_fail;
+                    if (IR_IS_CONST_REF(fb) && ctx->ir_base[fb].val.d == 2.0) {
+                        stk[sp].ref = ir_MUL_D(fa, fa);
+                    }
+                    else {
+                        stk[sp].ref = ir_CALL_2(IR_DOUBLE, ir_CONST_ADDR(pow), fa, fb);
+                    }
+                    stk[sp].type        = JT_F64;
+                    stk[sp].is_alias_sv = FALSE;
+                    sp++;
+                    op = op->op_next;
+                    break;
+                }
+
+                case OP_SQRT: {
+                    MgVal a;
+                    ir_ref fa, if_bad;
+                    if (sp < 1) goto compile_fail;
+                    a  = stk[--sp];
+                    fa = mg_unbox_f64(&se, a);
+                    if (fa == IR_UNUSED) goto compile_fail;
+                    if_bad = ir_IF(ir_EQ(ir_GE(fa, ir_CONST_DOUBLE(0.0)), ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_bad);
+                    mg_emit_fail(ctx, &fctx);
+                    ir_IF_FALSE(if_bad);
+                    stk[sp].ref         = ir_CALL_1(IR_DOUBLE, ir_CONST_ADDR(sqrt), fa);
+                    stk[sp].type        = JT_F64;
                     stk[sp].is_alias_sv = FALSE;
                     sp++;
                     op = op->op_next;

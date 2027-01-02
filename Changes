@@ -401,7 +401,8 @@ Revision history for Perl::JIT
         t/09-m2-class-fields.t so ASan+DEBUGGING compilation time does not
         race the signal window.
       - Replace relative `..` PERL_PREFIX paths in .github/workflows/ci.yml
-        with `${{ runner.temp }}` so actions/cache@v4 caches Perl builds.
+        with static `/home/runner/perl-5.44-*` paths so actions/cache@v4
+        caches Perl builds cleanly.
     - M25: native map / grep loop compilation, native G_LIST stateful sub
       dispatch, and stateless sub JitSubSlot adapter:
       - Add dedicated jit_mapgrep.[ch] compiler for OP_MAPSTART/OP_MAPWHILE
@@ -415,6 +416,22 @@ Revision history for Perl::JIT
         so stateful subs, loops, and map/grep call compiled stateless
         jit_sub.c regions directly without call_sv/JMPENV overhead
         (d_oo_callgraph 2.709 ms -> 1.232 ms, 3.11x over stock Perl).
+      - Skip redundant pre-write mortalcopy on SvROK container root rv_v in
+        jit_sub.c (restoring c_oo_accessors to 1.004 ms, 10.32x).
       - Add t/40-m25-map-grep.t (55 tests) and recursive G_LIST regression
         test in t/38-m23-adaptive-circuit-breakers.t; 0 regressions across
         all 15 CPAN corpus dists (1,338 tests).
+    - M26: fast \G.../gc ASCII token-scanner, fast sprintf path, and
+      OP_POW/OP_SQRT in map/grep:
+      - Add deterministic \G.../gc and \G.../g ASCII token-scanner compiler
+        (jit_analyze_tok_rx / jit_sv_match_tok_rx / JIR_SV_MATCH_TOK) with
+        compile-time disjointness verification and zero-copy COW capture
+        updates (PL_curpm, RX_OFFS, pos()), falling back transparently on
+        UTF-8 or high-byte locale/Unicode edges.
+      - Add fast direct ASCII formatting path in jit_sv_sprintf() for simple
+        %s/%d/%u/%% formats bypassing do_sprintf() and argument boxing
+        (d_lexer_tokenizer 1.249 ms -> 0.721 ms, 1.83x vs stock Perl).
+      - Add OP_POW (with inline x**2 -> mul fast path) and OP_SQRT (with
+        negative/NaN bailout guard) to jit_mapgrep.c (compiling
+        Statistics::Descriptive/Full.pm's `map { $_**2 } @$aref`).
+      - Add t/41-m26-tok-rx-sprintf-math.t (22 tests).

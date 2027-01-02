@@ -12,6 +12,7 @@
 #define JIT_MAX_LOOP_COLD_EXITS      64
 #define JIT_MAX_CALL_GUARDS    16
 #define JIT_MAX_CCLASS_SPECS   16
+#define JIT_MAX_TOK_RX_SPECS   16
 #define JIT_MAX_TRANS_SPECS    16
 #define JIT_MAX_SUBST_SPECS    16
 #define JIT_MAX_SUB_CALL_SITES  16
@@ -74,6 +75,31 @@ typedef struct {
     SV     *out_sv;
     SV     *buf_sv;
 } JitSubstSpec;
+
+#define JIT_TOK_MAX_STEPS    8
+#define JIT_TOK_LITERAL      1
+#define JIT_TOK_CCLASS_1     2
+#define JIT_TOK_CCLASS_PLUS  3
+#define JIT_TOK_CCLASS_STAR  4
+#define JIT_TOK_OPT_LIT_PLUS 5
+#define JIT_TOK_CAP_START    6
+#define JIT_TOK_CAP_END      7
+
+typedef struct {
+    U8  op;
+    U8  lit;
+    U8  cflags;
+    U64 lo;
+    U64 hi;
+} JitTokRxStep;
+
+typedef struct {
+    PMOP        *pm_op;
+    U8           num_steps;
+    U8           has_cap;
+    U8           is_continue;
+    JitTokRxStep steps[JIT_TOK_MAX_STEPS];
+} JitTokRxSpec;
 
 typedef struct JitRegion JitRegion;
 typedef struct JitSubSlot JitSubSlot;
@@ -353,6 +379,8 @@ struct JitRegion {
     U16            num_call_guards;
     JitCclassSpec *cclass_specs;
     U16            num_cclass_specs;
+    JitTokRxSpec  *tok_rx_specs;
+    U16            num_tok_rx_specs;
     JitTransSpec  *trans_specs;
     U16            num_trans_specs;
     JitSubstSpec       *subst_specs;
@@ -544,6 +572,9 @@ bool jit_sv_subst_ascii(pTHX_ SV *sv, SV *repl_sv, JitSubstSpec *spec,
 bool jit_classify_capture_gv(pTHX_ GV *gv, I32 *out_paren);
 bool jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
                           SV *re_sv, IV *out_matched);
+bool jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out);
+bool jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec,
+                         IV *out_matched);
 bool jit_sv_pos_get(pTHX_ SV *sv, SV *targ, SV **out_sv);
 bool jit_sv_pos_set(pTHX_ SV *target, SV *val_sv, IV val_iv, bool is_iv);
 SV  *jit_rx_capture_get(pTHX_ GV *gv, I32 paren, SV *scratch);

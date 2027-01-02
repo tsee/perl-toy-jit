@@ -251,6 +251,7 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
     free(reg->slots_buf);
     free(reg->call_guards);
     free(reg->cclass_specs);
+    free(reg->tok_rx_specs);
     free(reg->trans_specs);
     free(reg->subst_specs);
     free(reg->perl_call_sites);

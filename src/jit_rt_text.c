@@ -1343,6 +1343,465 @@ jit_classify_capture_gv(pTHX_ GV *gv, I32 *out_paren)
     return FALSE;
 }
 
+static bool
+jit_tok_bit_match(const JitTokRxStep *st, U8 c, bool *need_fallback)
+{
+    if (c < 64) {
+        return ((st->lo >> c) & (U64)1) != 0;
+    }
+    if (c < 128) {
+        return ((st->hi >> (c - 64)) & (U64)1) != 0;
+    }
+    if (st->cflags & JIT_CCLASS_DEOPT_HIGH) {
+        *need_fallback = TRUE;
+        return FALSE;
+    }
+    return (st->cflags & JIT_CCLASS_NON_ASCII) ? TRUE : FALSE;
+}
+
+static bool
+jit_tok_parse_lit_byte(const char **pp, const char *end, U8 *out_ch)
+{
+    const char *p = *pp;
+    U8 c;
+    if (p >= end) return FALSE;
+    c = (U8)*p;
+    if (c == '\\') {
+        U8 esc;
+        if (p + 2 > end) return FALSE;
+        esc = (U8)p[1];
+        switch (esc) {
+        case 't': *out_ch = '\t'; *pp = p + 2; return TRUE;
+        case 'n': *out_ch = '\n'; *pp = p + 2; return TRUE;
+        case 'r': *out_ch = '\r'; *pp = p + 2; return TRUE;
+        case 'f': *out_ch = '\f'; *pp = p + 2; return TRUE;
+        case '\\': case '.': case '-': case '/': case '"': case '\'':
+        case '[': case ']': case '(': case ')': case '{': case '}':
+        case '+': case '*': case '?': case '|': case '^': case '$':
+            *out_ch = esc;
+            *pp = p + 2;
+            return TRUE;
+        default:
+            return FALSE;
+        }
+    }
+    if (c >= 0x80 || c == '^' || c == '$' || c == '.' || c == '*'
+        || c == '+' || c == '?' || c == '(' || c == ')' || c == '['
+        || c == ']' || c == '{' || c == '}' || c == '|') {
+        return FALSE;
+    }
+    *out_ch = c;
+    *pp = p + 1;
+    return TRUE;
+}
+
+static bool
+jit_tok_scan_cclass(const char **pp, const char *end,
+                    U64 *out_lo, U64 *out_hi, U8 *out_cflags)
+{
+    const char *p = *pp;
+    if (p >= end) return FALSE;
+    if (p[0] == '\\' && p + 2 <= end
+        && (p[1] == 'd' || p[1] == 's' || p[1] == 'w'
+            || p[1] == 'D' || p[1] == 'S' || p[1] == 'W')) {
+        if (!jit_parse_cclass_expr(p, p + 2, out_lo, out_hi, out_cflags)) {
+            return FALSE;
+        }
+        *pp = p + 2;
+        return TRUE;
+    }
+    if (p[0] == '[') {
+        const char *q = p + 1;
+        if (q < end && *q == '^') q++;
+        if (q < end && *q == ']') q++;
+        while (q < end) {
+            if (*q == '\\' && q + 1 < end) {
+                q += 2;
+                continue;
+            }
+            if (*q == '[' && q + 1 < end && q[1] == ':') {
+                q += 2;
+                while (q + 1 < end && !(q[0] == ':' && q[1] == ']')) q++;
+                if (q + 1 >= end) return FALSE;
+                q += 2;
+                continue;
+            }
+            if (*q == ']') {
+                if (!jit_parse_cclass_expr(p, q + 1, out_lo, out_hi, out_cflags)) {
+                    return FALSE;
+                }
+                *pp = q + 1;
+                return TRUE;
+            }
+            q++;
+        }
+    }
+    return FALSE;
+}
+
+bool
+jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
+{
+    U32 ext;
+    U8 want;
+    const char *p, *end;
+    STRLEN len;
+    bool in_cap = FALSE;
+    bool seen_cap = FALSE;
+    U8 i;
+
+    if (!pm || !rx || !out) return FALSE;
+    if (!(pm->op_pmflags & PMf_GLOBAL) || (pm->op_pmflags & PMf_ONCE)) {
+        return FALSE;
+    }
+    want = (U8)(pm->op_flags & OPf_WANT);
+    if (want != OPf_WANT_SCALAR && want != OPf_WANT_VOID) {
+        return FALSE;
+    }
+    if (SvUTF8((SV *)rx) || RX_NPARENS(rx) > 1) {
+        return FALSE;
+    }
+    ext = RX_EXTFLAGS(rx);
+    if ((ext & (RXf_PMf_FOLD | RXf_PMf_EXTENDED | RXf_PMf_EXTENDED_MORE
+                | RXf_EVAL_SEEN | RXf_TAINTED))
+        || get_regex_charset(ext) == REGEX_LOCALE_CHARSET) {
+        return FALSE;
+    }
+    p   = RX_PRECOMP_const(rx);
+    len = RX_PRELEN(rx);
+    if (!p || len < 3) return FALSE;
+    end = p + len;
+
+    /* Unwrap (?^flags:...) wrapper if present */
+    if (len >= 5 && p[0] == '(' && p[1] == '?' && p[2] == '^' && end[-1] == ')') {
+        const char *q = p + 3;
+        while (q < end - 1 && *q != ':') {
+            if (*q != 'u' && *q != 'a' && *q != 'd') return FALSE;
+            q++;
+        }
+        if (q >= end - 1 || *q != ':') return FALSE;
+        p   = q + 1;
+        end = end - 1;
+    }
+
+    if (end - p < 3 || p[0] != '\\' || p[1] != 'G') {
+        return FALSE;
+    }
+    p += 2;
+
+    memset(out, 0, sizeof(*out));
+    out->pm_op       = pm;
+    out->is_continue = (pm->op_pmflags & PMf_CONTINUE) ? 1 : 0;
+
+    while (p < end) {
+        JitTokRxStep *st;
+        if (out->num_steps >= JIT_TOK_MAX_STEPS) return FALSE;
+        st = &out->steps[out->num_steps];
+        memset(st, 0, sizeof(*st));
+
+        if (p[0] == '(') {
+            if (p + 2 < end && p[1] == '?' && p[2] == ':') {
+                /* Optional (?:<lit><cclass>+)? */
+                const char *q = p + 3;
+                U8 lit = 0;
+                U64 lo = 0, hi = 0;
+                U8 cf = 0;
+                if (!jit_tok_parse_lit_byte(&q, end, &lit)) return FALSE;
+                if (!jit_tok_scan_cclass(&q, end, &lo, &hi, &cf)) return FALSE;
+                if (q + 3 > end || q[0] != '+' || q[1] != ')' || q[2] != '?') {
+                    return FALSE;
+                }
+                st->op     = JIT_TOK_OPT_LIT_PLUS;
+                st->lit    = lit;
+                st->lo     = lo;
+                st->hi     = hi;
+                st->cflags = cf;
+                out->num_steps++;
+                p = q + 3;
+                continue;
+            }
+            if (in_cap || seen_cap || (p + 1 < end && p[1] == '?')) {
+                return FALSE;
+            }
+            st->op = JIT_TOK_CAP_START;
+            out->num_steps++;
+            in_cap   = TRUE;
+            seen_cap = TRUE;
+            p++;
+            continue;
+        }
+        if (p[0] == ')') {
+            if (!in_cap) return FALSE;
+            st->op = JIT_TOK_CAP_END;
+            out->num_steps++;
+            in_cap = FALSE;
+            p++;
+            continue;
+        }
+        if (p[0] == '['
+            || (p[0] == '\\' && p + 2 <= end
+                && (p[1] == 'd' || p[1] == 's' || p[1] == 'w'
+                    || p[1] == 'D' || p[1] == 'S' || p[1] == 'W'))) {
+            U64 lo = 0, hi = 0;
+            U8 cf = 0;
+            if (!jit_tok_scan_cclass(&p, end, &lo, &hi, &cf)) return FALSE;
+            st->lo     = lo;
+            st->hi     = hi;
+            st->cflags = cf;
+            if (p < end && *p == '+') {
+                st->op = JIT_TOK_CCLASS_PLUS;
+                p++;
+            }
+            else if (p < end && *p == '*') {
+                st->op = JIT_TOK_CCLASS_STAR;
+                p++;
+            }
+            else if (p < end && (*p == '?' || *p == '{')) {
+                return FALSE;
+            }
+            else {
+                st->op = JIT_TOK_CCLASS_1;
+            }
+            /* Reject non-greedy/possessive modifier after + or * */
+            if (p < end && (*p == '?' || *p == '+')) {
+                return FALSE;
+            }
+            out->num_steps++;
+            continue;
+        }
+        {
+            U8 lit = 0;
+            if (!jit_tok_parse_lit_byte(&p, end, &lit)) return FALSE;
+            if (p < end && (*p == '*' || *p == '+' || *p == '?' || *p == '{')) {
+                return FALSE;
+            }
+            st->op  = JIT_TOK_LITERAL;
+            st->lit = lit;
+            out->num_steps++;
+        }
+    }
+
+    if (in_cap || out->num_steps == 0) return FALSE;
+    out->has_cap = seen_cap ? 1 : 0;
+    if ((U32)out->has_cap != RX_NPARENS(rx)) return FALSE;
+
+    /* Strict determinism verification: every '+' or '*' greedy step must be disjoint
+     * from the leading byte/cclass of any following consuming step so greedy
+     * scanning matches Perl's NFA without backtracking. */
+    for (i = 0; i < out->num_steps; i++) {
+        const JitTokRxStep *si = &out->steps[i];
+        U8 j;
+        if (si->op != JIT_TOK_CCLASS_PLUS && si->op != JIT_TOK_CCLASS_STAR
+            && si->op != JIT_TOK_OPT_LIT_PLUS) {
+            continue;
+        }
+        for (j = (U8)(i + 1); j < out->num_steps; j++) {
+            const JitTokRxStep *sj = &out->steps[j];
+            if (sj->op == JIT_TOK_CAP_START || sj->op == JIT_TOK_CAP_END) {
+                continue;
+            }
+            if (sj->op == JIT_TOK_LITERAL || sj->op == JIT_TOK_OPT_LIT_PLUS) {
+                bool fb = FALSE;
+                if (jit_tok_bit_match(si, sj->lit, &fb) || fb) {
+                    return FALSE;
+                }
+            }
+            else if (sj->op == JIT_TOK_CCLASS_1 || sj->op == JIT_TOK_CCLASS_PLUS
+                     || sj->op == JIT_TOK_CCLASS_STAR) {
+                if ((si->lo & sj->lo) != 0 || (si->hi & sj->hi) != 0) {
+                    return FALSE;
+                }
+                if ((si->cflags & (JIT_CCLASS_NON_ASCII | JIT_CCLASS_DEOPT_HIGH))
+                    && (sj->cflags & (JIT_CCLASS_NON_ASCII | JIT_CCLASS_DEOPT_HIGH))) {
+                    return FALSE;
+                }
+            }
+            break;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
+{
+    const U8 *pv;
+    STRLEN len;
+    MAGIC *mg;
+    SSize_t start_pos, p, cap_s = -1, cap_e = -1;
+    U8 i;
+    bool need_fallback = FALSE;
+    PMOP *pm;
+    REGEXP *rx;
+    SV *copy;
+
+    if (!target || !spec || !spec->pm_op) {
+        return FALSE;
+    }
+    pm = spec->pm_op;
+    if (UNLIKELY(SvGMAGICAL(target) || SvAMAGIC(target)
+                 || !SvPOK(target) || SvUTF8(target))) {
+        return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+    }
+
+    pv  = (const U8 *)SvPVX_const(target);
+    len = SvCUR(target);
+    mg  = SvMAGICAL(target) ? mg_find(target, PERL_MAGIC_regex_global) : NULL;
+    start_pos = (mg && mg->mg_len >= 0) ? mg->mg_len : 0;
+    if (start_pos > (SSize_t)len) {
+        if (!spec->is_continue && mg) {
+            mg->mg_len    = -1;
+            mg->mg_flags &= ~(MGf_MINMATCH | MGf_BYTES);
+        }
+        if (out_matched) *out_matched = 0;
+        return TRUE;
+    }
+
+    p = start_pos;
+    for (i = 0; i < spec->num_steps; i++) {
+        const JitTokRxStep *st = &spec->steps[i];
+        switch (st->op) {
+        case JIT_TOK_LITERAL:
+            if (p >= (SSize_t)len || pv[p] != st->lit) {
+                goto no_match;
+            }
+            p++;
+            break;
+        case JIT_TOK_CCLASS_1:
+            if (p >= (SSize_t)len || !jit_tok_bit_match(st, pv[p], &need_fallback)) {
+                if (UNLIKELY(need_fallback)) {
+                    return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                }
+                goto no_match;
+            }
+            p++;
+            break;
+        case JIT_TOK_CCLASS_PLUS:
+            if (p >= (SSize_t)len || !jit_tok_bit_match(st, pv[p], &need_fallback)) {
+                if (UNLIKELY(need_fallback)) {
+                    return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                }
+                goto no_match;
+            }
+            p++;
+            while (p < (SSize_t)len && jit_tok_bit_match(st, pv[p], &need_fallback)) {
+                p++;
+            }
+            if (UNLIKELY(need_fallback)) {
+                return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+            }
+            break;
+        case JIT_TOK_CCLASS_STAR:
+            while (p < (SSize_t)len && jit_tok_bit_match(st, pv[p], &need_fallback)) {
+                p++;
+            }
+            if (UNLIKELY(need_fallback)) {
+                return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+            }
+            break;
+        case JIT_TOK_OPT_LIT_PLUS:
+            if (p + 1 < (SSize_t)len && pv[p] == st->lit) {
+                bool ok1 = jit_tok_bit_match(st, pv[p + 1], &need_fallback);
+                if (UNLIKELY(need_fallback)) {
+                    return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                }
+                if (ok1) {
+                    p += 2;
+                    while (p < (SSize_t)len && jit_tok_bit_match(st, pv[p], &need_fallback)) {
+                        p++;
+                    }
+                    if (UNLIKELY(need_fallback)) {
+                        return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                    }
+                }
+            }
+            break;
+        case JIT_TOK_CAP_START:
+            cap_s = p;
+            break;
+        case JIT_TOK_CAP_END:
+            cap_e = p;
+            break;
+        default:
+            return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+        }
+    }
+
+    /* Fall back on zero-width matches so MGf_MINMATCH /g rules stay exact */
+    if (UNLIKELY(p == start_pos)) {
+        return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+    }
+
+    /* Update pos($target) */
+    if (UNLIKELY(!mg)) {
+        sv_magic(target, NULL, PERL_MAGIC_regex_global, NULL, 0);
+        mg = mg_find(target, PERL_MAGIC_regex_global);
+        if (!mg) {
+            return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+        }
+    }
+    mg->mg_len    = p;
+    mg->mg_flags &= ~(MGf_MINMATCH | MGf_BYTES);
+
+    /* Update PL_curpm and rx capture spans (with zero-copy COW fast path) */
+    rx = PM_GETRE(pm);
+    if (UNLIKELY(!rx)) {
+        return FALSE;
+    }
+    if (UNLIKELY(SvREFCNT(rx) > 1)) {
+        REGEXP *fresh = Perl_reg_temp_copy(aTHX_ NULL, rx);
+        if (!fresh) return FALSE;
+        PM_SETRE(pm, fresh);
+        ReREFCNT_dec(rx);
+        rx = fresh;
+    }
+    if (UNLIKELY(RX_MATCH_COPIED(rx))) {
+        Safefree(RX_SUBBEG(rx));
+        RX_MATCH_COPIED_off(rx);
+    }
+    copy = RX_SAVED_COPY(rx);
+    if (UNLIKELY(!(copy && SvIsCOW(copy) && SvIsCOW(target) && !SvUTF8(copy)
+                   && SvPVX_const(copy) == (const char *)pv && SvCUR(copy) == len))) {
+        if (!copy || SvREFCNT(copy) > 1 || SvREADONLY(copy) || SvMAGICAL(copy)) {
+            if (copy) SvREFCNT_dec(copy);
+            copy = newSV(0);
+            RX_SAVED_COPY(rx) = copy;
+        }
+        sv_setsv_flags(copy, target, SV_NOSTEAL);
+        SvUTF8_off(copy);
+    }
+    RX_EXTFLAGS(rx)  &= ~RXf_MATCH_UTF8;
+    RX_SUBBEG(rx)     = SvPVX(copy);
+    RX_SUBLEN(rx)     = (SSize_t)SvCUR(copy);
+    RX_SUBOFFSET(rx)  = 0;
+    RX_SUBCOFFSET(rx) = 0;
+    if (LIKELY(RX_OFFSp(rx) != NULL)) {
+        RX_OFFS_START(rx, 0) = start_pos;
+        RX_OFFS_END(rx, 0)   = p;
+        if (spec->has_cap && RX_NPARENS(rx) >= 1) {
+            RX_OFFS_START(rx, 1)  = cap_s;
+            RX_OFFS_END(rx, 1)    = cap_e;
+            RX_LASTPAREN(rx)      = 1;
+            RX_LASTCLOSEPAREN(rx) = 1;
+        }
+        else {
+            RX_LASTPAREN(rx)      = 0;
+            RX_LASTCLOSEPAREN(rx) = 0;
+        }
+    }
+    PL_curpm = pm;
+    if (out_matched) *out_matched = 1;
+    return TRUE;
+
+no_match:
+    if (!spec->is_continue && mg) {
+        mg->mg_len    = -1;
+        mg->mg_flags &= ~(MGf_MINMATCH | MGf_BYTES);
+    }
+    if (out_matched) *out_matched = 0;
+    return TRUE;
+}
+
 bool
 jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
                      SV *re_sv, IV *out_matched)
@@ -1878,6 +2337,158 @@ jit_sv_sprintf(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
     }
 
     fpv = SvOK(fmt_sv) ? SvPV_nomg_const(fmt_sv, flen) : "";
+
+    /* Fast path for simple ASCII formats containing only literals + %s/%d/%u/%% */
+    if (LIKELY(!SvUTF8(fmt_sv))) {
+        bool fast_ok = TRUE;
+        STRLEN est = flen;
+        U8 ai = 1;
+        STRLEN k;
+        for (k = 0; k < flen; k++) {
+            if (fpv[k] != '%') continue;
+            if (k + 1 >= flen) { fast_ok = FALSE; break; }
+            k++;
+            if (fpv[k] == '%') continue;
+            if (ai >= rt->nitems) { fast_ok = FALSE; break; }
+            if (fpv[k] == 's') {
+                U8 ty = rt->item_types[ai];
+                if (ty == 4) {
+                    SV *sv = vals[ai].sv;
+                    if (!sv || SvROK(sv) || !SvPOK(sv) || SvUTF8(sv)) {
+                        fast_ok = FALSE;
+                        break;
+                    }
+                    est += SvCUR(sv);
+                }
+                else if (ty == 1) {
+                    est += 24;
+                }
+                else {
+                    fast_ok = FALSE;
+                    break;
+                }
+                ai++;
+            }
+            else if (fpv[k] == 'd') {
+                U8 ty = rt->item_types[ai];
+                if (ty == 1) {
+                    est += 24;
+                }
+                else if (ty == 4 && vals[ai].sv && !SvROK(vals[ai].sv)
+                         && SvIOK(vals[ai].sv) && !SvIsUV(vals[ai].sv)) {
+                    est += 24;
+                }
+                else {
+                    fast_ok = FALSE;
+                    break;
+                }
+                ai++;
+            }
+            else if (fpv[k] == 'u') {
+                U8 ty = rt->item_types[ai];
+                if (ty == 1 && vals[ai].iv >= 0) {
+                    est += 24;
+                }
+                else {
+                    fast_ok = FALSE;
+                    break;
+                }
+                ai++;
+            }
+            else {
+                fast_ok = FALSE;
+                break;
+            }
+        }
+        if (LIKELY(fast_ok && ai == rt->nitems)) {
+            char *out_buf, *op;
+            if (LIKELY(rt->targ_padix != 0 && PL_curpad != NULL)) {
+                SV *t = PL_curpad[rt->targ_padix];
+                res = LIKELY(t != NULL && !SvREADONLY(t) && !SvMAGICAL(t))
+                    ? t : sv_2mortal(newSV(0));
+            }
+            else {
+                res = sv_2mortal(newSV(0));
+            }
+            if (UNLIKELY(SvROK(res))) {
+                sv_setpvn(res, "", 0);
+            }
+            if (UNLIKELY(SvTYPE(res) < SVt_PV)) {
+                SvUPGRADE(res, SVt_PV);
+            }
+            if (UNLIKELY(SvIsCOW(res))) {
+                sv_force_normal_flags(res, 0);
+            }
+            out_buf = SvGROW(res, est + 1);
+            op      = out_buf;
+            ai      = 1;
+            for (k = 0; k < flen; k++) {
+                if (fpv[k] != '%') {
+                    *op++ = fpv[k];
+                    continue;
+                }
+                k++;
+                if (fpv[k] == '%') {
+                    *op++ = '%';
+                    continue;
+                }
+                if (fpv[k] == 's') {
+                    if (rt->item_types[ai] == 4) {
+                        SV *sv = vals[ai].sv;
+                        STRLEN sl = SvCUR(sv);
+                        if (sl > 0) {
+                            memcpy(op, SvPVX_const(sv), sl);
+                            op += sl;
+                        }
+                    }
+                    else {
+                        IV v = vals[ai].iv;
+                        UV u;
+                        char tmp[24];
+                        int tn = 0;
+                        if (v < 0) {
+                            *op++ = '-';
+                            u = (UV)(-(v + 1)) + 1;
+                        }
+                        else {
+                            u = (UV)v;
+                        }
+                        do {
+                            tmp[tn++] = (char)('0' + (u % 10));
+                            u /= 10;
+                        } while (u > 0);
+                        while (tn > 0) *op++ = tmp[--tn];
+                    }
+                    ai++;
+                }
+                else {
+                    IV v = (rt->item_types[ai] == 1) ? vals[ai].iv : SvIVX(vals[ai].sv);
+                    UV u;
+                    char tmp[24];
+                    int tn = 0;
+                    if (fpv[k] == 'd' && v < 0) {
+                        *op++ = '-';
+                        u = (UV)(-(v + 1)) + 1;
+                    }
+                    else {
+                        u = (UV)v;
+                    }
+                    do {
+                        tmp[tn++] = (char)('0' + (u % 10));
+                        u /= 10;
+                    } while (u > 0);
+                    while (tn > 0) *op++ = tmp[--tn];
+                    ai++;
+                }
+            }
+            *op = '\0';
+            SvCUR_set(res, (STRLEN)(op - out_buf));
+            SvPOK_only(res);
+            SvUTF8_off(res);
+            return res;
+        }
+    }
+
     if (!jit_sprintf_fmt_safe(fpv, flen, (U8)(rt->nitems - 1), is_num)) {
         return NULL;
     }
@@ -1948,6 +2559,7 @@ jit_sv_sprintf(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
     else {
         res = sv_2mortal(newSV(0));
     }
+
     do_sprintf(res, (SSize_t)rt->nitems, sargs);
     return res;
 }

@@ -200,6 +200,7 @@ typedef enum {
 
     /* M21 tokenizer & regex-loop compilation: general match, pos, captures, join/sprintf */
     JIR_SV_MATCH_GENERAL,
+    JIR_SV_MATCH_TOK,
     JIR_SV_POS_GET,
     JIR_SV_POS_SET,
     JIR_RX_CAPTURE,
@@ -388,6 +389,8 @@ typedef struct {
     bool          has_regex_match;
     U16           num_cclass_specs;
     JitCclassSpec cclass_specs[JIT_MAX_CCLASS_SPECS];
+    U16           num_tok_rx_specs;
+    JitTokRxSpec  tok_rx_specs[JIT_MAX_TOK_RX_SPECS];
     U16           num_trans_specs;
     JitTransSpec  trans_specs[JIT_MAX_TRANS_SPECS];
     U16            num_subst_specs;
