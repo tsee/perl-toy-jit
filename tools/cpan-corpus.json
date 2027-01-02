@@ -7,6 +7,11 @@
   { "name": "Type-Tiny",      "domain": "type constraints, coercions & closures" },
   { "name": "Path-Tiny",      "domain": "filesystem & text munging" },
   { "name": "PPI",            "domain": "Perl AST lexing & parsing" },
-  { "name": "Algorithm-Diff", "domain": "LCS / diff array & numeric loops" },
-  { "name": "SQL-Abstract",   "domain": "SQL AST generation" }
+  { "name": "Algorithm-Diff",         "domain": "LCS / diff array & numeric loops" },
+  { "name": "SQL-Abstract",           "domain": "SQL AST generation" },
+  { "name": "URI",                    "domain": "URL parsing, escaping & deep OO hierarchy" },
+  { "name": "HTTP-Message",           "domain": "HTTP request/response/header parsing & MIME" },
+  { "name": "Graph",                  "domain": "pure-Perl graph algorithms (BFS/DFS/Dijkstra/SCC/MST)" },
+  { "name": "TOML-Tiny",              "domain": "recursive-descent + \\G regex TOML 1.0 parser" },
+  { "name": "Statistics-Descriptive", "domain": "pure-Perl statistical & numerical array analytics" }
 ]

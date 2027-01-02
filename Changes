@@ -347,3 +347,10 @@ Revision history for Perl::JIT
         and reuse OP_REFTYPE PADTMPs for unfused reftype($x).
       - Speeds up d_oo_poly_dispatch from 2.64 ms (1.40x) to 1.05 ms (3.56x);
         add t/37-m22-fast-oo-intrinsics.t.
+    - Soundness: snapshot live borrowed JT_SV lexical variables before
+      in-place container stores in stateless jit_sub.c (fixing read-then-
+      overwrite getter/setter aliasing caught by HTTP::Message::_elem) and
+      enable loop mortal unwinding for mutating sub-JIT calls.
+    - Expand CPAN analysis corpus (tools/cpan-corpus.json) from 10 to 15
+      distributions (+URI, HTTP-Message, Graph, TOML-Tiny,
+      Statistics-Descriptive; 1,338 total tests, 0 regressions).
