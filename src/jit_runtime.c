@@ -207,6 +207,21 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
             }
         }
     }
+    if (release_svs && !PL_dirty && reg->tok_rx_specs) {
+        U16 i;
+        for (i = 0; i < reg->num_tok_rx_specs; i++) {
+            if (reg->tok_rx_specs[i].expected_rx) {
+                SV *rsv = (SV *)reg->tok_rx_specs[i].expected_rx;
+                if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(rsv);
+                else ReREFCNT_dec(reg->tok_rx_specs[i].expected_rx);
+            }
+            if (reg->tok_rx_specs[i].priv_rx) {
+                SV *rsv = (SV *)reg->tok_rx_specs[i].priv_rx;
+                if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(rsv);
+                else ReREFCNT_dec(reg->tok_rx_specs[i].priv_rx);
+            }
+        }
+    }
     if (release_svs && !PL_dirty && reg->pinned_svs) {
         U16 i;
         for (i = 0; i < reg->num_pinned_svs; i++) {

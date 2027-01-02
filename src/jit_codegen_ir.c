@@ -374,6 +374,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
 
     if (fn.num_tok_rx_specs > 0) {
+        U16 tk_i;
         reg->tok_rx_specs = (JitTokRxSpec *)calloc(fn.num_tok_rx_specs, sizeof(JitTokRxSpec));
         if (!reg->tok_rx_specs) {
             jit_cg_free_region(aTHX_ reg);
@@ -383,6 +384,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         memcpy(reg->tok_rx_specs, fn.tok_rx_specs,
                (size_t)fn.num_tok_rx_specs * sizeof(JitTokRxSpec));
         reg->num_tok_rx_specs = fn.num_tok_rx_specs;
+        for (tk_i = 0; tk_i < reg->num_tok_rx_specs; tk_i++) {
+            if (reg->tok_rx_specs[tk_i].expected_rx) {
+                (void)ReREFCNT_inc(reg->tok_rx_specs[tk_i].expected_rx);
+            }
+        }
     }
 
     if (fn.num_trans_specs > 0) {

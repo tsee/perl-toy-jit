@@ -1359,6 +1359,28 @@ jit_tok_bit_match(const JitTokRxStep *st, U8 c, bool *need_fallback)
     return (st->cflags & JIT_CCLASS_NON_ASCII) ? TRUE : FALSE;
 }
 
+static void
+jit_tok_skip_x(const char **pp, const char *end, bool is_ext)
+{
+    const char *p = *pp;
+    if (!is_ext) return;
+    while (p < end) {
+        U8 c = (U8)*p;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
+            p++;
+            continue;
+        }
+        if (c == '#') {
+            p++;
+            while (p < end && *p != '\n') p++;
+            if (p < end && *p == '\n') p++;
+            continue;
+        }
+        break;
+    }
+    *pp = p;
+}
+
 static bool
 jit_tok_parse_lit_byte(const char **pp, const char *end, U8 *out_ch)
 {
@@ -1375,9 +1397,22 @@ jit_tok_parse_lit_byte(const char **pp, const char *end, U8 *out_ch)
         case 'n': *out_ch = '\n'; *pp = p + 2; return TRUE;
         case 'r': *out_ch = '\r'; *pp = p + 2; return TRUE;
         case 'f': *out_ch = '\f'; *pp = p + 2; return TRUE;
+        case 'x': {
+            int h1, h2, val;
+            if (p + 4 > end) return FALSE;
+            h1 = jit_hex_val((U8)p[2]);
+            h2 = jit_hex_val((U8)p[3]);
+            if (h1 < 0 || h2 < 0) return FALSE;
+            val = (h1 << 4) | h2;
+            if (val > 0x7F) return FALSE;
+            *out_ch = (U8)val;
+            *pp = p + 4;
+            return TRUE;
+        }
         case '\\': case '.': case '-': case '/': case '"': case '\'':
         case '[': case ']': case '(': case ')': case '{': case '}':
         case '+': case '*': case '?': case '|': case '^': case '$':
+        case ' ': case '#':
             *out_ch = esc;
             *pp = p + 2;
             return TRUE;
@@ -1446,8 +1481,12 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
     U8 want;
     const char *p, *end;
     STRLEN len;
+    bool is_ext;
     bool in_cap = FALSE;
     bool seen_cap = FALSE;
+    bool grp_prev_ext[8];
+    bool grp_is_cap[8];
+    U8 grp_sp = 0;
     U8 i;
 
     if (!pm || !rx || !out) return FALSE;
@@ -1462,28 +1501,36 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
         return FALSE;
     }
     ext = RX_EXTFLAGS(rx);
-    if ((ext & (RXf_PMf_FOLD | RXf_PMf_EXTENDED | RXf_PMf_EXTENDED_MORE
-                | RXf_EVAL_SEEN | RXf_TAINTED))
+    if ((ext & (RXf_PMf_FOLD | RXf_PMf_EXTENDED_MORE | RXf_EVAL_SEEN | RXf_TAINTED))
         || get_regex_charset(ext) == REGEX_LOCALE_CHARSET) {
         return FALSE;
     }
+    is_ext = (ext & RXf_PMf_EXTENDED) ? TRUE : FALSE;
     p   = RX_PRECOMP_const(rx);
     len = RX_PRELEN(rx);
     if (!p || len < 3) return FALSE;
     end = p + len;
 
-    /* Unwrap (?^flags:...) wrapper if present */
+    /* Unwrap outer (?^flags:...) wrapper if present */
     if (len >= 5 && p[0] == '(' && p[1] == '?' && p[2] == '^' && end[-1] == ')') {
         const char *q = p + 3;
+        bool wrap_ext = FALSE;
         while (q < end - 1 && *q != ':') {
-            if (*q != 'u' && *q != 'a' && *q != 'd') return FALSE;
+            if (*q == 'x') {
+                wrap_ext = TRUE;
+            }
+            else if (*q != 'u' && *q != 'a' && *q != 'd' && *q != 'm') {
+                return FALSE;
+            }
             q++;
         }
         if (q >= end - 1 || *q != ':') return FALSE;
+        if (wrap_ext) is_ext = TRUE;
         p   = q + 1;
         end = end - 1;
     }
 
+    jit_tok_skip_x(&p, end, is_ext);
     if (end - p < 3 || p[0] != '\\' || p[1] != 'G') {
         return FALSE;
     }
@@ -1495,47 +1542,178 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
 
     while (p < end) {
         JitTokRxStep *st;
+        jit_tok_skip_x(&p, end, is_ext);
+        if (p >= end) break;
         if (out->num_steps >= JIT_TOK_MAX_STEPS) return FALSE;
         st = &out->steps[out->num_steps];
         memset(st, 0, sizeof(*st));
 
         if (p[0] == '(') {
-            if (p + 2 < end && p[1] == '?' && p[2] == ':') {
-                /* Optional (?:<lit><cclass>+)? */
+            if (p + 2 < end && p[1] == '?' && p[2] == '=') {
+                /* Positive single-atom lookahead: (?= <lit-or-cclass> ) */
                 const char *q = p + 3;
-                U8 lit = 0;
-                U64 lo = 0, hi = 0;
-                U8 cf = 0;
-                if (!jit_tok_parse_lit_byte(&q, end, &lit)) return FALSE;
-                if (!jit_tok_scan_cclass(&q, end, &lo, &hi, &cf)) return FALSE;
-                if (q + 3 > end || q[0] != '+' || q[1] != ')' || q[2] != '?') {
-                    return FALSE;
+                jit_tok_skip_x(&q, end, is_ext);
+                if (q < end && (q[0] == '['
+                    || (q[0] == '\\' && q + 2 <= end
+                        && (q[1] == 'd' || q[1] == 's' || q[1] == 'w'
+                            || q[1] == 'D' || q[1] == 'S' || q[1] == 'W')))) {
+                    U64 lo = 0, hi = 0;
+                    U8 cf = 0;
+                    if (!jit_tok_scan_cclass(&q, end, &lo, &hi, &cf)) return FALSE;
+                    jit_tok_skip_x(&q, end, is_ext);
+                    if (q >= end || *q != ')') return FALSE;
+                    st->op     = JIT_TOK_LOOKAHEAD_CCLASS;
+                    st->lo     = lo;
+                    st->hi     = hi;
+                    st->cflags = cf;
+                    out->num_steps++;
+                    p = q + 1;
+                    continue;
                 }
-                st->op     = JIT_TOK_OPT_LIT_PLUS;
-                st->lit    = lit;
-                st->lo     = lo;
-                st->hi     = hi;
-                st->cflags = cf;
-                out->num_steps++;
-                p = q + 3;
+                else {
+                    U8 lit = 0;
+                    if (!jit_tok_parse_lit_byte(&q, end, &lit)) return FALSE;
+                    jit_tok_skip_x(&q, end, is_ext);
+                    if (q >= end || *q != ')') return FALSE;
+                    st->op  = JIT_TOK_LOOKAHEAD_LIT;
+                    st->lit = lit;
+                    out->num_steps++;
+                    p = q + 1;
+                    continue;
+                }
+            }
+            if (p + 2 < end && p[1] == '?' && (p[2] == ':' || p[2] == '^')) {
+                const char *q = p + 3;
+                bool sub_ext = (p[2] == '^') ? FALSE : is_ext;
+                if (p[2] == '^') {
+                    while (q < end && *q != ':') {
+                        if (*q == 'x') {
+                            sub_ext = TRUE;
+                        }
+                        else if (*q != 'u' && *q != 'a' && *q != 'd' && *q != 'm') {
+                            return FALSE;
+                        }
+                        q++;
+                    }
+                    if (q >= end || *q != ':') return FALSE;
+                    q++;
+                }
+                /* Try single-cclass group (?^:[\x20\x09])+ / * / 1 (interpolated qr//) */
+                {
+                    const char *cq = q;
+                    U64 lo = 0, hi = 0;
+                    U8 cf = 0;
+                    jit_tok_skip_x(&cq, end, sub_ext);
+                    if (cq < end && (cq[0] == '['
+                        || (cq[0] == '\\' && cq + 2 <= end
+                            && (cq[1] == 'd' || cq[1] == 's' || cq[1] == 'w'
+                                || cq[1] == 'D' || cq[1] == 'S' || cq[1] == 'W')))
+                        && jit_tok_scan_cclass(&cq, end, &lo, &hi, &cf)) {
+                        jit_tok_skip_x(&cq, end, sub_ext);
+                        if (cq < end && *cq == ')') {
+                            cq++;
+                            jit_tok_skip_x(&cq, end, is_ext);
+                            st->lo     = lo;
+                            st->hi     = hi;
+                            st->cflags = cf;
+                            if (cq < end && *cq == '+') {
+                                st->op = JIT_TOK_CCLASS_PLUS;
+                                cq++;
+                            }
+                            else if (cq < end && *cq == '*') {
+                                st->op = JIT_TOK_CCLASS_STAR;
+                                cq++;
+                            }
+                            else if (cq < end && (*cq == '?' || *cq == '{')) {
+                                return FALSE;
+                            }
+                            else {
+                                st->op = JIT_TOK_CCLASS_1;
+                            }
+                            if (cq < end && (*cq == '?' || *cq == '+')) {
+                                return FALSE;
+                            }
+                            out->num_steps++;
+                            p = cq;
+                            continue;
+                        }
+                    }
+                }
+                /* Try optional (?:<lit><cclass>+)? */
+                {
+                    const char *oq = q;
+                    U8 lit = 0;
+                    U64 lo = 0, hi = 0;
+                    U8 cf = 0;
+                    jit_tok_skip_x(&oq, end, sub_ext);
+                    if (jit_tok_parse_lit_byte(&oq, end, &lit)) {
+                        jit_tok_skip_x(&oq, end, sub_ext);
+                        if (jit_tok_scan_cclass(&oq, end, &lo, &hi, &cf)) {
+                            jit_tok_skip_x(&oq, end, sub_ext);
+                            if (oq < end && *oq == '+') {
+                                oq++;
+                                jit_tok_skip_x(&oq, end, sub_ext);
+                                if (oq < end && *oq == ')') {
+                                    oq++;
+                                    jit_tok_skip_x(&oq, end, is_ext);
+                                    if (oq < end && *oq == '?') {
+                                        st->op     = JIT_TOK_OPT_LIT_PLUS;
+                                        st->lit    = lit;
+                                        st->lo     = lo;
+                                        st->hi     = hi;
+                                        st->cflags = cf;
+                                        out->num_steps++;
+                                        p = oq + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                /* Inline non-capturing group (must not be followed by quantifier) */
+                if (grp_sp >= 8) return FALSE;
+                grp_prev_ext[grp_sp] = is_ext;
+                grp_is_cap[grp_sp]   = FALSE;
+                grp_sp++;
+                is_ext = sub_ext;
+                p = q;
                 continue;
             }
-            if (in_cap || seen_cap || (p + 1 < end && p[1] == '?')) {
+            if (in_cap || seen_cap || (p + 1 < end && p[1] == '?') || grp_sp >= 8) {
                 return FALSE;
             }
             st->op = JIT_TOK_CAP_START;
             out->num_steps++;
+            grp_prev_ext[grp_sp] = is_ext;
+            grp_is_cap[grp_sp]   = TRUE;
+            grp_sp++;
             in_cap   = TRUE;
             seen_cap = TRUE;
             p++;
             continue;
         }
         if (p[0] == ')') {
-            if (!in_cap) return FALSE;
-            st->op = JIT_TOK_CAP_END;
-            out->num_steps++;
-            in_cap = FALSE;
+            bool was_cap;
+            if (grp_sp == 0) return FALSE;
+            grp_sp--;
+            is_ext  = grp_prev_ext[grp_sp];
+            was_cap = grp_is_cap[grp_sp];
+            if (was_cap) {
+                if (!in_cap) return FALSE;
+                st->op = JIT_TOK_CAP_END;
+                out->num_steps++;
+                in_cap = FALSE;
+            }
             p++;
+            /* Reject any quantifier on a closing group/capture */
+            {
+                const char *pq = p;
+                jit_tok_skip_x(&pq, end, is_ext);
+                if (pq < end && (*pq == '*' || *pq == '+' || *pq == '?' || *pq == '{')) {
+                    return FALSE;
+                }
+            }
             continue;
         }
         if (p[0] == '['
@@ -1545,6 +1723,7 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
             U64 lo = 0, hi = 0;
             U8 cf = 0;
             if (!jit_tok_scan_cclass(&p, end, &lo, &hi, &cf)) return FALSE;
+            jit_tok_skip_x(&p, end, is_ext);
             st->lo     = lo;
             st->hi     = hi;
             st->cflags = cf;
@@ -1572,6 +1751,7 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
         {
             U8 lit = 0;
             if (!jit_tok_parse_lit_byte(&p, end, &lit)) return FALSE;
+            jit_tok_skip_x(&p, end, is_ext);
             if (p < end && (*p == '*' || *p == '+' || *p == '?' || *p == '{')) {
                 return FALSE;
             }
@@ -1581,13 +1761,13 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
         }
     }
 
-    if (in_cap || out->num_steps == 0) return FALSE;
+    if (in_cap || grp_sp != 0 || out->num_steps == 0) return FALSE;
     out->has_cap = seen_cap ? 1 : 0;
     if ((U32)out->has_cap != RX_NPARENS(rx)) return FALSE;
 
     /* Strict determinism verification: every '+' or '*' greedy step must be disjoint
-     * from the leading byte/cclass of any following consuming step so greedy
-     * scanning matches Perl's NFA without backtracking. */
+     * from the leading byte/cclass of any following consuming or lookahead step so
+     * greedy scanning matches Perl's NFA without backtracking. */
     for (i = 0; i < out->num_steps; i++) {
         const JitTokRxStep *si = &out->steps[i];
         U8 j;
@@ -1600,14 +1780,16 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
             if (sj->op == JIT_TOK_CAP_START || sj->op == JIT_TOK_CAP_END) {
                 continue;
             }
-            if (sj->op == JIT_TOK_LITERAL || sj->op == JIT_TOK_OPT_LIT_PLUS) {
+            if (sj->op == JIT_TOK_LITERAL || sj->op == JIT_TOK_OPT_LIT_PLUS
+                || sj->op == JIT_TOK_LOOKAHEAD_LIT) {
                 bool fb = FALSE;
                 if (jit_tok_bit_match(si, sj->lit, &fb) || fb) {
                     return FALSE;
                 }
             }
             else if (sj->op == JIT_TOK_CCLASS_1 || sj->op == JIT_TOK_CCLASS_PLUS
-                     || sj->op == JIT_TOK_CCLASS_STAR) {
+                     || sj->op == JIT_TOK_CCLASS_STAR
+                     || sj->op == JIT_TOK_LOOKAHEAD_CCLASS) {
                 if ((si->lo & sj->lo) != 0 || (si->hi & sj->hi) != 0) {
                     return FALSE;
                 }
@@ -1616,14 +1798,17 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
                     return FALSE;
                 }
             }
-            break;
+            if (sj->op != JIT_TOK_LOOKAHEAD_LIT && sj->op != JIT_TOK_LOOKAHEAD_CCLASS) {
+                break;
+            }
         }
     }
     return TRUE;
 }
 
 bool
-jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
+jit_sv_match_tok_rx(pTHX_ SV *target, JitTokRxSpec *spec,
+                    SV *re_sv, IV *out_matched)
 {
     const U8 *pv;
     STRLEN len;
@@ -1641,7 +1826,7 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
     pm = spec->pm_op;
     if (UNLIKELY(SvGMAGICAL(target) || SvAMAGIC(target)
                  || !SvPOK(target) || SvUTF8(target))) {
-        return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+        return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
     }
 
     pv  = (const U8 *)SvPVX_const(target);
@@ -1670,7 +1855,7 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
         case JIT_TOK_CCLASS_1:
             if (p >= (SSize_t)len || !jit_tok_bit_match(st, pv[p], &need_fallback)) {
                 if (UNLIKELY(need_fallback)) {
-                    return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                    return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
                 }
                 goto no_match;
             }
@@ -1679,7 +1864,7 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
         case JIT_TOK_CCLASS_PLUS:
             if (p >= (SSize_t)len || !jit_tok_bit_match(st, pv[p], &need_fallback)) {
                 if (UNLIKELY(need_fallback)) {
-                    return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                    return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
                 }
                 goto no_match;
             }
@@ -1688,7 +1873,7 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
                 p++;
             }
             if (UNLIKELY(need_fallback)) {
-                return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
             }
             break;
         case JIT_TOK_CCLASS_STAR:
@@ -1696,14 +1881,14 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
                 p++;
             }
             if (UNLIKELY(need_fallback)) {
-                return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
             }
             break;
         case JIT_TOK_OPT_LIT_PLUS:
             if (p + 1 < (SSize_t)len && pv[p] == st->lit) {
                 bool ok1 = jit_tok_bit_match(st, pv[p + 1], &need_fallback);
                 if (UNLIKELY(need_fallback)) {
-                    return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                    return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
                 }
                 if (ok1) {
                     p += 2;
@@ -1711,9 +1896,22 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
                         p++;
                     }
                     if (UNLIKELY(need_fallback)) {
-                        return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+                        return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
                     }
                 }
+            }
+            break;
+        case JIT_TOK_LOOKAHEAD_LIT:
+            if (p >= (SSize_t)len || pv[p] != st->lit) {
+                goto no_match;
+            }
+            break;
+        case JIT_TOK_LOOKAHEAD_CCLASS:
+            if (p >= (SSize_t)len || !jit_tok_bit_match(st, pv[p], &need_fallback)) {
+                if (UNLIKELY(need_fallback)) {
+                    return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
+                }
+                goto no_match;
             }
             break;
         case JIT_TOK_CAP_START:
@@ -1723,13 +1921,13 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
             cap_e = p;
             break;
         default:
-            return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+            return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
         }
     }
 
     /* Fall back on zero-width matches so MGf_MINMATCH /g rules stay exact */
     if (UNLIKELY(p == start_pos)) {
-        return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+        return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
     }
 
     /* Update pos($target) */
@@ -1737,23 +1935,43 @@ jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec, IV *out_matched)
         sv_magic(target, NULL, PERL_MAGIC_regex_global, NULL, 0);
         mg = mg_find(target, PERL_MAGIC_regex_global);
         if (!mg) {
-            return jit_sv_match_general(aTHX_ target, pm, NULL, NULL, out_matched);
+            return jit_sv_match_general(aTHX_ target, pm, spec->regcomp_op, re_sv, out_matched);
         }
     }
     mg->mg_len    = p;
     mg->mg_flags &= ~(MGf_MINMATCH | MGf_BYTES);
 
     /* Update PL_curpm and rx capture spans (with zero-copy COW fast path) */
-    rx = PM_GETRE(pm);
-    if (UNLIKELY(!rx)) {
-        return FALSE;
+    if (spec->is_dyn_qr) {
+        REGEXP *cur_re;
+        if (!spec->expected_rx) {
+            return FALSE;
+        }
+        if (!spec->priv_rx || SvREFCNT(spec->priv_rx) > 2) {
+            REGEXP *fresh = Perl_reg_temp_copy(aTHX_ NULL, spec->expected_rx);
+            if (!fresh) return FALSE;
+            if (spec->priv_rx) ReREFCNT_dec(spec->priv_rx);
+            spec->priv_rx = fresh;
+        }
+        cur_re = PM_GETRE(pm);
+        if (cur_re != spec->priv_rx) {
+            PM_SETRE(pm, ReREFCNT_inc(spec->priv_rx));
+            if (cur_re) ReREFCNT_dec(cur_re);
+        }
+        rx = spec->priv_rx;
     }
-    if (UNLIKELY(SvREFCNT(rx) > 1)) {
-        REGEXP *fresh = Perl_reg_temp_copy(aTHX_ NULL, rx);
-        if (!fresh) return FALSE;
-        PM_SETRE(pm, fresh);
-        ReREFCNT_dec(rx);
-        rx = fresh;
+    else {
+        rx = PM_GETRE(pm);
+        if (UNLIKELY(!rx)) {
+            return FALSE;
+        }
+        if (UNLIKELY(SvREFCNT(rx) > 1)) {
+            REGEXP *fresh = Perl_reg_temp_copy(aTHX_ NULL, rx);
+            if (!fresh) return FALSE;
+            PM_SETRE(pm, fresh);
+            ReREFCNT_dec(rx);
+            rx = fresh;
+        }
     }
     if (UNLIKELY(RX_MATCH_COPIED(rx))) {
         Safefree(RX_SUBBEG(rx));

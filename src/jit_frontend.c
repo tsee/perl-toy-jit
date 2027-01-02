@@ -1434,16 +1434,23 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
 
             if (is_dyn_qr) {
                 OP *re_op = (op->op_flags & OPf_KIDS) ? cUNOPx(op)->op_first : NULL;
+                SV *re_sv = NULL;
                 if (sp < 1 || stk[sp - 1].type != JT_SV) {
                     return FALSE;
                 }
                 if (re_op && re_op->op_type == OP_PADSV && re_op->op_targ != 0) {
-                    SV *re_sv = PL_curpad[re_op->op_targ];
-                    if (re_sv && SvROK(re_sv) && !SvGMAGICAL(re_sv)) {
-                        REGEXP *cand = SvRX(re_sv);
-                        if (cand && (SV *)cand == SvRV(re_sv)) {
-                            rx = cand;
-                        }
+                    re_sv = PL_curpad[re_op->op_targ];
+                }
+                else if (re_op && re_op->op_type == OP_GVSV) {
+                    GV *gv = cGVOPx_gv(re_op);
+                    if (gv && isGV(gv)) {
+                        re_sv = GvSV(gv);
+                    }
+                }
+                if (re_sv && SvROK(re_sv) && !SvGMAGICAL(re_sv)) {
+                    REGEXP *cand = SvRX(re_sv);
+                    if (cand && (SV *)cand == SvRV(re_sv)) {
+                        rx = cand;
                     }
                 }
                 re_val = stk[--sp].val_id;
@@ -1502,15 +1509,17 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 fe->fn->insns[res_id].imm_u32 = spec_idx;
                 fe->fn->insns[res_id].snap_id = snap_id;
             }
-            else if (!is_dyn_qr
-                     && rx != NULL
+            else if (rx != NULL
                      && fe->fn->num_tok_rx_specs < JIT_MAX_TOK_RX_SPECS
                      && jit_analyze_tok_rx(aTHX_ pm, rx,
                                            &fe->fn->tok_rx_specs[fe->fn->num_tok_rx_specs])) {
                 U16 tok_idx = fe->fn->num_tok_rx_specs++;
+                fe->fn->tok_rx_specs[tok_idx].is_dyn_qr   = is_dyn_qr ? 1 : 0;
+                fe->fn->tok_rx_specs[tok_idx].expected_rx = is_dyn_qr ? rx : NULL;
+                fe->fn->tok_rx_specs[tok_idx].regcomp_op  = is_dyn_qr ? op : NULL;
                 res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_MATCH_TOK,
                                      (want == OPf_WANT_SCALAR) ? JT_BOOL : JT_VOID,
-                                     target_val, -1);
+                                     target_val, is_dyn_qr ? re_val : -1);
                 if (res_id < 0) return FALSE;
                 fe->fn->insns[res_id].imm_u32 = tok_idx;
                 fe->fn->insns[res_id].snap_id = snap_id;

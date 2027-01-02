@@ -1503,16 +1503,35 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             }
 
             case JIR_SV_MATCH_TOK: {
-                const JitTokRxSpec *tspec = &reg->tok_rx_specs[ins->imm_u32];
+                JitTokRxSpec *tspec = &reg->tok_rx_specs[ins->imm_u32];
+                ir_ref re_ref = ir_CONST_ADDR(NULL);
                 ir_ref ok, if_fail;
+                if (tspec->is_dyn_qr && ins->op2 >= 0) {
+                    ir_ref re_sv = val_map[ins->op2];
+                    ir_ref rf = ir_LOAD_U32(ir_ADD_OFFSET(re_sv, (intptr_t)JIT_OFF_SV_FLAGS));
+                    ir_ref if_rok = ir_IF(ir_EQ(ir_AND_U32(rf, ir_CONST_U32(SVf_ROK | SVs_GMG)),
+                                                ir_CONST_U32(SVf_ROK)));
+                    ir_ref rv, if_same_rx;
+                    ir_IF_FALSE_cold(if_rok);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_TRUE(if_rok);
+                    rv = ir_LOAD_A(ir_ADD_OFFSET(re_sv, (intptr_t)JIT_OFF_SV_RV));
+                    if_same_rx = ir_IF(ir_NE(rv, ir_CONST_ADDR(tspec->expected_rx)));
+                    ir_IF_TRUE_cold(if_same_rx);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_same_rx);
+                    re_ref = re_sv;
+                }
 #ifdef MULTIPLICITY
-                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_match_tok_rx),
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_sv_match_tok_rx),
                                thx_ref, val_map[ins->op1],
-                               ir_CONST_ADDR(tspec), scratch_iv_slot);
+                               ir_CONST_ADDR(tspec), re_ref, scratch_iv_slot);
 #else
-                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_match_tok_rx),
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_match_tok_rx),
                                val_map[ins->op1],
-                               ir_CONST_ADDR(tspec), scratch_iv_slot);
+                               ir_CONST_ADDR(tspec), re_ref, scratch_iv_slot);
 #endif
                 if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
                 ir_IF_TRUE_cold(if_fail);

@@ -76,14 +76,16 @@ typedef struct {
     SV     *buf_sv;
 } JitSubstSpec;
 
-#define JIT_TOK_MAX_STEPS    8
-#define JIT_TOK_LITERAL      1
-#define JIT_TOK_CCLASS_1     2
-#define JIT_TOK_CCLASS_PLUS  3
-#define JIT_TOK_CCLASS_STAR  4
-#define JIT_TOK_OPT_LIT_PLUS 5
-#define JIT_TOK_CAP_START    6
-#define JIT_TOK_CAP_END      7
+#define JIT_TOK_MAX_STEPS        12
+#define JIT_TOK_LITERAL          1
+#define JIT_TOK_CCLASS_1         2
+#define JIT_TOK_CCLASS_PLUS      3
+#define JIT_TOK_CCLASS_STAR      4
+#define JIT_TOK_OPT_LIT_PLUS     5
+#define JIT_TOK_CAP_START        6
+#define JIT_TOK_CAP_END          7
+#define JIT_TOK_LOOKAHEAD_LIT    8
+#define JIT_TOK_LOOKAHEAD_CCLASS 9
 
 typedef struct {
     U8  op;
@@ -95,9 +97,13 @@ typedef struct {
 
 typedef struct {
     PMOP        *pm_op;
+    REGEXP      *expected_rx;
+    REGEXP      *priv_rx;
+    OP          *regcomp_op;
     U8           num_steps;
     U8           has_cap;
     U8           is_continue;
+    U8           is_dyn_qr;
     JitTokRxStep steps[JIT_TOK_MAX_STEPS];
 } JitTokRxSpec;
 
@@ -574,8 +580,8 @@ bool jit_classify_capture_gv(pTHX_ GV *gv, I32 *out_paren);
 bool jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
                           SV *re_sv, IV *out_matched);
 bool jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out);
-bool jit_sv_match_tok_rx(pTHX_ SV *target, const JitTokRxSpec *spec,
-                         IV *out_matched);
+bool jit_sv_match_tok_rx(pTHX_ SV *target, JitTokRxSpec *spec,
+                         SV *re_sv, IV *out_matched);
 bool jit_sv_pos_get(pTHX_ SV *sv, SV *targ, SV **out_sv);
 bool jit_sv_pos_set(pTHX_ SV *target, SV *val_sv, IV val_iv, bool is_iv);
 SV  *jit_rx_capture_get(pTHX_ GV *gv, I32 paren, SV *scratch);

@@ -485,3 +485,15 @@ Revision history for Perl::JIT
         src/jit_stateful_sub.c + jit_rt_ops.c (compiling
         TOML::Tiny::Tokenizer::new and standard Perl OO constructors natively).
       - Add t/44-m29-hash-slurp-constructors.t.
+    - M30: extended `/x`, lookahead, and dynamic `qr/\G.../x` token scanner:
+      - Extend jit_analyze_tok_rx() and jit_sv_match_tok_rx() in
+        src/jit_rt_text.c to support `/x` whitespace and `#` comment skipping,
+        `\xHH`/`\ `/`\#` literal escapes, nested `(?^flags:...)`/`(?:...)`
+        interpolated `qr//` sub-patterns (including quantified single-cclass
+        groups like `$WS+`), and deterministic positive lookaheads `(?=...)`
+        with disjointness verification.
+      - Support dynamic `qr//` variables (`state`/`my`/`our` `$re`) in
+        JIR_SV_MATCH_TOK across src/jit_frontend.c, src/jit_cg_ops.c,
+        src/jit_codegen_ir.c, and src/jit_runtime.[ch] with inline `expected_rx`
+        guards and private `priv_rx` copies for zero-mutation capture updates.
+      - Add t/45-m30-tok-rx-extended-qr.t.
