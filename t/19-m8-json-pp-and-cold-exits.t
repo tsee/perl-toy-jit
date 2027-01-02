@@ -405,12 +405,12 @@ use JSON::PP;
             my $v = $arr->[$i];
             $i++;
             if ($v < 0) {
-                # Cold branch with unsupported sprintf + return
-                return sprintf("NEG:%d:%d", $v, $acc);
+                # Cold branch with unsupported pack + return
+                return pack("A*", "NEG:$v:$acc");
             }
             elsif ($flag && $v == 999) {
                 # Cold branch inside elsif block (depth 1) that continues loop
-                push @cold_hits, sprintf("HIT:%d", $i);
+                push @cold_hits, pack("A*", "HIT:$i");
                 next;
             }
             if ($v == 50 || $v == 60) {
@@ -418,7 +418,7 @@ use JSON::PP;
                 if (!$flag || $v == 60) {
                     # Nested cold branch at block depth 2 (continues loop)
                     my $tag = "NEST";
-                    push @cold_hits, sprintf("%s:%d", $tag, $v);
+                    push @cold_hits, pack("A*", "$tag:$v");
                 }
             }
             $acc += $v;

@@ -474,6 +474,14 @@ bool jit_sv_trans_ascii(pTHX_ SV *sv, JitTransSpec *spec, IV *out_count);
 bool jit_analyze_subst_op(pTHX_ const OP *op, JitSubstSpec *spec);
 bool jit_sv_subst_ascii(pTHX_ SV *sv, SV *repl_sv, JitSubstSpec *spec,
                         SV **out_sv_ptr, IV *out_bool_ptr);
+bool jit_classify_capture_gv(pTHX_ GV *gv, I32 *out_paren);
+bool jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
+                          SV *re_sv, IV *out_matched);
+bool jit_sv_pos_get(pTHX_ SV *sv, SV **out_sv);
+bool jit_sv_pos_set(pTHX_ SV *target, SV *val_sv, IV val_iv, bool is_iv);
+SV  *jit_rx_capture_get(pTHX_ GV *gv, I32 paren);
+SV  *jit_sv_join(pTHX_ const JitAnonRuntime *rt, const JitValue *vals);
+SV  *jit_sv_sprintf(pTHX_ const JitAnonRuntime *rt, const JitValue *vals);
 bool jit_sv_append_sv(pTHX_ SV *dst, SV *src);
 bool jit_sv_multiconcat_n(pTHX_ SV *dst, const OP *op, const JitValue *args,
                           U32 type_mask, U8 nargs);

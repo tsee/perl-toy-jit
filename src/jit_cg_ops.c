@@ -342,11 +342,15 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 break;
 
             case JIR_ANONHASH:
-            case JIR_ANONLIST: {
+            case JIR_ANONLIST:
+            case JIR_SV_JOIN:
+            case JIR_SV_SPRINTF: {
                 const JitAnonSite *as = &cg->fn->anon_sites[ins->imm_u32];
                 const JitAnonRuntime *rt = &reg->anon_sites[ins->imm_u32];
-                void *helper = (ins->op == JIR_ANONHASH)
-                               ? (void *)jit_new_anonhash : (void *)jit_new_anonlist;
+                void *helper = (ins->op == JIR_ANONHASH) ? (void *)jit_new_anonhash
+                             : ((ins->op == JIR_ANONLIST) ? (void *)jit_new_anonlist
+                                : ((ins->op == JIR_SV_JOIN) ? (void *)jit_sv_join
+                                   : (void *)jit_sv_sprintf));
                 U8 ai;
                 for (ai = 0; ai < as->nitems; ai++) {
                     if (as->item_vals[ai] < 0) {
@@ -1495,6 +1499,87 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
                                         &cg->fn->snaps[ins->snap_id], live_buf, val_map);
                 ir_IF_FALSE(if_fail);
+                break;
+            }
+
+            case JIR_SV_MATCH_GENERAL: {
+                bool is_dyn = (ins->imm_u8 & 1) ? TRUE : FALSE;
+                ir_ref rc_ref = ir_CONST_ADDR(is_dyn ? (void *)(intptr_t)ins->imm_i64 : NULL);
+                ir_ref re_ref = is_dyn ? val_map[ins->op2] : ir_CONST_ADDR(NULL);
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_6(IR_BOOL, ir_CONST_ADDR(jit_sv_match_general),
+                               thx_ref, val_map[ins->op1],
+                               ir_CONST_ADDR(ins->imm_ptr), rc_ref, re_ref,
+                               scratch_iv_slot);
+#else
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_sv_match_general),
+                               val_map[ins->op1],
+                               ir_CONST_ADDR(ins->imm_ptr), rc_ref, re_ref,
+                               scratch_iv_slot);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                if (ins->type == JT_BOOL) {
+                    val_map[cur] = ir_NE(ir_LOAD_I64(scratch_iv_slot), ir_CONST_I64(0));
+                }
+                break;
+            }
+
+            case JIR_SV_POS_GET: {
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_get),
+                               thx_ref, val_map[ins->op1], scratch_sv_slot);
+#else
+                ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_get),
+                               val_map[ins->op1], scratch_sv_slot);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                val_map[cur] = ir_LOAD_A(scratch_sv_slot);
+                break;
+            }
+
+            case JIR_SV_POS_SET: {
+                bool is_iv = ins->imm_u8 ? TRUE : FALSE;
+                ir_ref sv_arg = is_iv ? ir_CONST_ADDR(NULL) : val_map[ins->op2];
+                ir_ref iv_arg = is_iv ? val_map[ins->op2] : ir_CONST_I64(0);
+                ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_set),
+                               thx_ref, val_map[ins->op1], sv_arg, iv_arg,
+                               ir_CONST_BOOL(is_iv ? 1 : 0));
+#else
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_pos_set),
+                               val_map[ins->op1], sv_arg, iv_arg,
+                               ir_CONST_BOOL(is_iv ? 1 : 0));
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                break;
+            }
+
+            case JIR_RX_CAPTURE: {
+                I32 paren = (I32)ins->imm_u32;
+#ifdef MULTIPLICITY
+                val_map[cur] = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_rx_capture_get),
+                                         thx_ref, ir_CONST_ADDR(ins->imm_ptr),
+                                         ir_CONST_I32(paren));
+#else
+                val_map[cur] = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_rx_capture_get),
+                                         ir_CONST_ADDR(ins->imm_ptr),
+                                         ir_CONST_I32(paren));
+#endif
                 break;
             }
 

@@ -1079,7 +1079,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 fn_has_mortals   = TRUE;
             }
             if (op == JIR_ANONHASH || op == JIR_ANONLIST
-                || op == JIR_SV_BLESSED || op == JIR_SV_REFTYPE) {
+                || op == JIR_SV_BLESSED || op == JIR_SV_REFTYPE
+                || op == JIR_SV_MATCH_GENERAL || op == JIR_SV_POS_GET
+                || op == JIR_RX_CAPTURE || op == JIR_SV_JOIN
+                || op == JIR_SV_SPRINTF) {
                 fn_has_mortals = TRUE;
             }
             if ((((op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV) && fn.insns[iu].imm_u8 == 0)

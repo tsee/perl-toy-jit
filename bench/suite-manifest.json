@@ -133,6 +133,13 @@
     "script": "bench/macro/d_oo_callgraph.pl"
   },
   {
+    "id": "d_lexer_tokenizer",
+    "tier": "D",
+    "milestone": "M21",
+    "kind": "steady",
+    "script": "bench/macro/d_lexer_tokenizer.pl"
+  },
+  {
     "id": "e_cold_startup",
     "tier": "E",
     "milestone": "M0",

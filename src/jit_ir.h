@@ -196,6 +196,14 @@ typedef enum {
     JIR_SV_BLESSED,
     JIR_SV_REFTYPE,
 
+    /* M21 tokenizer & regex-loop compilation: general match, pos, captures, join/sprintf */
+    JIR_SV_MATCH_GENERAL,
+    JIR_SV_POS_GET,
+    JIR_SV_POS_SET,
+    JIR_RX_CAPTURE,
+    JIR_SV_JOIN,
+    JIR_SV_SPRINTF,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,

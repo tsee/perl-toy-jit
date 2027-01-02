@@ -1307,3 +1307,571 @@ jit_sv_subst_ascii(pTHX_ SV *sv, SV *repl_sv, JitSubstSpec *spec,
     return TRUE;
 }
 
+/* =========================================================================
+ * M21: General OP_MATCH, OP_POS, $1/$2/$& capture reads, OP_JOIN, OP_SPRINTF
+ * ========================================================================= */
+
+bool
+jit_classify_capture_gv(pTHX_ GV *gv, I32 *out_paren)
+{
+    const char *name;
+    STRLEN len;
+    if (!gv || !isGV_with_GP(gv) || !GvGP(gv) || GvSTASH(gv) != PL_defstash) {
+        return FALSE;
+    }
+    name = GvNAME(gv);
+    len  = GvNAMELEN(gv);
+    if (!name || len == 0) {
+        return FALSE;
+    }
+    if (len == 1) {
+        if (name[0] == '&') { if (out_paren) *out_paren = 0;  return TRUE; }
+        if (name[0] == '`') { if (out_paren) *out_paren = -2; return TRUE; }
+        if (name[0] == '\'') { if (out_paren) *out_paren = -1; return TRUE; }
+        if (name[0] == '+') { if (out_paren) *out_paren = -3; return TRUE; }
+        if (name[0] >= '1' && name[0] <= '9') {
+            if (out_paren) *out_paren = (I32)(name[0] - '0');
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (len == 2 && name[0] >= '1' && name[0] <= '9'
+        && name[1] >= '0' && name[1] <= '9') {
+        if (out_paren) *out_paren = (I32)((name[0] - '0') * 10 + (name[1] - '0'));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool
+jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
+                     SV *re_sv, IV *out_matched)
+{
+    REGEXP *rx;
+    U8 want;
+    OP *saved_op;
+    bool is_stacked;
+
+    if (!target || !pm || SvGMAGICAL(target) || SvAMAGIC(target)) {
+        return FALSE;
+    }
+    if (!SvOK(target) && ckWARN(WARN_UNINITIALIZED)) {
+        return FALSE;
+    }
+    want = (U8)(pm->op_flags & OPf_WANT);
+    if (want != OPf_WANT_SCALAR && want != OPf_WANT_VOID) {
+        return FALSE;
+    }
+    if (pm->op_pmflags & PMf_ONCE) {
+        return FALSE;
+    }
+    if (regcomp_op) {
+        if (!re_sv || !SvROK(re_sv) || SvGMAGICAL(re_sv)) {
+            return FALSE;
+        }
+        rx = SvRX(re_sv);
+        if (!rx || (SV *)rx != SvRV(re_sv)) {
+            return FALSE;
+        }
+    }
+    else {
+        rx = PM_GETRE(pm);
+        if (!rx) {
+            return FALSE;
+        }
+    }
+    if (RX_EXTFLAGS(rx) & RXf_EVAL_SEEN) {
+        return FALSE;
+    }
+
+    is_stacked = (pm->op_flags & OPf_STACKED) ? TRUE : FALSE;
+    {
+        SV **swap_slot = NULL;
+        SV *saved_slot_sv = NULL;
+        if (!is_stacked) {
+            if (pm->op_targ == 0) {
+                if (GvSV(PL_defgv) != target) {
+                    swap_slot     = &GvSV(PL_defgv);
+                    saved_slot_sv = *swap_slot;
+                    *swap_slot    = target;
+                }
+            }
+            else if (!PL_curpad) {
+                return FALSE;
+            }
+            else if (PL_curpad[pm->op_targ] != target) {
+                swap_slot     = &PL_curpad[pm->op_targ];
+                saved_slot_sv = *swap_slot;
+                *swap_slot    = target;
+            }
+        }
+
+        saved_op = PL_op;
+        if (is_stacked) {
+            rpp_extend(regcomp_op ? 2 : 1);
+            rpp_push_1(target);
+        }
+        if (regcomp_op) {
+            rpp_extend(1);
+            rpp_push_1(re_sv);
+            PL_op = regcomp_op;
+            PL_op = PL_op->op_ppaddr(aTHX);
+            if (UNLIKELY(PL_op != (OP *)pm)) {
+                if (is_stacked) {
+                    rpp_popfree_1();
+                }
+                if (swap_slot) {
+                    *swap_slot = saved_slot_sv;
+                }
+                PL_op = saved_op;
+                return FALSE;
+            }
+        }
+        else {
+            PL_op = (OP *)pm;
+        }
+
+        (void)PL_op->op_ppaddr(aTHX);
+        if (swap_slot) {
+            *swap_slot = saved_slot_sv;
+        }
+        if (want == OPf_WANT_SCALAR) {
+            SV *res = *PL_stack_sp;
+            if (out_matched) {
+                *out_matched = (res && SvTRUE_NN(res)) ? 1 : 0;
+            }
+            rpp_popfree_1();
+        }
+        else if (out_matched) {
+            *out_matched = 0;
+        }
+        PL_op = saved_op;
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_pos_get(pTHX_ SV *sv, SV **out_sv)
+{
+    MAGIC *mg;
+    SSize_t off;
+    if (!sv || !out_sv || SvGMAGICAL(sv) || SvROK(sv)) {
+        return FALSE;
+    }
+    mg = SvMAGICAL(sv) ? mg_find(sv, PERL_MAGIC_regex_global) : NULL;
+    if (!mg || mg->mg_len < 0) {
+        *out_sv = &PL_sv_undef;
+        return TRUE;
+    }
+    off = mg->mg_len;
+    if (SvUTF8(sv) && (mg->mg_flags & MGf_BYTES)) {
+        off = (SSize_t)sv_pos_b2u_flags(sv, (STRLEN)off, 0);
+    }
+    *out_sv = sv_2mortal(newSViv((IV)off));
+    return TRUE;
+}
+
+bool
+jit_sv_pos_set(pTHX_ SV *target, SV *val_sv, IV val_iv, bool is_iv)
+{
+    MAGIC *mg;
+    STRLEN blen = 0;
+    SSize_t pos_val;
+    bool is_undef = FALSE;
+
+    if (!target || SvREADONLY(target) || (SvFLAGS(target) & SVf_PROTECT)
+        || SvGMAGICAL(target) || SvROK(target) || SvTYPE(target) > SVt_PVMG) {
+        return FALSE;
+    }
+    if (!is_iv) {
+        if (!val_sv || SvGMAGICAL(val_sv) || SvAMAGIC(val_sv)) {
+            return FALSE;
+        }
+        if (!SvOK(val_sv)) {
+            is_undef = TRUE;
+        }
+        else {
+            if (SvROK(val_sv)) return FALSE;
+            if (!SvIOK(val_sv) && !SvNOK(val_sv) && ckWARN(WARN_NUMERIC)) {
+                return FALSE;
+            }
+            val_iv = SvIV_nomg(val_sv);
+        }
+    }
+
+    if (is_undef) {
+        mg = SvMAGICAL(target) ? mg_find(target, PERL_MAGIC_regex_global) : NULL;
+        if (mg) {
+            mg->mg_len = -1;
+        }
+        return TRUE;
+    }
+
+    if (!SvOK(target)) {
+        if (ckWARN(WARN_UNINITIALIZED)) {
+            return FALSE;
+        }
+        blen = 0;
+    }
+    else {
+        (void)SvPV_nomg_const(target, blen);
+    }
+
+    if (SvUTF8(target)) {
+        STRLEN ulen = sv_len_utf8_nomg(target);
+        if (val_iv < 0) {
+            val_iv += (IV)ulen;
+            if (val_iv < 0) val_iv = 0;
+        }
+        else if ((UV)val_iv > (UV)ulen) {
+            val_iv = (IV)ulen;
+        }
+        pos_val = (SSize_t)val_iv;
+    }
+    else {
+        if (val_iv < 0) {
+            val_iv += (IV)blen;
+            if (val_iv < 0) val_iv = 0;
+        }
+        else if ((UV)val_iv > (UV)blen) {
+            val_iv = (IV)blen;
+        }
+        pos_val = (SSize_t)val_iv;
+    }
+
+    mg = SvMAGICAL(target) ? mg_find(target, PERL_MAGIC_regex_global) : NULL;
+    if (!mg) {
+        sv_magic(target, NULL, PERL_MAGIC_regex_global, NULL, 0);
+        mg = mg_find(target, PERL_MAGIC_regex_global);
+        if (!mg) {
+            return FALSE;
+        }
+    }
+    mg->mg_len    = pos_val;
+    mg->mg_flags &= ~MGf_BYTES;
+    return TRUE;
+}
+
+SV *
+jit_rx_capture_get(pTHX_ GV *gv, I32 paren)
+{
+    if (paren >= 0) {
+        PMOP *pm = PL_curpm;
+        REGEXP *rx = pm ? PM_GETRE(pm) : NULL;
+        if (!rx) {
+            return &PL_sv_undef;
+        }
+        if ((U32)paren > RX_NPARENS(rx)) {
+            return &PL_sv_undef;
+        }
+        if (RX_SUBBEG(rx) != NULL && RX_SUBOFFSET(rx) == 0
+            && !(RX_EXTFLAGS(rx) & RXf_EVAL_SEEN)) {
+            SSize_t s = RX_OFFSp(rx)[paren].start;
+            SSize_t e = RX_OFFSp(rx)[paren].end;
+            SV *res;
+            if (s < 0 || e < s) {
+                return &PL_sv_undef;
+            }
+            res = sv_2mortal(newSVpvn(RX_SUBBEG(rx) + s, (STRLEN)(e - s)));
+            if (RX_MATCH_UTF8(rx)) {
+                SvUTF8_on(res);
+            }
+            return res;
+        }
+    }
+    if (gv && isGV_with_GP(gv)) {
+        SV *sv = GvSV(gv);
+        if (!sv) {
+            return &PL_sv_undef;
+        }
+        mg_get(sv);
+        return SvOK(sv) ? sv_mortalcopy(sv) : &PL_sv_undef;
+    }
+    return &PL_sv_undef;
+}
+
+static bool
+jit_join_append_scalar(pTHX_ SV *res, SV *sep_sv, bool *first_p,
+                       U8 type, JitValue val)
+{
+    if (!*first_p) {
+        sv_catsv_nomg(res, sep_sv);
+    }
+    else {
+        *first_p = FALSE;
+    }
+    if (type == 1) { /* JT_I64 */
+        char buf[32];
+        int n = snprintf(buf, sizeof(buf), "%" IVdf, val.iv);
+        if (n > 0) {
+            sv_catpvn(res, buf, (STRLEN)n);
+        }
+    }
+    else if (type == 2) { /* JT_F64 */
+        SV *tmp = sv_2mortal(newSVnv(val.nv));
+        sv_catsv_nomg(res, tmp);
+    }
+    else if (type == 3) { /* JT_BOOL */
+        if (val.iv) {
+            sv_catpvs(res, "1");
+        }
+    }
+    else { /* JT_SV */
+        SV *sv = val.sv;
+        if (sv && SvOK(sv)) {
+            sv_catsv_nomg(res, sv);
+        }
+    }
+    return TRUE;
+}
+
+SV *
+jit_sv_join(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
+{
+    U8 i;
+    SV *sep_sv;
+    SV *res;
+    bool first = TRUE;
+    bool warn_uninit = ckWARN(WARN_UNINITIALIZED) ? TRUE : FALSE;
+
+    if (!rt || !vals || rt->nitems < 1 || rt->nitems > JIT_ANON_MAX_ITEMS) {
+        return NULL;
+    }
+    /* Pre-validate separator and all elements before allocating so deopt is clean */
+    for (i = 0; i < rt->nitems; i++) {
+        U8 ty = rt->item_types[i];
+        if (ty == 4) { /* JT_SV */
+            SV *sv = vals[i].sv;
+            if (!sv || SvGMAGICAL(sv) || SvAMAGIC(sv)) {
+                return NULL;
+            }
+            if (!SvOK(sv) && warn_uninit) {
+                return NULL;
+            }
+        }
+        else if (ty == 5) { /* JT_AV */
+            AV *av = (AV *)vals[i].sv;
+            SSize_t k, fill;
+            if (i == 0 || !av
+                || (SvFLAGS(av) & JIT_AV_PLAIN_MASK) != JIT_AV_PLAIN_EXPECT) {
+                return NULL;
+            }
+            fill = AvFILLp(av);
+            for (k = 0; k <= fill; k++) {
+                SV *el = AvARRAY(av)[k];
+                if (!el || el == &PL_sv_undef) {
+                    if (warn_uninit) return NULL;
+                    continue;
+                }
+                if (SvGMAGICAL(el) || SvAMAGIC(el)) {
+                    return NULL;
+                }
+                if (!SvOK(el) && warn_uninit) {
+                    return NULL;
+                }
+            }
+        }
+        else if (ty != 1 && ty != 2 && ty != 3) {
+            return NULL;
+        }
+    }
+
+    if (rt->item_types[0] == 4) {
+        sep_sv = vals[0].sv;
+    }
+    else if (rt->item_types[0] == 1) {
+        sep_sv = sv_2mortal(newSViv(vals[0].iv));
+    }
+    else if (rt->item_types[0] == 2) {
+        sep_sv = sv_2mortal(newSVnv(vals[0].nv));
+    }
+    else {
+        sep_sv = vals[0].iv ? &PL_sv_yes : &PL_sv_no;
+    }
+
+    res = sv_2mortal(newSVpvs(""));
+    for (i = 1; i < rt->nitems; i++) {
+        U8 ty = rt->item_types[i];
+        if (ty == 5) { /* JT_AV */
+            AV *av = (AV *)vals[i].sv;
+            SSize_t k, fill = AvFILLp(av);
+            for (k = 0; k <= fill; k++) {
+                JitValue ev;
+                ev.sv = AvARRAY(av)[k] ? AvARRAY(av)[k] : &PL_sv_undef;
+                (void)jit_join_append_scalar(aTHX_ res, sep_sv, &first, 4, ev);
+            }
+        }
+        else {
+            (void)jit_join_append_scalar(aTHX_ res, sep_sv, &first, ty, vals[i]);
+        }
+    }
+    return res;
+}
+
+/* Verify that a sprintf format string uses only standard non-warning conversions
+ * matching the exact argument count, so do_sprintf cannot warn or croak. */
+static bool
+jit_sprintf_fmt_safe(const char *p, STRLEN len, U8 n_fmt_args, U8 *out_is_num)
+{
+    const char *end = p + len;
+    U8 needed = 0;
+    while (p < end) {
+        bool has_num_flag = FALSE;
+        int wdigits = 0, pdigits = 0;
+        char conv;
+        if (*p++ != '%') {
+            continue;
+        }
+        if (p >= end) {
+            return FALSE;
+        }
+        if (*p == '%') {
+            p++;
+            continue;
+        }
+        /* Flags */
+        while (p < end && (*p == ' ' || *p == '+' || *p == '-' || *p == '#' || *p == '0')) {
+            if (*p != '-') {
+                has_num_flag = TRUE;
+            }
+            p++;
+        }
+        /* Optional numeric width (cap at 4 digits to avoid huge allocs/OOM) */
+        while (p < end && *p >= '0' && *p <= '9') {
+            if (++wdigits > 4) return FALSE;
+            p++;
+        }
+        /* Optional precision */
+        if (p < end && *p == '.') {
+            p++;
+            while (p < end && *p >= '0' && *p <= '9') {
+                if (++pdigits > 4) return FALSE;
+                p++;
+            }
+        }
+        if (p >= end || needed >= n_fmt_args) {
+            return FALSE;
+        }
+        conv = *p++;
+        switch (conv) {
+        case 's':
+            if (has_num_flag) return FALSE;
+            out_is_num[needed] = 0;
+            needed++;
+            break;
+        case 'd': case 'i': case 'u': case 'x': case 'X':
+        case 'o': case 'b': case 'B': case 'f': case 'F': case 'e':
+        case 'E': case 'g': case 'G':
+            out_is_num[needed] = 1;
+            needed++;
+            break;
+        case 'c':
+            out_is_num[needed] = 2;
+            needed++;
+            break;
+        default:
+            return FALSE;
+        }
+    }
+    return (needed == n_fmt_args) ? TRUE : FALSE;
+}
+
+SV *
+jit_sv_sprintf(pTHX_ const JitAnonRuntime *rt, const JitValue *vals)
+{
+    SV *sargs[JIT_ANON_MAX_ITEMS];
+    U8 is_num[JIT_ANON_MAX_ITEMS];
+    U8 i;
+    SV *fmt_sv, *res;
+    const char *fpv;
+    STRLEN flen = 0;
+    bool warn_uninit = ckWARN(WARN_UNINITIALIZED) ? TRUE : FALSE;
+    bool warn_num    = ckWARN(WARN_NUMERIC) ? TRUE : FALSE;
+
+    if (!rt || !vals || rt->nitems < 1 || rt->nitems > JIT_ANON_MAX_ITEMS) {
+        return NULL;
+    }
+    for (i = 0; i < rt->nitems; i++) {
+        U8 ty = rt->item_types[i];
+        if (ty == 4) { /* JT_SV */
+            SV *sv = vals[i].sv;
+            if (!sv || SvGMAGICAL(sv) || SvAMAGIC(sv)) {
+                return NULL;
+            }
+            if (!SvOK(sv) && warn_uninit) {
+                return NULL;
+            }
+            if (i == 0 && SvROK(sv)) {
+                return NULL;
+            }
+        }
+        else if (ty != 1 && ty != 2 && ty != 3) {
+            return NULL;
+        }
+    }
+
+    if (rt->item_types[0] == 4) {
+        fmt_sv = vals[0].sv;
+    }
+    else if (rt->item_types[0] == 1) {
+        fmt_sv = sv_2mortal(newSViv(vals[0].iv));
+    }
+    else if (rt->item_types[0] == 2) {
+        fmt_sv = sv_2mortal(newSVnv(vals[0].nv));
+    }
+    else {
+        fmt_sv = vals[0].iv ? &PL_sv_yes : &PL_sv_no;
+    }
+
+    fpv = SvOK(fmt_sv) ? SvPV_nomg_const(fmt_sv, flen) : "";
+    if (!jit_sprintf_fmt_safe(fpv, flen, (U8)(rt->nitems - 1), is_num)) {
+        return NULL;
+    }
+
+    /* Guard numeric/char format args against numeric/utf8 warnings */
+    for (i = 1; i < rt->nitems; i++) {
+        U8 kind = is_num[i - 1];
+        if (kind == 0) continue;
+        if (rt->item_types[i] == 4) {
+            SV *sv = vals[i].sv;
+            if (SvROK(sv)) return NULL;
+            if (!SvIOK(sv) && !SvNOK(sv)
+                && (!looks_like_number(sv) || kind == 2)
+                && (warn_num || kind == 2)) {
+                return NULL;
+            }
+            if (kind == 2) {
+                IV cv = SvIV_nomg(sv);
+                if (cv < 0 || cv > 0x10FFFF) return NULL;
+            }
+        }
+        else if (kind == 2) {
+            if (rt->item_types[i] == 2) return NULL;
+            if (rt->item_types[i] == 1 && (vals[i].iv < 0 || vals[i].iv > 0x10FFFF)) {
+                return NULL;
+            }
+        }
+    }
+
+    sargs[0] = fmt_sv;
+    for (i = 1; i < rt->nitems; i++) {
+        U8 ty = rt->item_types[i];
+        if (ty == 4) {
+            sargs[i] = vals[i].sv;
+        }
+        else if (ty == 1) {
+            sargs[i] = sv_2mortal(newSViv(vals[i].iv));
+        }
+        else if (ty == 2) {
+            sargs[i] = sv_2mortal(newSVnv(vals[i].nv));
+        }
+        else {
+            sargs[i] = vals[i].iv ? &PL_sv_yes : &PL_sv_no;
+        }
+    }
+
+    res = sv_2mortal(newSV(0));
+    do_sprintf(res, (SSize_t)rt->nitems, sargs);
+    return res;
+}
+

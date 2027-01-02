@@ -194,6 +194,7 @@ typedef struct {
     FeInlineCall   inline_calls[JIT_MAX_INLINE_CALLS];
     U16            num_inline_calls;
     bool           has_perl_call;
+    bool           has_rx_capture;
     FePushSite     push_sites[JIT_MAX_PUSH_SITES];
     U16            num_push_sites;
     OP            *cold_exits[JIT_MAX_COLD_EXITS];

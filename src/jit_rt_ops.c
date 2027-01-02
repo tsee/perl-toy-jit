@@ -672,6 +672,14 @@ jit_sv_clear_padlocal(pTHX_ SV *sv)
     }
     if (UNLIKELY(SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT) || SvMAGICAL(sv))) {
         if (*jit_runtime_loop_catch_throw_addr() == 0) {
+            if (SvMAGICAL(sv) && !SvGMAGICAL(sv) && !SvRMAGICAL(sv)) {
+                if (mg_find(sv, PERL_MAGIC_regex_global)) {
+                    sv_unmagic(sv, PERL_MAGIC_regex_global);
+                }
+                if (mg_find(sv, PERL_MAGIC_utf8)) {
+                    sv_unmagic(sv, PERL_MAGIC_utf8);
+                }
+            }
             if (SvOK(sv) || SvROK(sv)) {
                 sv_set_undef(sv);
             }

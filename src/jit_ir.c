@@ -441,7 +441,9 @@ jit_ir_verify(const JitFunc *fn)
                 break;
             }
             case JIR_ANONHASH:
-            case JIR_ANONLIST: {
+            case JIR_ANONLIST:
+            case JIR_SV_JOIN:
+            case JIR_SV_SPRINTF: {
                 const JitAnonSite *as;
                 U8 ai;
                 if (ins->type != JT_SV || ins->snap_id < 0
@@ -456,9 +458,20 @@ jit_ir_verify(const JitFunc *fn)
                 if (ins->op == JIR_ANONHASH && (as->nitems & 1)) {
                     return FALSE;
                 }
+                if ((ins->op == JIR_SV_JOIN || ins->op == JIR_SV_SPRINTF)
+                    && as->nitems < 1) {
+                    return FALSE;
+                }
                 for (ai = 0; ai < as->nitems; ai++) {
                     if (ins->op == JIR_ANONHASH && ((ai & 1) == 0)
                         && as->const_keys[ai / 2] != NULL) {
+                        continue;
+                    }
+                    if (ins->op == JIR_SV_JOIN && ai > 0
+                        && (JitType)as->item_types[ai] == JT_AV) {
+                        if (!jit_ir_valid_val(fn, as->item_vals[ai], JT_AV)) {
+                            return FALSE;
+                        }
                         continue;
                     }
                     if (!jit_ir_valid_val(fn, as->item_vals[ai], (JitType)as->item_types[ai])) {
@@ -467,6 +480,36 @@ jit_ir_verify(const JitFunc *fn)
                 }
                 break;
             }
+            case JIR_SV_MATCH_GENERAL:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !ins->imm_ptr
+                    || (ins->type != JT_BOOL && ins->type != JT_VOID)
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                if ((ins->imm_u8 & 1)
+                    && (!ins->imm_i64 || !jit_ir_valid_val(fn, ins->op2, JT_SV))) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_POS_GET:
+                if (ins->type != JT_SV || ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_POS_SET:
+                if (ins->type != JT_VOID || ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, ins->imm_u8 ? JT_I64 : JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_RX_CAPTURE:
+                if (ins->type != JT_SV || !ins->imm_ptr) {
+                    return FALSE;
+                }
+                break;
             case JIR_BLESS:
                 if (ins->type != JT_SV || ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
                     || !jit_ir_valid_val(fn, ins->op1, JT_SV)
@@ -1009,6 +1052,10 @@ jit_ir_op_effects(JitIrOp op)
     case JIR_DIV_F64_GUARDED:
     case JIR_ANONHASH:
     case JIR_ANONLIST:
+    case JIR_SV_JOIN:
+    case JIR_SV_SPRINTF:
+    case JIR_SV_POS_GET:
+    case JIR_RX_CAPTURE:
         return JIT_EFF_MAY_CROAK;
 
     case JIR_BLESS:
@@ -1033,6 +1080,8 @@ jit_ir_op_effects(JitIrOp op)
 
     case JIR_SV_TRANS:
     case JIR_SV_SUBST:
+    case JIR_SV_MATCH_GENERAL:
+    case JIR_SV_POS_SET:
         return JIT_EFF_MAY_CROAK | JIT_EFF_MAY_MUTATE_SV;
 
     case JIR_AV_STORE_IV:
@@ -1158,6 +1207,12 @@ jit_ir_op_name(JitIrOp op)
     case JIR_SV_ISA:             return "sv_isa";
     case JIR_SV_BLESSED:         return "sv_blessed";
     case JIR_SV_REFTYPE:         return "sv_reftype";
+    case JIR_SV_MATCH_GENERAL:   return "sv_match_general";
+    case JIR_SV_POS_GET:         return "sv_pos_get";
+    case JIR_SV_POS_SET:         return "sv_pos_set";
+    case JIR_RX_CAPTURE:         return "rx_capture";
+    case JIR_SV_JOIN:            return "sv_join";
+    case JIR_SV_SPRINTF:         return "sv_sprintf";
     case JIR_SV_SELECT_DEFINED:  return "sv_select_defined";
     case JIR_SELECT_DEFINED_IV:  return "select_defined_iv";
     case JIR_SELECT_DEFINED_NV:  return "select_defined_nv";
@@ -1468,7 +1523,8 @@ jit_ir_gvn(JitFunc *fn)
                 pc->spill_vals[si] = jit_ir_resolve_repl(repl, pc->spill_vals[si]);
             }
         }
-        else if ((fn->insns[u].op == JIR_ANONHASH || fn->insns[u].op == JIR_ANONLIST)
+        else if ((fn->insns[u].op == JIR_ANONHASH || fn->insns[u].op == JIR_ANONLIST
+                  || fn->insns[u].op == JIR_SV_JOIN || fn->insns[u].op == JIR_SV_SPRINTF)
                  && fn->insns[u].imm_u32 < fn->num_anon_sites) {
             JitAnonSite *as = &fn->anon_sites[fn->insns[u].imm_u32];
             U8 a;

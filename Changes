@@ -306,3 +306,18 @@ Revision history for Perl::JIT
         JitTopOuterCx (preserving exact caller() depth for Test2/Carp),
         and return deopt_op directly to Perl's runloop on top-level deopt
         (preserving non-local last/next/redo across sub boundaries).
+    - M21: tokenizer & regex-loop compilation and AAPCS64-Darwin ABI fixes:
+      - Add JIR_SV_MATCH_GENERAL for general static and qr// regexes including
+        m/\G.../gc, void-context matches, and Pattern B/default-$_ targets
+        (skipping RXf_EVAL_SEEN / PMf_ONCE and preserving exact PL_curpm
+        scoping, plus bypassing JIR_SV_MATCH_CCLASS when capture reads exist).
+      - Add JIR_SV_POS_GET / JIR_SV_POS_SET for rvalue and void-lvalue pos($s)
+        including undef reset, negative/overflow clamping, UTF-8 MGf_BYTES
+        handling, and bare rvalue OP_UNDEF -> JIR_CONST_SV(&PL_sv_undef).
+      - Add JIR_RX_CAPTURE for $1..$99, $&, $`, $', $+ (including OP_DOR
+        $1 // $2), and JIR_SV_JOIN / JIR_SV_SPRINTF with @array/@$aref
+        expansion and format/warning safety guards.
+      - Allow non-GMG regex_global magic on read-only JT_SV variables and
+        clean regex_global/utf8 cache magic in jit_sv_clear_padlocal().
+      - Add t/36-m21-regex-loops-and-builtins.t (52 tests) and Tier D
+        benchmark bench/macro/d_lexer_tokenizer.pl.

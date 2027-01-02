@@ -810,7 +810,8 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
                                && (op->op_next->op_flags & OPf_REF)
                                && !(op->op_next->op_flags & OPf_MOD))
                            || op->op_next->op_type == OP_BLESSED
-                           || op->op_next->op_type == OP_REFTYPE));
+                           || op->op_next->op_type == OP_REFTYPE
+                           || op->op_next->op_type == OP_POS));
         if (!is_dref_arg
             && (fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
                 || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
@@ -820,13 +821,42 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         }
         flags = ((op->op_flags & OPf_MOD) && !is_dref_arg)
                 ? (JIT_VAR_READ | JIT_VAR_WRITTEN) : JIT_VAR_READ;
-        return fe_find_or_add_var(fe, op->op_targ, flags) >= 0;
+        {
+            I32 v = fe_find_or_add_var(fe, op->op_targ, flags);
+            if (v < 0) return FALSE;
+            if (op->op_next && op->op_next->op_type == OP_POS
+                && !(fe->fn->vars[v].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL))) {
+                if (fe->fn->vars[v].entry_type != JT_VOID
+                    && fe->fn->vars[v].entry_type != JT_SV) {
+                    return FALSE;
+                }
+                fe->fn->vars[v].entry_type = JT_SV;
+                fe->fn->vars[v].loop_type  = JT_SV;
+            }
+            return TRUE;
+        }
     }
 
     case OP_GVSV:
-        return fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
-            && !(op->op_flags & OPf_MOD)
-            && cGVOPx_gv(op) == PL_defgv;
+        if (op->op_flags & OPf_MOD) {
+            return FALSE;
+        }
+        if (fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
+            && cGVOPx_gv(op) == PL_defgv) {
+            return TRUE;
+        }
+        return jit_classify_capture_gv(aTHX_ cGVOPx_gv(op), NULL);
+
+    case OP_POS:
+        if (!(op->op_flags & OPf_KIDS)) {
+            return FALSE;
+        }
+        if (op->op_flags & OPf_MOD) {
+            return op->op_next != NULL
+                && op->op_next->op_type == OP_SASSIGN
+                && (op->op_next->op_flags & OPf_WANT) == OPf_WANT_VOID;
+        }
+        return (op->op_flags & OPf_WANT) == OPf_WANT_SCALAR;
 
     case OP_PADSV_STORE: {
         U8 flags;
@@ -1222,17 +1252,25 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     }
 
     case OP_ANONHASH:
-    case OP_ANONLIST: {
+    case OP_ANONLIST:
+    case OP_JOIN:
+    case OP_SPRINTF: {
         int argc;
         if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
             || (op->op_flags & OPf_MOD) || !(op->op_flags & OPf_KIDS)) {
+            return FALSE;
+        }
+        if ((t == OP_JOIN || t == OP_SPRINTF) && (op->op_private & OPpTARGET_MY)) {
             return FALSE;
         }
         argc = fe_listop_argc(op);
         if (argc < 0 || argc > JIT_ANON_MAX_ITEMS) {
             return FALSE;
         }
-        if (op->op_type == OP_ANONHASH && (argc & 1)) {
+        if (t == OP_ANONHASH && (argc & 1)) {
+            return FALSE;
+        }
+        if ((t == OP_JOIN || t == OP_SPRINTF) && argc < 1) {
             return FALSE;
         }
         return TRUE;
@@ -1307,6 +1345,10 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_UNDEF: {
         U8 want = (op->op_flags & OPf_WANT);
         I32 v;
+        if (!(op->op_flags & OPf_KIDS) && !(op->op_private & OPpTARGET_MY)
+            && !(op->op_flags & OPf_MOD) && want == OPf_WANT_SCALAR) {
+            return TRUE;
+        }
         if (!(op->op_private & OPpTARGET_MY)
             || (op->op_private & OPpLVAL_INTRO)
             || op->op_targ == 0
@@ -1332,57 +1374,61 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
     case OP_REGCOMP: {
         OP *match_op = op->op_next;
         OP *re_op;
-        SV *re_sv;
-        REGEXP *rx;
-        U64 lo = 0, hi = 0;
-        U8 cflags = 0;
         if (!(op->op_flags & OPf_KIDS)
+            || (op->op_flags & OPf_MOD)
             || !match_op || match_op->op_type != OP_MATCH
             || cLOGOPx(op)->op_other != match_op) {
             return FALSE;
         }
         re_op = cUNOPx(op)->op_first;
-        if (!re_op || re_op->op_type != OP_PADSV || re_op->op_targ == 0
-            || (re_op->op_flags & OPf_MOD)) {
+        if (!re_op || OpSIBLING(re_op) != NULL) {
             return FALSE;
         }
-        re_sv = PL_curpad[re_op->op_targ];
-        if (!re_sv || !SvROK(re_sv) || SvGMAGICAL(re_sv)) {
-            return FALSE;
+        if (re_op->op_type == OP_PADSV && re_op->op_targ != 0) {
+            SV *re_sv = PL_curpad[re_op->op_targ];
+            if (re_sv && SvOK(re_sv)) {
+                REGEXP *rx;
+                if (!SvROK(re_sv) || SvGMAGICAL(re_sv)) {
+                    return FALSE;
+                }
+                rx = SvRX(re_sv);
+                if (!rx || (SV *)rx != SvRV(re_sv)
+                    || (RX_EXTFLAGS(rx) & RXf_EVAL_SEEN)) {
+                    return FALSE;
+                }
+            }
         }
-        rx = SvRX(re_sv);
-        if (!rx || (SV *)rx != SvRV(re_sv)) {
-            return FALSE;
-        }
-        return jit_analyze_cclass_rx(aTHX_ rx, &lo, &hi, &cflags);
+        return TRUE;
     }
 
     case OP_MATCH: {
         PMOP *pm = cPMOPx(op);
         U8 want = (op->op_flags & OPf_WANT);
         bool is_stacked = (op->op_flags & OPf_STACKED) ? TRUE : FALSE;
-        if (want != OPf_WANT_SCALAR
+        if ((want != OPf_WANT_SCALAR && want != OPf_WANT_VOID)
             || (op->op_flags & OPf_MOD)
-            || (pm->op_pmflags & (PMf_GLOBAL | PMf_KEEP | PMf_CONTINUE
-                                  | RXf_PMf_KEEPCOPY | PMf_ONCE))) {
+            || (pm->op_pmflags & PMf_ONCE)) {
             return FALSE;
         }
         if (!is_stacked) {
-            I32 v;
             if (op->op_targ == 0) {
-                return FALSE;
-            }
-            v = fe_find_or_add_var(fe, op->op_targ, JIT_VAR_READ);
-            if (v < 0) {
-                return FALSE;
-            }
-            if (!(fe->fn->vars[v].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL))) {
-                if (fe->fn->vars[v].entry_type != JT_VOID
-                    && fe->fn->vars[v].entry_type != JT_SV) {
+                if (!fe->fn->iter_is_defgv || fe->iter_elem_var < 0) {
                     return FALSE;
                 }
-                fe->fn->vars[v].entry_type = JT_SV;
-                fe->fn->vars[v].loop_type  = JT_SV;
+            }
+            else {
+                I32 v = fe_find_or_add_var(fe, op->op_targ, JIT_VAR_READ);
+                if (v < 0) {
+                    return FALSE;
+                }
+                if (!(fe->fn->vars[v].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL))) {
+                    if (fe->fn->vars[v].entry_type != JT_VOID
+                        && fe->fn->vars[v].entry_type != JT_SV) {
+                        return FALSE;
+                    }
+                    fe->fn->vars[v].entry_type = JT_SV;
+                    fe->fn->vars[v].loop_type  = JT_SV;
+                }
             }
         }
         if (op->op_flags & OPf_KIDS) {
@@ -1403,12 +1449,10 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
         }
         {
             REGEXP *rx = PM_GETRE(pm);
-            U64 lo = 0, hi = 0;
-            U8 cflags = 0;
-            if (!rx) {
+            if (!rx || (RX_EXTFLAGS(rx) & RXf_EVAL_SEEN)) {
                 return FALSE;
             }
-            return jit_analyze_cclass_rx(aTHX_ rx, &lo, &hi, &cflags);
+            return TRUE;
         }
     }
 
@@ -1625,7 +1669,8 @@ fe_find_mark_consumer(OP *pushmark_op)
             depth++;
         }
         else if (t == OP_PUSH || t == OP_ENTERSUB || t == OP_RETURN
-                 || t == OP_ANONHASH || t == OP_ANONLIST) {
+                 || t == OP_ANONHASH || t == OP_ANONLIST
+                 || t == OP_JOIN || t == OP_SPRINTF) {
             if (depth == 0) {
                 return scan;
             }
@@ -1770,7 +1815,8 @@ fe_discover_call_span(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op, int dep
             || (c->op_type == OP_PADRANGE && !(c->op_next && c->op_next->op_type == OP_PUSH))) {
             OP *sub_cons = fe_find_mark_consumer(c);
             if (c->op_type == OP_PUSHMARK && sub_cons
-                && (sub_cons->op_type == OP_ANONHASH || sub_cons->op_type == OP_ANONLIST)
+                && (sub_cons->op_type == OP_ANONHASH || sub_cons->op_type == OP_ANONLIST
+                    || sub_cons->op_type == OP_JOIN || sub_cons->op_type == OP_SPRINTF)
                 && fe_is_whitelisted_op(aTHX_ fe, sub_cons)) {
                 if (!fe_discover_call_span(aTHX_ fe, c, sub_cons, depth + 1)) {
                     return FALSE;
@@ -1816,12 +1862,55 @@ fe_discover_call_span(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op, int dep
             continue;
         }
         if (c->op_type == OP_PADSV) {
+            I32 v;
             if ((c->op_private & (OPpPAD_STATE | OPpLVAL_INTRO)) || c->op_targ == 0) {
                 return fe_reject(fe, "discover", "whitelist_failed", c);
             }
-            if (fe_find_or_add_var(fe, c->op_targ, JIT_VAR_READ) < 0) {
+            v = fe_find_or_add_var(fe, c->op_targ, JIT_VAR_READ);
+            if (v < 0) {
                 return fe_reject(fe, "discover", "var_limit", c);
             }
+            if (c->op_next && c->op_next->op_type == OP_POS
+                && !(fe->fn->vars[v].flags & (JIT_VAR_LOOP_ITER | JIT_VAR_LOOP_LOCAL))) {
+                if (fe->fn->vars[v].entry_type != JT_VOID
+                    && fe->fn->vars[v].entry_type != JT_SV) {
+                    return fe_reject(fe, "discover", "whitelist_failed", c);
+                }
+                fe->fn->vars[v].entry_type = JT_SV;
+                fe->fn->vars[v].loop_type  = JT_SV;
+            }
+            fe->ops[fe->num_ops++] = c;
+            c = c->op_next;
+            continue;
+        }
+        if (c->op_type == OP_RV2AV && entersub_op->op_type == OP_JOIN
+            && (c->op_flags & OPf_WANT) == OPf_WANT_LIST) {
+            if (!(c->op_flags & OPf_KIDS)
+                || (c->op_flags & (OPf_MOD | OPf_REF))
+                || (c->op_private & (OPpLVAL_INTRO | OPpOUR_INTRO | OPpSLICE))) {
+                return fe_reject(fe, "discover", "whitelist_failed", c);
+            }
+            fe->ops[fe->num_ops++] = c;
+            c = c->op_next;
+            continue;
+        }
+        if (c->op_type == OP_PADAV && entersub_op->op_type == OP_JOIN
+            && (c->op_flags & OPf_WANT) == OPf_WANT_LIST) {
+            I32 v;
+            if (c->op_targ == 0 || (c->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                || (c->op_flags & (OPf_MOD | OPf_REF))) {
+                return fe_reject(fe, "discover", "whitelist_failed", c);
+            }
+            v = fe_find_or_add_var(fe, c->op_targ, JIT_VAR_READ | JIT_VAR_INVARIANT_SV);
+            if (v < 0) {
+                return fe_reject(fe, "discover", "var_limit", c);
+            }
+            if (fe->fn->vars[v].entry_type != JT_VOID
+                && fe->fn->vars[v].entry_type != JT_AV) {
+                return fe_reject(fe, "discover", "whitelist_failed", c);
+            }
+            fe->fn->vars[v].entry_type = JT_AV;
+            fe->fn->vars[v].loop_type  = JT_AV;
             fe->ops[fe->num_ops++] = c;
             c = c->op_next;
             continue;
@@ -1971,7 +2060,8 @@ fe_discover_from(pTHX_ FeCtx *fe, OP *op, U16 branch_depth)
                 op = cons->op_next;
                 continue;
             }
-            if (cons && (cons->op_type == OP_ANONHASH || cons->op_type == OP_ANONLIST)
+            if (cons && (cons->op_type == OP_ANONHASH || cons->op_type == OP_ANONLIST
+                         || cons->op_type == OP_JOIN || cons->op_type == OP_SPRINTF)
                 && fe_is_whitelisted_op(aTHX_ fe, cons)) {
                 if (!fe_discover_call_span(aTHX_ fe, op, cons, 0)) {
                     return FALSE;
@@ -2140,9 +2230,10 @@ fe_init_var_types(pTHX_ FeCtx *fe)
             return FALSE;
         }
         if (vi->entry_type == JT_SV) {
-            if (SvGMAGICAL(sv) || SvMAGICAL(sv)
+            if (SvGMAGICAL(sv)
                 || ((vi->flags & JIT_VAR_WRITTEN)
-                    && (SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)
+                    && (SvMAGICAL(sv) || SvREADONLY(sv)
+                        || (SvFLAGS(sv) & SVf_PROTECT)
                         || SvTYPE(sv) > SVt_PVMG))) {
                 return fe_reject(fe, "var_types", "var_type_unsupported", fe->entry_op);
             }
@@ -2156,9 +2247,10 @@ fe_init_var_types(pTHX_ FeCtx *fe)
             vi->entry_type = JT_F64;
             vi->loop_type  = JT_F64;
         }
-        else if (!SvGMAGICAL(sv) && !SvMAGICAL(sv)
+        else if (!SvGMAGICAL(sv)
                  && (!(vi->flags & JIT_VAR_WRITTEN)
-                     || (!SvREADONLY(sv) && !(SvFLAGS(sv) & SVf_PROTECT)
+                     || (!SvMAGICAL(sv) && !SvREADONLY(sv)
+                         && !(SvFLAGS(sv) & SVf_PROTECT)
                          && SvTYPE(sv) <= SVt_PVMG))) {
             vi->entry_type = JT_SV;
             vi->loop_type  = JT_SV;
@@ -2399,10 +2491,23 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             }
 
             case OP_GVSV:
-                if (tsp < JIT_MAX_STACK_LIVE && fe->iter_elem_var >= 0) {
-                    tstk[tsp] = fe->fn->vars[fe->iter_elem_var].loop_type;
+                if (tsp < JIT_MAX_STACK_LIVE) {
+                    if (fe->fn->iter_is_defgv && fe->iter_elem_var >= 0
+                        && cGVOPx_gv(op) == PL_defgv) {
+                        tstk[tsp] = fe->fn->vars[fe->iter_elem_var].loop_type;
+                    }
+                    else {
+                        tstk[tsp] = JT_SV;
+                    }
                     lval_pad[tsp] = 0;
                     tsp++;
+                }
+                break;
+
+            case OP_POS:
+                if (tsp >= 1) {
+                    tstk[tsp - 1] = JT_SV;
+                    lval_pad[tsp - 1] = 0;
                 }
                 break;
 
@@ -2429,6 +2534,7 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_PADAV:
                 if (tsp < JIT_MAX_STACK_LIVE) {
                     bool is_av_ref = ((op->op_flags & OPf_REF) != 0
+                                      || (op->op_flags & OPf_WANT) == OPf_WANT_LIST
                                       || fe_find_push_site_by_padav(fe, op) != NULL);
                     tstk[tsp] = is_av_ref ? JT_AV : JT_I64;
                     lval_pad[tsp] = 0;
@@ -2480,6 +2586,7 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_RV2AV:
                 if (tsp >= 1) {
                     bool is_av_ref = ((op->op_flags & OPf_REF) != 0
+                                      || (op->op_flags & OPf_WANT) == OPf_WANT_LIST
                                       || fe_find_push_site_by_rv2av(fe, op) != NULL);
                     tstk[tsp - 1] = is_av_ref ? JT_AV : JT_I64;
                     lval_pad[tsp - 1] = 0;
@@ -2801,7 +2908,9 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             }
 
             case OP_ANONHASH:
-            case OP_ANONLIST: {
+            case OP_ANONLIST:
+            case OP_JOIN:
+            case OP_SPRINTF: {
                 int argc = fe_listop_argc(op);
                 if (tsp >= argc) {
                     tsp -= argc;
@@ -2934,7 +3043,8 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                 if ((op->op_flags & OPf_STACKED) && tsp >= 1) {
                     tsp--;
                 }
-                if (tsp < JIT_MAX_STACK_LIVE) {
+                if ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR
+                    && tsp < JIT_MAX_STACK_LIVE) {
                     tstk[tsp] = JT_BOOL;
                     lval_pad[tsp] = 0;
                     tsp++;
