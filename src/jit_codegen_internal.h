@@ -67,6 +67,7 @@ typedef struct {
 #endif
     bool           fn_has_mem_store;
     bool           fn_use_rc_guard;
+    bool           fn_has_cold_exits;
     ir_ref        *var_svs;
     ir_ref        *var_entry_vals;
     ir_ref        *val_map;

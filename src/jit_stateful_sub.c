@@ -1153,10 +1153,19 @@ ssub_build_cfg(SsubCtx *sc, OP *const *cold_targets, U16 num_cold)
     }
 
     /* Verify strict DAG (no backedges in prologue CFG) via shared CFG helper */
-    for (i = 0; i < sc->num_blocks; i++) {
-        num_succs[i] = sc->blocks[i].num_succs;
-        succs[i][0]  = sc->blocks[i].succ[0];
-        succs[i][1]  = sc->blocks[i].succ[1];
+    {
+        bool has_native_term = FALSE;
+        for (i = 0; i < sc->num_blocks; i++) {
+            num_succs[i] = sc->blocks[i].num_succs;
+            succs[i][0]  = sc->blocks[i].succ[0];
+            succs[i][1]  = sc->blocks[i].succ[1];
+            if (!sc->blocks[i].is_cold && sc->blocks[i].num_succs == 0) {
+                has_native_term = TRUE;
+            }
+        }
+        if (!has_native_term) {
+            return FALSE;
+        }
     }
     return jit_sub_cfg_verify_dag_rpo(sc->num_blocks, num_succs, succs,
                                       NULL, NULL, NULL);

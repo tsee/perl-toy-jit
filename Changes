@@ -354,3 +354,19 @@ Revision history for Perl::JIT
     - Expand CPAN analysis corpus (tools/cpan-corpus.json) from 10 to 15
       distributions (+URI, HTTP-Message, Graph, TOML-Tiny,
       Statistics-Descriptive; 1,338 total tests, 0 regressions).
+    - M23: adaptive deopt, cold-exit, and bailout circuit-breakers:
+      - Track normal_exits, cold_exit_count, and ssub_bailouts on JitRegion
+        and unify adaptive disabling via jit_region_disable_adaptive()
+        (keeping JitEntry state in sync with restored op_ppaddr).
+      - Disable standalone stateful subs (jit_stateful_top_dispatch) and
+        slot-dispatched stateful subs (jit_call_slot_0arg/narg, jit_perl_call)
+        after 16 consecutive deopts with 0 native completions, >=32 deopts at
+        >=33% deopt rate, or >=16 persistent guard bailouts (G_LIST, >4 args,
+        exact-arity mismatch, GMG) at >=50% bailout rate.
+      - Track normal_exits on loops with cold branches and disable loops
+        hitting >=64 cold exits at >=50% cold-exit rate (preserving loops
+        with rare planned cold exits like JSON::PP and t/19).
+      - Statically reject stateful subs in ssub_build_cfg() when zero
+        non-cold return/loop terminators are reachable from entry.
+      - Eliminates >99.9% of CPAN mid-deopt storms (131k -> 64 across the
+        5 new CPAN workloads); add t/38-m23-adaptive-circuit-breakers.t.

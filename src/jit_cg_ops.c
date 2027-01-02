@@ -3177,6 +3177,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                               ir_CONST_U8(cg->fn->want_mode), is_last_ref);
 #endif
                 }
+                if (cg->fn_has_cold_exits) {
+                    ir_ref ne_ptr = ir_CONST_ADDR(&reg->normal_exits);
+                    ir_STORE(ne_ptr, ir_ADD_U32(ir_LOAD_U32(ne_ptr), ir_CONST_U32(1)));
+                }
                 ir_RETURN(ir_CONST_ADDR(reg->exit_op));
                 break;
             }
@@ -3266,6 +3270,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 #else
                 ret_op = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(ret_helper), ret_val);
 #endif
+                if (cg->fn_has_cold_exits) {
+                    ir_ref ne_ptr = ir_CONST_ADDR(&reg->normal_exits);
+                    ir_STORE(ne_ptr, ir_ADD_U32(ir_LOAD_U32(ne_ptr), ir_CONST_U32(1)));
+                }
                 ir_RETURN(ret_op);
                 break;
             }

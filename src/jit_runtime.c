@@ -492,6 +492,78 @@ typedef struct JitTopOuterCx {
 
 static JitTopOuterCx *g_top_outer_cx = NULL;
 
+static void
+jit_region_disable_adaptive(pTHX_ JitRegion *reg, const char *why)
+{
+    JitEntry *entry;
+    bool did_disable = FALSE;
+    if (!reg || jit_atomic_load_u32(&g_disabled_threads)) {
+        return;
+    }
+    JIT_LOCK();
+    if (reg->sub_alive) {
+        reg->sub_alive = 0;
+        if (reg->entry_op && reg->orig_ppaddr
+            && reg->entry_op->op_ppaddr != reg->orig_ppaddr) {
+            reg->entry_op->op_ppaddr = reg->orig_ppaddr;
+            did_disable = TRUE;
+        }
+        if (reg->entry_op) {
+            entry = jit_table_find_locked(reg->entry_op);
+            if (entry && entry->region == reg) {
+                entry->state = JIT_STATE_DEOPTED;
+            }
+        }
+        if (did_disable) {
+            g_regions_disabled++;
+        }
+    }
+    JIT_UNLOCK();
+    if (did_disable && UNLIKELY(g_trace_flags & JIT_TRACE_DEOPT)) {
+        const char *f = PL_curcop ? CopFILE(PL_curcop) : "?";
+        if (jit_runtime_trace_match(f)) {
+            fprintf(stderr,
+                    "[jit:disable] reason=%s normal=%u cold=%u bail=%u at %s:%ld\n",
+                    why ? why : "adaptive",
+                    (unsigned)reg->normal_exits,
+                    (unsigned)reg->cold_exit_count,
+                    (unsigned)reg->ssub_bailouts,
+                    f ? f : "?", PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
+        }
+    }
+}
+
+static void
+jit_ssub_record_outcome(pTHX_ JitRegion *reg, bool did_deopt)
+{
+    if (!reg || !reg->sub_alive) {
+        return;
+    }
+    if (LIKELY(!did_deopt)) {
+        reg->normal_exits++;
+        return;
+    }
+    reg->cold_exit_count++;
+    if ((reg->cold_exit_count >= JIT_MAX_CONSEC_SSUB_DEOPTS && reg->normal_exits == 0)
+        || (reg->cold_exit_count >= JIT_MIN_ADAPTIVE_SSUB_DEOPTS
+            && reg->cold_exit_count * 3 >= (reg->normal_exits + reg->cold_exit_count))) {
+        jit_region_disable_adaptive(aTHX_ reg, "ssub_deopt_storm");
+    }
+}
+
+static void
+jit_ssub_record_bailout(pTHX_ JitRegion *reg)
+{
+    if (!reg || !reg->sub_alive) {
+        return;
+    }
+    reg->ssub_bailouts++;
+    if (reg->ssub_bailouts >= JIT_MIN_ADAPTIVE_SSUB_BAIL
+        && reg->ssub_bailouts * 2 >= (reg->normal_exits + reg->ssub_bailouts)) {
+        jit_region_disable_adaptive(aTHX_ reg, "ssub_bail_storm");
+    }
+}
+
 OP *
 jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
 {
@@ -531,19 +603,23 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     cxix = cxstack_ix;
     cx   = &cxstack[cxix];
     if (UNLIKELY(CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || !CxHASARGS(cx))) {
+        jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
     gimme = cx->blk_gimme;
     if (UNLIKELY(gimme == G_LIST)) {
+        jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
     cv = cx->blk_sub.cv;
     if (UNLIKELY(!cv || SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
                  || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv)
                  || CvROOT(cv) != reg->sub_cv_root)) {
+        jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
     if (!(reg->sub_flags & JIT_SUB_CLONED_OK) && UNLIKELY(cv != reg->sub_cv)) {
+        jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
     old_depth = cx->blk_sub.olddepth;
@@ -571,15 +647,18 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     av = GvAV(PL_defgv);
     if (UNLIKELY(!av
                  || (SvFLAGS(av) & (SVTYPEMASK | SVs_GMG | SVs_SMG | SVs_RMG | SVf_AMAGIC)) != SVt_PVAV)) {
+        jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
     actual_argc = AvFILLp(av) + 1;
     if (actual_argc < 0) actual_argc = 0;
     if (UNLIKELY(actual_argc > JIT_STATEFUL_MAX_ARGS)) {
+        jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
     if ((reg->sub_flags & JIT_SUB_EXACT_ARITY)
         && UNLIKELY(actual_argc != (SSize_t)reg->sub_argc)) {
+        jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
     if (actual_argc > 0 && UNLIKELY(!AvARRAY(av))) {
@@ -588,6 +667,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     for (i = 0; i < (U8)actual_argc; i++) {
         SV *arg = AvARRAY(av)[i];
         if (arg && UNLIKELY(SvGMAGICAL(arg))) {
+            jit_ssub_record_bailout(aTHX_ reg);
             return reg->orig_ppaddr(aTHX);
         }
     }
@@ -599,6 +679,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     sret.callee_cv = cv;
     sret.want      = (gimme == G_VOID) ? 0 : 1;
     sret.argc      = (U8)actual_argc;
+    sret.did_deopt = 0;
     for (i = 0; i < (U8)actual_argc; i++) {
         SV *arg = AvARRAY(av)[i];
         if (!arg) arg = &PL_sv_undef;
@@ -642,6 +723,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
         OP *resume_op = top_cx.deopt_op;
         JitPpFn orig_fn = reg->orig_ppaddr;
         OP *entry_op = reg->entry_op;
+        jit_ssub_record_outcome(aTHX_ reg, TRUE);
         jit_region_release(aTHX_ reg, TRUE);
         SvREFCNT_dec_NN((SV *)cv);
         for (i = 0; i < (U8)actual_argc; i++) {
@@ -662,6 +744,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     if (LIKELY(rc > 0)) {
         SV *ret_sv = NULL;
         bool need_slow_copy = FALSE;
+        jit_ssub_record_outcome(aTHX_ reg, sret.did_deopt ? TRUE : FALSE);
         if (gimme != G_VOID) {
             SV *r = (rc == 1 && sret.sv) ? sret.sv : &PL_sv_undef;
             if (SvTEMP(r) && SvREFCNT(r) == 1 && !SvMAGICAL(r)) {
@@ -2092,9 +2175,7 @@ jit_entry_bailout(pTHX_ JitRegion *reg)
     }
     if (!jit_atomic_load_u32(&g_disabled_threads)) {
         if (++reg->deopt_count >= JIT_MAX_ENTRY_DEOPTS) {
-            reg->sub_alive = 0;
-            reg->entry_op->op_ppaddr = orig;
-            g_regions_disabled++;
+            jit_region_disable_adaptive(aTHX_ reg, "entry_bailout");
         }
     }
     if (UNLIKELY(g_loop_catch_throw != 0)) {
@@ -2460,17 +2541,22 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
 
     if (snap->deopt_reason == JIT_DEOPT_COLD_BRANCH) {
         g_cold_exits++;
+        if (snap->region && !jit_atomic_load_u32(&g_disabled_threads)) {
+            snap->region->cold_exit_count++;
+            if (snap->region->cold_exit_count >= JIT_MAX_LOOP_COLD_EXITS
+                && (snap->region->normal_exits == 0
+                    || snap->region->cold_exit_count * 2
+                       >= (snap->region->normal_exits + snap->region->cold_exit_count))) {
+                jit_region_disable_adaptive(aTHX_ snap->region, "loop_cold_storm");
+            }
+        }
     }
     else {
         g_mid_deopts++;
         if (snap->region && snap->deopt_reason == JIT_DEOPT_TYPE_GUARD
             && !jit_atomic_load_u32(&g_disabled_threads)) {
             if (++snap->region->mid_deopt_count >= JIT_MAX_MID_DEOPTS) {
-                snap->region->sub_alive = 0;
-                if (snap->region->entry_op->op_ppaddr != snap->region->orig_ppaddr) {
-                    snap->region->entry_op->op_ppaddr = snap->region->orig_ppaddr;
-                    g_regions_disabled++;
-                }
+                jit_region_disable_adaptive(aTHX_ snap->region, "loop_mid_deopt");
             }
         }
     }
@@ -3237,6 +3323,9 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
     U8 mi = 0;
 
     memset(&f, 0, sizeof(f));
+    if (ret) {
+        ret->did_deopt = 1;
+    }
     if (n_stk > 0) {
         g_mid_deopts++;
     }
@@ -4029,6 +4118,7 @@ jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv)
                 sret.callee_cv = active_cv;
                 sret.want      = site->want_val;
                 sret.argc      = 0;
+                sret.did_deopt = 0;
                 SvREFCNT_inc_simple_void_NN((SV *)active_cv);
                 active_reg->refcnt++;
                 g_stateful_frame = NULL;
@@ -4038,6 +4128,8 @@ jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv)
                 rc = slot->stateful_fn(aTHX_ &sret);
                 PL_curcop        = saved_cop;
                 g_stateful_frame = saved_sf;
+                jit_ssub_record_outcome(aTHX_ active_reg,
+                                        (sret.did_deopt || rc == 0) ? TRUE : FALSE);
                 jit_region_release_fast(aTHX_ active_reg, TRUE);
                 SvREFCNT_dec_NN((SV *)active_cv);
                 if (rc > 0) {
@@ -4235,6 +4327,7 @@ jit_call_slot_narg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret)
                 JitRegion *active_reg = slot->region;
                 I32 rc;
                 ret->callee_cv = active_cv;
+                ret->did_deopt = 0;
                 SvREFCNT_inc_simple_void_NN((SV *)active_cv);
                 active_reg->refcnt++;
                 g_stateful_frame = NULL;
@@ -4244,6 +4337,8 @@ jit_call_slot_narg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret)
                 rc = slot->stateful_fn(aTHX_ ret);
                 PL_curcop        = saved_cop;
                 g_stateful_frame = saved_sf;
+                jit_ssub_record_outcome(aTHX_ active_reg,
+                                        (ret->did_deopt || rc == 0) ? TRUE : FALSE);
                 jit_region_release_fast(aTHX_ active_reg, TRUE);
                 SvREFCNT_dec_NN((SV *)active_cv);
                 if (rc != 0) {
@@ -4351,6 +4446,7 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                     sret.callee_cv = active_cv;
                     sret.want      = site->want_val;
                     sret.argc      = site->argc;
+                    sret.did_deopt = 0;
                     for (i = 0; i < site->argc; i++) {
                         if (site->arg_padix[i] != 0) {
                             SV *psv = PL_curpad[site->arg_padix[i]];
@@ -4369,6 +4465,8 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                     }
                     rc = slot->stateful_fn(aTHX_ &sret);
                     PL_curcop = saved_cop;
+                    jit_ssub_record_outcome(aTHX_ active_reg,
+                                            (sret.did_deopt || rc == 0) ? TRUE : FALSE);
                     jit_region_release_fast(aTHX_ active_reg, TRUE);
                     SvREFCNT_dec_NN((SV *)active_cv);
                     if (rc > 0) {

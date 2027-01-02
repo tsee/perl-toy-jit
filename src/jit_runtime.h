@@ -4,8 +4,12 @@
 #include "EXTERN.h"
 #include "perl.h"
 
-#define JIT_MAX_ENTRY_DEOPTS   16
-#define JIT_MAX_MID_DEOPTS     16
+#define JIT_MAX_ENTRY_DEOPTS         16
+#define JIT_MAX_MID_DEOPTS           16
+#define JIT_MAX_CONSEC_SSUB_DEOPTS   16
+#define JIT_MIN_ADAPTIVE_SSUB_DEOPTS 32
+#define JIT_MIN_ADAPTIVE_SSUB_BAIL   16
+#define JIT_MAX_LOOP_COLD_EXITS      64
 #define JIT_MAX_CALL_GUARDS    16
 #define JIT_MAX_CCLASS_SPECS   16
 #define JIT_MAX_TRANS_SPECS    16
@@ -142,6 +146,7 @@ typedef struct {
     U8        want;                            /* 0 = G_VOID, 1 = G_SCALAR, 2 = G_LIST (into push_av) */
     U8        argc;                            /* 0..JIT_STATEFUL_MAX_ARGS */
     U8        arg_types[JIT_STATEFUL_MAX_ARGS];/* JT_I64=1, JT_F64=2, JT_BOOL=3, JT_SV=4 */
+    U8        did_deopt;                       /* 1 if stateful_fn invoked jit_stateful_sub_deopt */
     JitValue  args[JIT_STATEFUL_MAX_ARGS];
 } JitStatefulRet;
 
@@ -337,6 +342,9 @@ struct JitRegion {
     OP            *exit_op;
     U32            deopt_count;
     U32            mid_deopt_count;
+    U32            normal_exits;
+    U32            cold_exit_count;
+    U32            ssub_bailouts;
     DeoptSnapshot *snapshots;
     U16            num_snapshots;
     DeoptSlot     *slots_buf;

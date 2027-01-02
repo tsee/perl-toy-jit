@@ -264,6 +264,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     bool   has_written_obj_field = FALSE;
 #endif
     bool   fn_has_mem_store = FALSE;
+    bool   fn_has_cold_exits = FALSE;
     bool   fn_use_rc_guard = FALSE;
     ir_ref var_svs[JIT_MAX_VARS];
     ir_ref var_entry_vals[JIT_MAX_VARS];
@@ -1166,6 +1167,15 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 fn_use_rc_guard = TRUE;
             }
         }
+        {
+            U16 si;
+            for (si = 0; si < fn.num_snaps; si++) {
+                if (fn.snaps[si].deopt_reason == JIT_DEOPT_COLD_BRANCH) {
+                    fn_has_cold_exits = TRUE;
+                    break;
+                }
+            }
+        }
         if (!fn_use_rc_guard) {
             for (v_idx = 0; v_idx < fn.num_vars; v_idx++) {
                 const JitVarInfo *vi = &fn.vars[v_idx];
@@ -1903,6 +1913,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
 #endif
                 cg.fn_has_mem_store  = fn_has_mem_store;
                 cg.fn_use_rc_guard   = fn_use_rc_guard;
+                cg.fn_has_cold_exits = fn_has_cold_exits;
                 cg.var_svs           = var_svs;
                 cg.var_entry_vals    = var_entry_vals;
                 cg.val_map           = val_map;
