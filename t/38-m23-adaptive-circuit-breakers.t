@@ -98,29 +98,30 @@ use Perl::JIT;
        '50%-cold stateful sub stops generating cold exits after disable');
 }
 
-# 3. Standalone stateful sub persistent guard bailout storm (G_LIST)
+# 3. Standalone stateful sub persistent guard bailout storm (tail-return G_LIST)
 {
+    sub m23_pair ($v) { return ($v, $v + 1); }
     my $list_bail = sub ($x) {
         my $y = $x + 5;
         if ($x < 0) {
             return pack("A*", "N:$y");
         }
-        return $y * 2;
+        return m23_pair($y);
     };
 
-    # Compile in scalar context first, then hammer in list context (G_LIST bailout)
+    # Compile in scalar context first, then hammer in list context (tail-return G_LIST bailout)
     for my $i (1 .. 55) {
         my $v = $list_bail->($i);
-        die "bad $v" unless $v == ($i + 5) * 2;
+        die "bad $v" unless $v == ($i + 5) + 1;
     }
     my $st0 = Perl::JIT::stats();
     my $sum = 0;
     for my $i (1 .. 100) {
         my @r = $list_bail->($i);
-        $sum += $r[0];
+        $sum += $r[0] + $r[1];
     }
     my $st1 = Perl::JIT::stats();
-    is($sum, 11100, 'G_LIST bailout storm returns exact list results');
+    is($sum, 11200, 'G_LIST bailout storm returns exact list results');
     cmp_ok($st1->{regions_disabled}, '>', $st0->{regions_disabled},
            'persistent G_LIST bailouts disable standalone stateful sub');
 }
@@ -237,6 +238,49 @@ use Perl::JIT;
        'sub with zero native return paths is rejected statically (zero cold_exits)');
     is($st1->{mid_deopts}, $st0->{mid_deopts},
        'sub with zero native return paths produces zero mid_deopts');
+}
+
+# 7. Recursive OO method called in G_LIST at depth >= 1 (JSON::PP 4.18 _value)
+{
+    package M23::RecTree;
+    sub new {
+        my ($cls, $data) = @_;
+        return bless { data => $data }, $cls;
+    }
+    sub _arr {
+        my ($self, $node) = @_;
+        my @out;
+        for my $el (@$node) {
+            push @out, $self->_val($el);
+        }
+        return \@out;
+    }
+    sub _val {
+        my $self = shift;
+        my $node = shift // $self->{data};
+        if (ref($node) eq 'ARRAY') {
+            return $self->_arr($node);
+        }
+        return $node * 2;
+    }
+}
+{
+    my $tree = [ map { [ $_, $_ + 1 ] } (1 .. 40) ];
+    my $obj = M23::RecTree->new($tree);
+    # Warm up so _val compiles as a standalone stateful sub
+    my $res;
+    for (1 .. 60) {
+        $res = $obj->_val(5);
+    }
+    my $st0 = Perl::JIT::stats();
+    for (1 .. 5) {
+        $res = $obj->_val();
+    }
+    my $st1 = Perl::JIT::stats();
+    is(scalar(@$res), 40, 'recursive G_LIST OO method returned 40 pairs');
+    is($res->[39][1], 82, 'recursive G_LIST OO method computed exact leaf value');
+    is($st1->{regions_disabled}, $st0->{regions_disabled},
+       'recursive G_LIST re-entry does not trip ssub_bail_storm');
 }
 
 done_testing();

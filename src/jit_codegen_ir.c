@@ -9,6 +9,7 @@
 #include "jit_frontend.h"
 #include "jit_sub.h"
 #include "jit_stateful_sub.h"
+#include "jit_mapgrep.h"
 #include "jit_codegen_internal.h"
 
 static bool
@@ -279,6 +280,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     JitRejectInfo rej;
 
     memset(&rej, 0, sizeof(rej));
+    if (entry->entry_op->op_type == OP_MAPSTART
+        || entry->entry_op->op_type == OP_GREPSTART) {
+        return jit_compile_mapgrep_entry(aTHX_ entry);
+    }
     if (entry->entry_op->op_type == OP_MULTIPARAM
         || entry->entry_op->op_type == OP_PADRANGE
         || entry->entry_op->op_type == OP_SHIFT

@@ -4397,3 +4397,196 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
     reg->code_fn = (JitPpFn)wrap_fn;
     return reg;
 }
+
+static void
+sub_slot_adapter_fail(ir_ctx *ctx, void *fctx_v)
+{
+    ir_ref *fail_list = (ir_ref *)fctx_v;
+    ir_END_list(*fail_list);
+}
+
+JitStatefulSubFn
+jit_sub_compile_slot_adapter(pTHX_ JitRegion *sub_reg)
+{
+    ir_ctx ctx_s;
+    ir_ctx *ctx = &ctx_s;
+    ir_ref thx_ref = IR_UNUSED;
+    ir_ref ret_ref;
+    ir_ref fail_list = IR_UNUSED;
+    ir_ref out_slot, argc_r, if_argc;
+    ir_ref call_args[JIT_SUB_MAX_ARGS + 4];
+    uint32_t na = 0;
+    ir_ref ok, if_fail, want_r, if_void;
+    JitSvEmit se;
+    U8 i;
+    void *fn_ptr;
+    int p_num = 1;
+
+    if (!sub_reg || !sub_reg->sub_inner_fn || !sub_reg->sub_alive
+        || (sub_reg->sub_flags & (JIT_SUB_IS_STATEFUL | JIT_SUB_HAS_OUTER | JIT_SUB_VARIADIC))
+        || sub_reg->sub_argc > JIT_SUB_MAX_ARGS
+        || sub_reg->sub_min_argc != sub_reg->sub_argc) {
+        return NULL;
+    }
+
+    ir_init(ctx, JIT_SUB_IR_FLAGS, 128, 512);
+    ctx->mflags   = jit_codegen_cpu_mflags();
+    ctx->ret_type = IR_I32;
+
+    ir_START();
+#ifdef MULTIPLICITY
+    thx_ref = ir_PARAM(IR_ADDR, "thx", p_num++);
+#endif
+    ret_ref = ir_PARAM(IR_ADDR, "ret", p_num++);
+
+    se.ctx       = ctx;
+    se.thx_ref   = thx_ref;
+    se.emit_fail = sub_slot_adapter_fail;
+    se.fail_ctx  = &fail_list;
+
+    out_slot = ir_ALLOCA(ir_CONST_I32(8));
+
+    argc_r  = ir_LOAD_U8(ir_ADD_OFFSET(ret_ref, (intptr_t)offsetof(JitStatefulRet, argc)));
+    if_argc = ir_IF(ir_NE(argc_r, ir_CONST_U8(sub_reg->sub_argc)));
+    ir_IF_TRUE_cold(if_argc);
+    ir_END_list(fail_list);
+    ir_IF_FALSE(if_argc);
+
+#ifdef MULTIPLICITY
+    call_args[na++] = thx_ref;
+#endif
+    for (i = 0; i < sub_reg->sub_argc; i++) {
+        U8 pt = sub_reg->sub_param_types[i];
+        ir_ref at = ir_LOAD_U8(ir_ADD_OFFSET(ret_ref,
+                        (intptr_t)(offsetof(JitStatefulRet, arg_types) + i)));
+        ir_ref ap = ir_ADD_OFFSET(ret_ref,
+                        (intptr_t)(offsetof(JitStatefulRet, args)
+                                   + (size_t)i * sizeof(JitValue)));
+        if (pt == JT_SV) {
+            ir_ref if_not_sv = ir_IF(ir_NE(at, ir_CONST_U8(4)));
+            ir_IF_TRUE_cold(if_not_sv);
+            ir_END_list(fail_list);
+            ir_IF_FALSE(if_not_sv);
+            call_args[na++] = ir_LOAD_A(ap);
+        }
+        else if (pt == JT_I64) {
+            ir_ref if_sv = ir_IF(ir_EQ(at, ir_CONST_U8(4)));
+            ir_ref v_sv, e_sv, v_iv, e_iv, ends[2], vals[2];
+            ir_IF_TRUE(if_sv);
+            v_sv = jit_sv_emit_unbox_iv(&se, ir_LOAD_A(ap));
+            e_sv = ir_END();
+            ir_IF_FALSE(if_sv);
+            {
+                ir_ref ok_iv = ir_OR_B(ir_EQ(at, ir_CONST_U8(1)),
+                                       ir_EQ(at, ir_CONST_U8(3)));
+                ir_ref if_bad = ir_IF(ir_EQ(ok_iv, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_bad);
+                ir_END_list(fail_list);
+                ir_IF_FALSE(if_bad);
+                v_iv = ir_LOAD_I64(ap);
+                e_iv = ir_END();
+            }
+            ends[0] = e_sv; vals[0] = v_sv;
+            ends[1] = e_iv; vals[1] = v_iv;
+            ir_MERGE_2(ends[0], ends[1]);
+            call_args[na++] = ir_PHI_2(IR_I64, vals[0], vals[1]);
+        }
+        else if (pt == JT_F64) {
+            ir_ref if_f = ir_IF(ir_EQ(at, ir_CONST_U8(2)));
+            ir_ref v0, e0, v1, e1, v2, e2, ends[3], vals[3];
+            ir_IF_TRUE(if_f);
+            v0 = ir_LOAD_D(ap);
+            e0 = ir_END();
+            ir_IF_FALSE(if_f);
+            {
+                ir_ref if_i = ir_IF(ir_EQ(at, ir_CONST_U8(1)));
+                ir_IF_TRUE(if_i);
+                v1 = jit_sv_emit_i64_to_f64_exact(&se, ir_LOAD_I64(ap));
+                e1 = ir_END();
+                ir_IF_FALSE(if_i);
+                {
+                    ir_ref if_not_sv = ir_IF(ir_NE(at, ir_CONST_U8(4)));
+                    ir_IF_TRUE_cold(if_not_sv);
+                    ir_END_list(fail_list);
+                    ir_IF_FALSE(if_not_sv);
+                    v2 = jit_sv_emit_unbox_nv(&se, ir_LOAD_A(ap), TRUE, TRUE);
+                    e2 = ir_END();
+                }
+            }
+            ends[0] = e0; vals[0] = v0;
+            ends[1] = e1; vals[1] = v1;
+            ends[2] = e2; vals[2] = v2;
+            ir_MERGE_N(3, ends);
+            call_args[na++] = ir_PHI_N(IR_DOUBLE, 3, vals);
+        }
+        else {
+            ir_free(ctx);
+            return NULL;
+        }
+    }
+
+    call_args[na++] = ir_CONST_I64((I64)sub_reg->sub_argc);
+    call_args[na++] = ir_CONST_I64(1024);
+    call_args[na++] = out_slot;
+
+    ok = ir_CALL_N(IR_BOOL, ir_CONST_ADDR(sub_reg->sub_inner_fn), na, call_args);
+    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+    ir_IF_TRUE_cold(if_fail);
+    ir_END_list(fail_list);
+    ir_IF_FALSE(if_fail);
+
+    want_r  = ir_LOAD_U8(ir_ADD_OFFSET(ret_ref, (intptr_t)offsetof(JitStatefulRet, want)));
+    if_void = ir_IF(ir_EQ(want_r, ir_CONST_U8(0)));
+    ir_IF_TRUE_cold(if_void);
+    ir_RETURN(ir_CONST_I32(2));
+    ir_IF_FALSE(if_void);
+
+    {
+        ir_ref rsv;
+        if (sub_reg->sub_ret_type == JT_I64) {
+            ir_ref rv = ir_LOAD_I64(out_slot);
+#ifdef MULTIPLICITY
+            rsv = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_sv_newmortal_iv), thx_ref, rv);
+#else
+            rsv = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(jit_sv_newmortal_iv), rv);
+#endif
+        }
+        else if (sub_reg->sub_ret_type == JT_F64) {
+            ir_ref rv = ir_LOAD_D(out_slot);
+#ifdef MULTIPLICITY
+            rsv = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_sv_newmortal_nv), thx_ref, rv);
+#else
+            rsv = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(jit_sv_newmortal_nv), rv);
+#endif
+        }
+        else if (sub_reg->sub_ret_type == JT_BOOL) {
+            ir_ref rv = ir_NE(ir_LOAD_I64(out_slot), ir_CONST_I64(0));
+            rsv = ir_COND(IR_ADDR, rv,
+                          JIT_SUB_PL_ADDR(thx_ref, sv_yes),
+                          JIT_SUB_PL_ADDR(thx_ref, sv_no));
+        }
+        else {
+            ir_ref raw = ir_LOAD_A(out_slot);
+            rsv = ir_COND(IR_ADDR, ir_NE(raw, ir_CONST_ADDR(NULL)),
+                          raw, JIT_SUB_PL_ADDR(thx_ref, sv_undef));
+            if (sub_reg->sub_flags & JIT_SUB_HAS_SCRATCH_SV) {
+#ifdef MULTIPLICITY
+                rsv = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_sv_mortalcopy_nomagic), thx_ref, rsv);
+#else
+                rsv = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(jit_sv_mortalcopy_nomagic), rsv);
+#endif
+            }
+        }
+        ir_STORE(ir_ADD_OFFSET(ret_ref, (intptr_t)offsetof(JitStatefulRet, sv)), rsv);
+        ir_RETURN(ir_CONST_I32(1));
+    }
+
+    if (fail_list != IR_UNUSED) {
+        ir_MERGE_list(fail_list);
+        ir_RETURN(ir_CONST_I32(0));
+    }
+
+    fn_ptr = jit_codegen_emit_ir(ctx, "sub_slot_adapter");
+    ir_free(ctx);
+    return (JitStatefulSubFn)fn_ptr;
+}

@@ -521,6 +521,12 @@ jit_sv_newmortal_iv(pTHX_ IV val)
     return sv_2mortal(newSViv(val));
 }
 
+SV *
+jit_sv_newmortal_nv(pTHX_ NV val)
+{
+    return sv_2mortal(newSVnv(val));
+}
+
 bool
 jit_sv_isa_check(pTHX_ SV *sv, SV *class_sv, IV *out_bool)
 {

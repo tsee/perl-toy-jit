@@ -63,7 +63,7 @@ WriteMakefile(
     AUTHOR           => 'Steffen Mueller',
     LICENSE          => 'perl_5',
     XS               => { 'src/JIT.xs' => 'JIT.c' },
-    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_rt_ops$(OBJ_EXT)', 'jit_rt_text$(OBJ_EXT)', 'jit_ir$(OBJ_EXT)', 'jit_ir_sv$(OBJ_EXT)', 'jit_fe_cfg$(OBJ_EXT)', 'jit_fe_inline$(OBJ_EXT)', 'jit_frontend$(OBJ_EXT)', 'jit_sub_common$(OBJ_EXT)', 'jit_sub$(OBJ_EXT)', 'jit_stateful_sub$(OBJ_EXT)', 'jit_cg_arena$(OBJ_EXT)', 'jit_cg_ops$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
+    OBJECT           => join(' ', 'JIT$(OBJ_EXT)', 'jit_runtime$(OBJ_EXT)', 'jit_rt_ops$(OBJ_EXT)', 'jit_rt_text$(OBJ_EXT)', 'jit_ir$(OBJ_EXT)', 'jit_ir_sv$(OBJ_EXT)', 'jit_fe_cfg$(OBJ_EXT)', 'jit_fe_inline$(OBJ_EXT)', 'jit_frontend$(OBJ_EXT)', 'jit_sub_common$(OBJ_EXT)', 'jit_sub$(OBJ_EXT)', 'jit_stateful_sub$(OBJ_EXT)', 'jit_mapgrep$(OBJ_EXT)', 'jit_cg_arena$(OBJ_EXT)', 'jit_cg_ops$(OBJ_EXT)', 'jit_codegen_ir$(OBJ_EXT)', @ir_objs),
     INC              => '-Isrc -Ivendor/ir',
     DEFINE           => "-D$ir_target",
     CCFLAGS          => ($Config::Config{ccflags} // '') . $extra_ccflags,
@@ -82,6 +82,7 @@ WriteMakefile(
             'jit_sub_common$(OBJ_EXT)',
             'jit_sub$(OBJ_EXT)',
             'jit_stateful_sub$(OBJ_EXT)',
+            'jit_mapgrep$(OBJ_EXT)',
             'jit_cg_arena$(OBJ_EXT)',
             'jit_cg_ops$(OBJ_EXT)',
             'jit_codegen_ir$(OBJ_EXT)',
@@ -110,7 +111,7 @@ JIT.c : src/JIT.xs
 
 JIT\$(OBJ_EXT) : src/jit_perl_offsets.h src/jit_runtime.h src/jit_codegen_ir.h
 
-jit_runtime\$(OBJ_EXT) : src/jit_runtime.c src/jit_runtime.h src/jit_stateful_sub.h src/jit_perl_offsets.h
+jit_runtime\$(OBJ_EXT) : src/jit_runtime.c src/jit_runtime.h src/jit_sub.h src/jit_stateful_sub.h src/jit_perl_offsets.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_runtime.c
 
 jit_rt_ops\$(OBJ_EXT) : src/jit_rt_ops.c src/jit_runtime.h src/jit_perl_offsets.h
@@ -143,13 +144,16 @@ jit_sub\$(OBJ_EXT) : src/jit_sub.c src/jit_sub.h src/jit_sub_common.h src/jit_ir
 jit_stateful_sub\$(OBJ_EXT) : src/jit_stateful_sub.c src/jit_stateful_sub.h src/jit_sub_common.h src/jit_ir_sv.h src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_stateful_sub.c
 
+jit_mapgrep\$(OBJ_EXT) : src/jit_mapgrep.c src/jit_mapgrep.h src/jit_sub_common.h src/jit_ir_sv.h src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h vendor/ir/ir.h vendor/ir/ir_builder.h
+	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_mapgrep.c
+
 jit_cg_arena\$(OBJ_EXT) : src/jit_cg_arena.c src/jit_codegen_internal.h src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_cg_arena.c
 
 jit_cg_ops\$(OBJ_EXT) : src/jit_cg_ops.c src/jit_codegen_internal.h src/jit_ir_sv.h src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_cg_ops.c
 
-jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_internal.h src/jit_codegen_ir.h src/jit_sub.h src/jit_stateful_sub.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h src/jit_frontend.h vendor/ir/ir.h vendor/ir/ir_builder.h
+jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_internal.h src/jit_codegen_ir.h src/jit_sub.h src/jit_stateful_sub.h src/jit_mapgrep.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h src/jit_frontend.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_codegen_ir.c
 
 minilua\$(EXE_EXT) : vendor/ir/dynasm/minilua.c

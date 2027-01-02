@@ -393,3 +393,28 @@ Revision history for Perl::JIT
       dists / 2,652 tests).
     - Add extended 38-dist CPAN correctness corpus manifest
       (tools/cpan-corpus-extended.json, 1,314 test files).
+    - CI fixes:
+      - Check recursive re-entry (old_depth > 0) before G_LIST bailout in
+        jit_stateful_top_dispatch() so JSON::PP 4.18's recursive _value()
+        never trips ssub_bail_storm.
+      - Warm up bump_with_signal() before arming ualarm in
+        t/09-m2-class-fields.t so ASan+DEBUGGING compilation time does not
+        race the signal window.
+      - Replace relative `..` PERL_PREFIX paths in .github/workflows/ci.yml
+        with `${{ runner.temp }}` so actions/cache@v4 caches Perl builds.
+    - M25: native map / grep loop compilation, native G_LIST stateful sub
+      dispatch, and stateless sub JitSubSlot adapter:
+      - Add dedicated jit_mapgrep.[ch] compiler for OP_MAPSTART/OP_MAPWHILE
+        and OP_GREPSTART/OP_GREPWHILE in void, scalar, and list contexts,
+        with zero-stack-mutation pure fast path and callout path (direct &
+        method PIC via jit_call_slot_narg_tail, $_ sync, exception unwind,
+        and side-effect-safe tail-only deopt via jit_mg_deopt_tail).
+      - Support native G_LIST execution in jit_stateful_top_dispatch() for
+        non-tail-return stateful subs (via JIT_SUB_HAS_TAIL_RET).
+      - Add JIT_SLOT_STATELESS_SUB adapter (jit_sub_compile_slot_adapter)
+        so stateful subs, loops, and map/grep call compiled stateless
+        jit_sub.c regions directly without call_sv/JMPENV overhead
+        (d_oo_callgraph 2.709 ms -> 1.232 ms, 3.11x over stock Perl).
+      - Add t/40-m25-map-grep.t (55 tests) and recursive G_LIST regression
+        test in t/38-m23-adaptive-circuit-breakers.t; 0 regressions across
+        all 15 CPAN corpus dists (1,338 tests).

@@ -1681,10 +1681,21 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
     reg->sub_gen           = PL_sub_generation;
     reg->sub_argc          = sc.num_params;
     reg->sub_min_argc      = sc.min_params;
-    reg->sub_flags         = (U8)(JIT_SUB_IS_STATEFUL
-                                  | (is_cloned ? JIT_SUB_CLONED_OK : 0)
-                                  | (sc.is_exact_arity ? JIT_SUB_EXACT_ARITY : 0)
-                                  | (sc.has_enterloop ? JIT_SUB_HAS_LOOP : 0));
+    {
+        bool has_tail_ret = FALSE;
+        U16 ci;
+        for (ci = 0; ci < sc.num_calls; ci++) {
+            if (sc.calls[ci].is_tail_return) {
+                has_tail_ret = TRUE;
+                break;
+            }
+        }
+        reg->sub_flags = (U16)(JIT_SUB_IS_STATEFUL
+                               | (is_cloned ? JIT_SUB_CLONED_OK : 0)
+                               | (sc.is_exact_arity ? JIT_SUB_EXACT_ARITY : 0)
+                               | (sc.has_enterloop ? JIT_SUB_HAS_LOOP : 0)
+                               | (has_tail_ret ? JIT_SUB_HAS_TAIL_RET : 0));
+    }
     reg->sub_alive         = 1;
     reg->refcnt            = 1;
     reg->ssub_no_arg_alias = (num_cold == 0 && !sc.uses_raw_defav && !sc.has_enterloop) ? 1 : 0;

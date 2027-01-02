@@ -153,9 +153,10 @@ typedef struct {
 typedef I32 (*JitStatefulSubFn)(pTHX_ JitStatefulRet *ret);
 
 typedef enum {
-    JIT_SLOT_NONE         = 0,
-    JIT_SLOT_LOOP_WRAPPER = 1,
-    JIT_SLOT_STATEFUL_SUB = 2
+    JIT_SLOT_NONE          = 0,
+    JIT_SLOT_LOOP_WRAPPER  = 1,
+    JIT_SLOT_STATEFUL_SUB  = 2,
+    JIT_SLOT_STATELESS_SUB = 3
 } JitSubSlotKind;
 
 typedef struct JitStatefulFrame {
@@ -374,7 +375,7 @@ struct JitRegion {
     U32            sub_gen;
     U8             sub_argc;
     U8             sub_min_argc;
-    U8             sub_flags;
+    U16            sub_flags;
     U8             sub_param_types[4];
     U8             sub_ret_type;
     U8             loop_sub_eligible;
@@ -396,6 +397,7 @@ struct JitRegion {
 #define JIT_SUB_EXACT_ARITY    0x20
 #define JIT_SUB_HAS_LOOP       0x40
 #define JIT_SUB_IS_STATEFUL    0x80
+#define JIT_SUB_HAS_TAIL_RET   0x0100
 
 typedef enum {
     JIT_STATE_PROFILING = 0,
@@ -497,6 +499,7 @@ typedef struct {
 /* Runtime helpers called from profiled ops & JIT-compiled machine code */
 OP  *jit_profile_trampoline(pTHX);
 OP  *jit_entry_bailout(pTHX_ JitRegion *reg);
+void jit_runtime_record_mapgrep_deopt(pTHX_ JitRegion *reg);
 void jit_enteriter_pop_2_clean_ivs(pTHX);
 void jit_enteriter_pop_1_av(pTHX);
 void jit_enteriter_pop_2_clean_ivs_def(pTHX);
@@ -590,6 +593,7 @@ I32        jit_call_slot_narg_tail(pTHX_ JitPerlCallRuntime *site,
 bool       jit_sv_store_ret_arg_safe(pTHX_ SV *dst, const JitStatefulRet *ret, U8 idx);
 SV        *jit_stateful_arg_to_sv(pTHX_ const JitStatefulRet *ret, U8 idx);
 SV        *jit_sv_newmortal_iv(pTHX_ IV val);
+SV        *jit_sv_newmortal_nv(pTHX_ NV val);
 bool       jit_sv_isa_check(pTHX_ SV *sv, SV *class_sv, IV *out_bool);
 bool       jit_sv_isa_check_pic(pTHX_ SV *sv, SV *class_sv, JitIsaPic *pic, IV *out_bool);
 bool       jit_sv_reftype_nonref_ok(pTHX_ const COP *cop);
