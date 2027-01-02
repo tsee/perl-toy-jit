@@ -7,6 +7,34 @@
 #include <string.h>
 
 #include "jit_codegen_internal.h"
+#include "jit_ir_sv.h"
+
+typedef struct {
+    JitCgCtx *cg;
+    U16       snap_id;
+} CgSvFailCtx;
+
+static void
+cg_sv_fail(ir_ctx *ctx, void *fctx)
+{
+    const CgSvFailCtx *fc = (const CgSvFailCtx *)fctx;
+    JitCgCtx *cg = fc->cg;
+    jit_emit_deopt_call_idx(ctx, cg->thx_ref, cg->reg, fc->snap_id,
+                            &cg->fn->snaps[fc->snap_id], cg->live_buf, cg->val_map);
+}
+
+static JitSvEmit
+cg_sv_emitter(JitCgCtx *cg, CgSvFailCtx *fc, U16 snap_id)
+{
+    JitSvEmit e;
+    fc->cg      = cg;
+    fc->snap_id = snap_id;
+    e.ctx       = cg->ctx;
+    e.thx_ref   = cg->thx_ref;
+    e.emit_fail = cg_sv_fail;
+    e.fail_ctx  = fc;
+    return e;
+}
 
 static void
 cg_emit_deopt_if(JitCgCtx *cg, ir_ref cond, U16 snap_id)
@@ -479,59 +507,11 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 
             case JIR_RV_TO_HV:
             case JIR_RV_TO_AV: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
                 bool is_hv = (ins->op == JIR_RV_TO_HV);
                 bool is_wr = (!is_hv && (ins->imm_u8 & 2)) ? TRUE : FALSE;
-                U32 pmask = is_hv ? JIT_HV_PLAIN_MASK
-                                  : (is_wr ? JIT_AV_WRITE_MASK : JIT_AV_PLAIN_MASK);
-                U32 pexpt = is_hv ? JIT_HV_PLAIN_EXPECT
-                                  : (is_wr ? JIT_AV_WRITE_EXPECT : JIT_AV_PLAIN_EXPECT);
-                ir_ref sv = val_map[ins->op1];
-                ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                ir_ref if_rok = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVf_ROK | SVs_GMG)),
-                                            ir_CONST_U32(SVf_ROK)));
-                ir_ref rv, rvf, if_type, if_obj, end_obj_ok, end_not_obj;
-
-                ir_IF_TRUE_cold(if_rok);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                ir_IF_FALSE(if_rok);
-
-                rv  = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
-                rvf = ir_LOAD_U32(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_FLAGS));
-                if_type = ir_IF(ir_NE(ir_AND_U32(rvf, ir_CONST_U32(pmask)), ir_CONST_U32(pexpt)));
-                ir_IF_TRUE_cold(if_type);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                ir_IF_FALSE(if_type);
-
-                if_obj = ir_IF(ir_NE(ir_AND_U32(rvf, ir_CONST_U32(SVs_OBJECT)), ir_CONST_U32(0)));
-                ir_IF_TRUE_cold(if_obj);
-                {
-                    ir_ref stash = ir_LOAD_A(ir_ADD_OFFSET(
-                        ir_LOAD_A(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_ANY)),
-                        (intptr_t)JIT_OFF_XPVMG_STASH));
-                    ir_ref if_st = ir_IF(ir_NE(stash, ir_CONST_ADDR(NULL)));
-                    ir_ref end_st_ok, end_no_st;
-                    ir_IF_TRUE(if_st);
-                    {
-                        ir_ref stf = ir_LOAD_U32(ir_ADD_OFFSET(stash, (intptr_t)JIT_OFF_SV_FLAGS));
-                        ir_ref if_amg = ir_IF(ir_NE(ir_AND_U32(stf, ir_CONST_U32(SVf_AMAGIC)),
-                                                    ir_CONST_U32(0)));
-                        ir_IF_TRUE_cold(if_amg);
-                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                                &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                        ir_IF_FALSE(if_amg);
-                        end_st_ok = ir_END();
-                    }
-                    ir_IF_FALSE(if_st);
-                    end_no_st = ir_END();
-                    ir_MERGE_2(end_st_ok, end_no_st);
-                    end_obj_ok = ir_END();
-                }
-                ir_IF_FALSE(if_obj);
-                end_not_obj = ir_END();
-                ir_MERGE_2(end_obj_ok, end_not_obj);
-                val_map[cur] = rv;
+                val_map[cur] = jit_sv_emit_rv_to_container(&se, val_map[ins->op1], is_hv, is_wr);
                 break;
             }
 
@@ -589,136 +569,27 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             }
 
             case JIR_AV_FETCH: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
                 bool is_defer = (ins->imm_u8 & 1) ? TRUE : FALSE;
                 bool is_wr    = (ins->imm_u8 & 2) ? TRUE : FALSE;
-                ir_ref av = val_map[ins->op1];
-                ir_ref idx = val_map[ins->op2];
-                ir_ref fill, if_inb;
-                ir_ref ok_ends[3], ok_vals[3];
-                uint32_t n_ok = 0;
-
-                if (is_wr) {
-                    ir_ref avf = ir_LOAD_U32(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_SV_FLAGS));
-                    ir_ref if_bad_av = ir_IF(ir_NE(ir_AND_U32(avf, ir_CONST_U32(JIT_AV_WRITE_MASK)),
-                                                   ir_CONST_U32(JIT_AV_WRITE_EXPECT)));
-                    ir_IF_TRUE_cold(if_bad_av);
-                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                    ir_IF_FALSE(if_bad_av);
-                }
-                fill = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_SV_ANY)),
-                                                 (intptr_t)JIT_OFF_XPVAV_FILL));
-                if_inb = ir_IF(ir_AND_B(ir_GE(fill, ir_CONST_I64(0)), ir_ULE(idx, fill)));
-
-                ir_IF_TRUE(if_inb);
-                {
-                    ir_ref arr = ir_LOAD_A(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_AV_ARRAY));
-                    ir_ref elem = ir_LOAD_A(ir_ADD_A(arr, ir_SHL_A(ir_BITCAST_A(idx), ir_CONST_ADDR(3))));
-                    ir_ref if_null = ir_IF(ir_EQ(elem, ir_CONST_ADDR(NULL)));
-                    ir_IF_TRUE_cold(if_null);
-                    if (is_defer) {
-                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                                &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                    }
-                    else {
-                        ok_ends[n_ok] = ir_END();
-                        ok_vals[n_ok] = JIT_PL_ADDR(thx_ref, sv_undef);
-                        n_ok++;
-                    }
-                    ir_IF_FALSE(if_null);
-                    ok_ends[n_ok] = ir_END();
-                    ok_vals[n_ok] = elem;
-                    n_ok++;
-                }
-                ir_IF_FALSE(if_inb);
-                if (is_defer) {
-                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                }
-                else {
-                    ir_ref if_neg = ir_IF(ir_LT(idx, ir_CONST_I64(0)));
-                    ir_IF_TRUE_cold(if_neg);
-                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                    ir_IF_FALSE(if_neg);
-                    ok_ends[n_ok] = ir_END();
-                    ok_vals[n_ok] = JIT_PL_ADDR(thx_ref, sv_undef);
-                    n_ok++;
-                }
-                if (n_ok == 1) {
-                    ir_BEGIN(ok_ends[0]);
-                    val_map[cur] = ok_vals[0];
-                }
-                else {
-                    ir_MERGE_N(n_ok, ok_ends);
-                    val_map[cur] = ir_PHI_N(IR_ADDR, n_ok, ok_vals);
-                }
+                val_map[cur] = jit_sv_emit_av_fetch(&se, val_map[ins->op1],
+                                                    val_map[ins->op2], is_defer, is_wr);
                 break;
             }
 
             case JIR_UNBOX_IV: {
-                ir_ref sv = val_map[ins->op1];
-                ir_ref f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                ir_ref if_bad = ir_IF(ir_NE(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_NOK)),
-                                            ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
-                ir_IF_TRUE_cold(if_bad);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                ir_IF_FALSE(if_bad);
-                val_map[cur] = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                         (intptr_t)JIT_OFF_XPVIV_IV));
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                val_map[cur] = jit_sv_emit_unbox_iv(&se, val_map[ins->op1]);
                 break;
             }
 
             case JIR_UNBOX_NV: {
-                ir_ref sv = val_map[ins->op1];
-                ir_ref f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                ir_ref if_nv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_NV_MASK)),
-                                           ir_CONST_U32(JIT_SV_READ_NV_EXPECT)));
-                if (ins->imm_u8 & 1) {
-                    ir_IF_FALSE_cold(if_nv);
-                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                    ir_IF_TRUE(if_nv);
-                    val_map[cur] = ir_LOAD_D(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                           (intptr_t)JIT_OFF_XPVNV_NV));
-                }
-                else {
-                    ir_ref ok_ends[2], ok_vals[2];
-                    ir_IF_TRUE(if_nv);
-                    {
-                        ir_ref d = ir_LOAD_D(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                           (intptr_t)JIT_OFF_XPVNV_NV));
-                        ok_ends[0] = ir_END();
-                        ok_vals[0] = d;
-                    }
-                    ir_IF_FALSE(if_nv);
-                    {
-                        ir_ref if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK)),
-                                                   ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
-                        ir_IF_TRUE(if_iv);
-                        {
-                            ir_ref iv = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                                  (intptr_t)JIT_OFF_XPVIV_IV));
-                            if (!(ins->imm_u8 & 2)) {
-                                ir_ref too_big = ir_OR_B(ir_GT(iv, ir_CONST_I64(9007199254740992LL)),
-                                                         ir_LT(iv, ir_CONST_I64(-9007199254740992LL)));
-                                ir_ref if_big = ir_IF(too_big);
-                                ir_IF_TRUE_cold(if_big);
-                                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                                ir_IF_FALSE(if_big);
-                            }
-                            ok_ends[1] = ir_END();
-                            ok_vals[1] = ir_INT2D(iv);
-                        }
-                        ir_IF_FALSE(if_iv);
-                        jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                                &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                    }
-                    ir_MERGE_2(ok_ends[0], ok_ends[1]);
-                    val_map[cur] = ir_PHI_2(IR_DOUBLE, ok_vals[0], ok_vals[1]);
-                }
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                val_map[cur] = jit_sv_emit_unbox_nv(&se, val_map[ins->op1],
+                                                    !(ins->imm_u8 & 1), !(ins->imm_u8 & 2));
                 break;
             }
 
@@ -761,11 +632,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             }
 
             case JIR_SV_TRUTHY: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
                 ir_ref sv = val_map[ins->op1];
-                ir_ref ok_ends[10], ok_vals[10];
-                int n_ok = 0;
-                ir_ref if_imm_f, if_yes, f, if_iv, if_nv, if_pok, if_cur_z, if_c0, if_null, if_rok;
-                ir_ref pv_cur, pvx, b0;
+                ir_ref ro_end = IR_UNUSED, ro_val = IR_UNUSED;
 
                 if (ins->op1 >= 0 && cg->fn->insns[ins->op1].op == JIR_ENTRY_VAR) {
                     U16 rv = (U16)cg->fn->insns[ins->op1].imm_i64;
@@ -779,111 +649,24 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                         {
                             ir_ref if_c = ir_IF(c_ok);
                             ir_IF_TRUE(if_c);
-                            ok_ends[n_ok] = ir_END();
-                            ok_vals[n_ok] = ir_EQ(cached, ir_CONST_U8(2));
-                            n_ok++;
+                            ro_end = ir_END();
+                            ro_val = ir_EQ(cached, ir_CONST_U8(2));
                             ir_IF_FALSE_cold(if_c);
                         }
                     }
                 }
 
-                if_imm_f = ir_IF(ir_OR_B(ir_EQ(sv, JIT_PL_ADDR(thx_ref, sv_undef)),
-                                         ir_EQ(sv, JIT_PL_ADDR(thx_ref, sv_no))));
-                ir_IF_TRUE(if_imm_f);
-                ok_ends[n_ok] = ir_END();
-                ok_vals[n_ok] = ir_CONST_BOOL(0);
-                n_ok++;
-                ir_IF_FALSE(if_imm_f);
-
-                if_yes = ir_IF(ir_EQ(sv, JIT_PL_ADDR(thx_ref, sv_yes)));
-                ir_IF_TRUE(if_yes);
-                ok_ends[n_ok] = ir_END();
-                ok_vals[n_ok] = ir_CONST_BOOL(1);
-                n_ok++;
-                ir_IF_FALSE(if_yes);
-
-                f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                /* Check SVf_POK/SVf_NOK-free IV first, then SVf_POK-free NV (dualvars use PV). */
-                if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK | SVf_NOK)),
-                                    ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
-                ir_IF_TRUE(if_iv);
                 {
-                    ir_ref iv = ir_LOAD_I64(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                           (intptr_t)JIT_OFF_XPVIV_IV));
-                    ok_ends[n_ok] = ir_END();
-                    ok_vals[n_ok] = ir_NE(iv, ir_CONST_I64(0));
-                    n_ok++;
+                    ir_ref slow_val = jit_sv_emit_truthy(&se, sv);
+                    if (ro_end != IR_UNUSED) {
+                        ir_ref slow_end = ir_END();
+                        ir_MERGE_2(ro_end, slow_end);
+                        val_map[cur] = ir_PHI_2(IR_BOOL, ro_val, slow_val);
+                    }
+                    else {
+                        val_map[cur] = slow_val;
+                    }
                 }
-                ir_IF_FALSE(if_iv);
-
-                if_nv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_NV_MASK | SVf_POK)),
-                                    ir_CONST_U32(JIT_SV_READ_NV_EXPECT)));
-                ir_IF_TRUE(if_nv);
-                {
-                    ir_ref dv = ir_LOAD_D(ir_ADD_OFFSET(ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                                                         (intptr_t)JIT_OFF_XPVNV_NV));
-                    ok_ends[n_ok] = ir_END();
-                    ok_vals[n_ok] = ir_NE(dv, ir_CONST_DOUBLE(0.0));
-                    n_ok++;
-                }
-                ir_IF_FALSE(if_nv);
-
-                /* Plain SVf_POK (including dualvars with SVf_POK): "" and "0" are false, else true. */
-                if_pok = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_POK | SVs_GMG | SVf_ROK)),
-                                     ir_CONST_U32(SVf_POK)));
-                ir_IF_TRUE(if_pok);
-                pv_cur = ir_LOAD_U64(ir_ADD_OFFSET(
-                    ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_ANY)),
-                    (intptr_t)JIT_OFF_XPV_CUR));
-                if_cur_z = ir_IF(ir_EQ(pv_cur, ir_CONST_U64(0)));
-                ir_IF_TRUE(if_cur_z);
-                ok_ends[n_ok] = ir_END();
-                ok_vals[n_ok] = ir_CONST_BOOL(0);
-                n_ok++;
-                ir_IF_FALSE(if_cur_z);
-                if_c0 = ir_IF(ir_EQ(pv_cur, ir_CONST_U64(1)));
-                ir_IF_TRUE(if_c0);
-                pvx = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_PVX));
-                b0 = ir_LOAD_U8(pvx);
-                ok_ends[n_ok] = ir_END();
-                ok_vals[n_ok] = ir_NE(b0, ir_CONST_U8('0'));
-                n_ok++;
-                ir_IF_FALSE(if_c0);
-                ok_ends[n_ok] = ir_END();
-                ok_vals[n_ok] = ir_CONST_BOOL(1);
-                n_ok++;
-                ir_IF_FALSE(if_pok);
-
-                if_null = ir_IF(ir_AND_B(
-                    ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_OK | SVs_GMG)), ir_CONST_U32(0)),
-                    ir_ULE(ir_AND_U32(f, ir_CONST_U32(SVTYPEMASK)), ir_CONST_U32(SVt_PVMG))));
-                ir_IF_TRUE(if_null);
-                ok_ends[n_ok] = ir_END();
-                ok_vals[n_ok] = ir_CONST_BOOL(0);
-                n_ok++;
-                ir_IF_FALSE(if_null);
-
-                if_rok = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_ROK | SVs_GMG)),
-                                     ir_CONST_U32(SVf_ROK)));
-                ir_IF_TRUE(if_rok);
-                {
-                    ir_ref rv = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
-                    ir_ref rvf = ir_LOAD_U32(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_FLAGS));
-                    ir_ref if_obj = ir_IF(ir_NE(ir_AND_U32(rvf, ir_CONST_U32(SVs_OBJECT)), ir_CONST_U32(0)));
-                    ir_IF_TRUE_cold(if_obj);
-                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                    ir_IF_FALSE(if_obj);
-                    ok_ends[n_ok] = ir_END();
-                    ok_vals[n_ok] = ir_CONST_BOOL(1);
-                    n_ok++;
-                }
-                ir_IF_FALSE(if_rok);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-
-                ir_MERGE_N(n_ok, ok_ends);
-                val_map[cur] = ir_PHI_N(IR_BOOL, n_ok, ok_vals);
                 break;
             }
 
@@ -2231,20 +2014,12 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 
             case JIR_AV_LEN:
             case JIR_AV_FILL: {
-                ir_ref av = val_map[ins->op1];
-                ir_ref avf = ir_LOAD_U32(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_SV_FLAGS));
-                ir_ref if_bad = ir_IF(ir_NE(ir_AND_U32(avf, ir_CONST_U32(JIT_AV_PLAIN_MASK)),
-                                            ir_CONST_U32(JIT_AV_PLAIN_EXPECT)));
-                ir_ref fill;
-                ir_IF_TRUE_cold(if_bad);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                ir_IF_FALSE(if_bad);
-                fill = ir_LOAD_I64(ir_ADD_OFFSET(
-                    ir_LOAD_A(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_SV_ANY)),
-                    (intptr_t)JIT_OFF_XPVAV_FILL));
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                ir_ref av = jit_sv_emit_pad_container(&se, val_map[ins->op1], FALSE);
                 val_map[cur] = (ins->op == JIR_AV_LEN)
-                               ? ir_ADD_I64(fill, ir_CONST_I64(1)) : fill;
+                               ? jit_sv_emit_av_len(&se, av, FALSE)
+                               : jit_sv_emit_av_fill(&se, av);
                 break;
             }
 

@@ -9,6 +9,7 @@
 #include "jit_perl_offsets.h"
 #include "jit_runtime.h"
 #include "jit_ir.h"
+#include "jit_ir_sv.h"
 #include "jit_codegen_ir.h"
 #include "jit_stateful_sub.h"
 
@@ -123,110 +124,13 @@ typedef struct {
 static ir_ref
 ssub_emit_store_iv_fast(ir_ctx *ctx, ir_ref thx_ref, ir_ref dst_sv, ir_ref iv_val)
 {
-    ir_ref sf    = ir_LOAD_U32(ir_ADD_OFFSET(dst_sv, (intptr_t)JIT_OFF_SV_FLAGS));
-    ir_ref svt   = ir_AND_U32(sf, ir_CONST_U32(SVTYPEMASK));
-    ir_ref fl_ok = ir_AND_B(
-        ir_EQ(ir_AND_U32(sf, ir_CONST_U32(JIT_SV_WRITE_FLAGS_MASK)),
-              ir_CONST_U32(JIT_SV_WRITE_IV_FLAGS)),
-        ir_OR_B(ir_EQ(svt, ir_CONST_U32(SVt_IV)),
-                ir_OR_B(ir_EQ(svt, ir_CONST_U32(SVt_PVIV)),
-                        ir_EQ(svt, ir_CONST_U32(SVt_PVNV)))));
-    ir_ref if_iv = ir_IF(fl_ok);
-    ir_ref e0, e1, v1;
-    ir_IF_TRUE(if_iv);
-    {
-        ir_ref any_p = ir_LOAD_A(ir_ADD_OFFSET(dst_sv, (intptr_t)JIT_OFF_SV_ANY));
-        ir_STORE(ir_ADD_OFFSET(any_p, (intptr_t)JIT_OFF_XPVIV_IV), iv_val);
-        e0 = ir_END();
-    }
-    ir_IF_FALSE_cold(if_iv);
-    {
-#ifdef MULTIPLICITY
-        v1 = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_store_iv_safe), thx_ref, dst_sv, iv_val);
-#else
-        v1 = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_store_iv_safe), dst_sv, iv_val);
-#endif
-        e1 = ir_END();
-    }
-    ir_MERGE_2(e0, e1);
-    return ir_PHI_2(IR_BOOL, ir_CONST_BOOL(1), v1);
+    return jit_sv_emit_store_iv_fast(ctx, thx_ref, dst_sv, iv_val);
 }
 
 static ir_ref
 ssub_emit_store_sv_fast(ir_ctx *ctx, ir_ref thx_ref, ir_ref dst_sv, ir_ref src_sv)
 {
-    ir_ref df  = ir_LOAD_U32(ir_ADD_OFFSET(dst_sv, (intptr_t)JIT_OFF_SV_FLAGS));
-    ir_ref sf  = ir_LOAD_U32(ir_ADD_OFFSET(src_sv, (intptr_t)JIT_OFF_SV_FLAGS));
-    ir_ref dty = ir_AND_U32(df, ir_CONST_U32(SVTYPEMASK));
-    ir_ref d_ok = ir_AND_B(
-        ir_NE(dst_sv, src_sv),
-        ir_AND_B(
-            ir_AND_B(ir_UGE(dty, ir_CONST_U32(SVt_PV)), ir_ULE(dty, ir_CONST_U32(SVt_PVMG))),
-            ir_EQ(ir_AND_U32(df, ir_CONST_U32(SVf_READONLY | SVf_PROTECT | SVs_GMG | SVs_SMG
-                                              | SVs_RMG | SVf_ROK | SVf_IsCOW | SVf_FAKE | SVf_OOK)),
-                  ir_CONST_U32(0))));
-    ir_ref s_ok = ir_EQ(
-        ir_AND_U32(sf, ir_CONST_U32(SVf_POK | SVf_IOK | SVf_NOK | SVp_IOK | SVp_NOK
-                                    | SVf_ROK | SVf_UTF8 | SVs_GMG)),
-        ir_CONST_U32(SVf_POK));
-    ir_ref if_fl = ir_IF(ir_AND_B(d_ok, s_ok));
-    ir_ref slow_ends[2], e_fast, e_slow, v_slow;
-
-    ir_IF_TRUE(if_fl);
-    {
-        ir_ref dpv  = ir_LOAD_A(ir_ADD_OFFSET(dst_sv, (intptr_t)JIT_OFF_SV_PVX));
-        ir_ref dany = ir_LOAD_A(ir_ADD_OFFSET(dst_sv, (intptr_t)JIT_OFF_SV_ANY));
-        ir_ref sany = ir_LOAD_A(ir_ADD_OFFSET(src_sv, (intptr_t)JIT_OFF_SV_ANY));
-        ir_ref scur = ir_LOAD_I64(ir_ADD_OFFSET(sany, (intptr_t)JIT_OFF_XPV_CUR));
-        ir_ref dlen = ir_LOAD_I64(ir_ADD_OFFSET(dany, (intptr_t)JIT_OFF_XPV_LEN));
-        ir_ref fit  = ir_AND_B(
-            ir_NE(dpv, ir_CONST_ADDR(NULL)),
-            ir_AND_B(ir_ULE(scur, ir_CONST_I64(1)), ir_ULT(scur, dlen)));
-        ir_ref if_fit = ir_IF(fit);
-        ir_IF_TRUE(if_fit);
-        {
-            ir_ref if_one = ir_IF(ir_EQ(scur, ir_CONST_I64(1)));
-            ir_ref b_e0, b_e1;
-            ir_IF_TRUE(if_one);
-            {
-                ir_ref spv = ir_LOAD_A(ir_ADD_OFFSET(src_sv, (intptr_t)JIT_OFF_SV_PVX));
-                ir_STORE(dpv, ir_LOAD_U8(spv));
-                ir_STORE(ir_ADD_OFFSET(dpv, 1), ir_CONST_U8(0));
-                b_e0 = ir_END();
-            }
-            ir_IF_FALSE(if_one);
-            {
-                ir_STORE(dpv, ir_CONST_U8(0));
-                b_e1 = ir_END();
-            }
-            ir_MERGE_2(b_e0, b_e1);
-            ir_STORE(ir_ADD_OFFSET(dany, (intptr_t)JIT_OFF_XPV_CUR), scur);
-            {
-                ir_ref nfl = ir_OR_U32(
-                    ir_AND_U32(df, ir_CONST_U32(~(U32)(SVf_IOK | SVf_NOK | SVp_IOK | SVp_NOK
-                                                       | SVf_ROK | SVf_UTF8 | SVf_IVisUV
-                                                       | SVs_PADSTALE))),
-                    ir_CONST_U32(SVf_POK | SVp_POK));
-                ir_STORE(ir_ADD_OFFSET(dst_sv, (intptr_t)JIT_OFF_SV_FLAGS), nfl);
-            }
-            e_fast = ir_END();
-        }
-        ir_IF_FALSE_cold(if_fit);
-        slow_ends[0] = ir_END();
-    }
-    ir_IF_FALSE_cold(if_fl);
-    slow_ends[1] = ir_END();
-
-    ir_MERGE_2(slow_ends[0], slow_ends[1]);
-#ifdef MULTIPLICITY
-    v_slow = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_store_sv_safe), thx_ref, dst_sv, src_sv);
-#else
-    v_slow = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_store_sv_safe), dst_sv, src_sv);
-#endif
-    e_slow = ir_END();
-
-    ir_MERGE_2(e_fast, e_slow);
-    return ir_PHI_2(IR_BOOL, ir_CONST_BOOL(1), v_slow);
+    return jit_sv_emit_store_sv_fast(ctx, thx_ref, dst_sv, src_sv);
 }
 
 static I32
