@@ -448,3 +448,7 @@ Revision history for Perl::JIT
         jit_stateful_sub.c with non-negative unsigned-bitwise guards and
         legacy SVf_POK string-bitwise guards.
       - Add t/42-m27-multi-map-forwarding-bitwise.t (22 tests).
+    - Docs: expand lib/Perl/JIT.pm POD with synopsis, architecture overview
+      (all four compilation tiers), supported constructs, API reference
+      (including stats() and rejections() keys), environment variables, and
+      caveats.
