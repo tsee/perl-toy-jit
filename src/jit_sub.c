@@ -2547,6 +2547,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                         U16 sv_i;
                         for (sv_i = 0; sv_i < sc->num_vars; sv_i++) {
                             if (sv_i >= sc->argc && sv_i < JIT_SUB_MAX_ARGS) continue;
+                            if ((I32)sv_i == rv_v) continue; /* SvROK($self) cannot be mutated in-place (store_*_safe rejects SvROK) */
                             if (sc->vars[sv_i].type != JT_SV
                                 || cur_vars[sv_i] == IR_UNUSED
                                 || sc->vars[sv_i].is_outer
