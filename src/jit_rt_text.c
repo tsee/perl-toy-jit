@@ -1807,6 +1807,34 @@ jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out)
 }
 
 bool
+jit_tok_rx_same_pattern(SV *rv, const REGEXP *expected)
+{
+    const REGEXP *rx;
+    if (!rv || !expected || SvTYPE(rv) != SVt_REGEXP) {
+        return FALSE;
+    }
+    rx = (const REGEXP *)rv;
+    if ((bool)SvUTF8((const SV *)rx) != (bool)SvUTF8((const SV *)expected)
+        || RX_NPARENS(rx) != RX_NPARENS(expected)
+        || (RX_EXTFLAGS(rx) & ~RXf_MATCH_UTF8) != (RX_EXTFLAGS(expected) & ~RXf_MATCH_UTF8)
+        || RX_PRELEN(rx) != RX_PRELEN(expected)) {
+        return FALSE;
+    }
+    {
+        const char *pa, *pb;
+        if (!SvPVX_const(rx) || !SvPVX_const(expected)) {
+            return FALSE;
+        }
+        pa = RX_PRECOMP_const(rx);
+        pb = RX_PRECOMP_const(expected);
+        if (pa == pb) {
+            return TRUE;
+        }
+        return memcmp(pa, pb, (size_t)RX_PRELEN(expected)) == 0;
+    }
+}
+
+bool
 jit_sv_match_tok_rx(pTHX_ SV *target, JitTokRxSpec *spec,
                     SV *re_sv, IV *out_matched)
 {

@@ -580,6 +580,7 @@ bool jit_classify_capture_gv(pTHX_ GV *gv, I32 *out_paren);
 bool jit_sv_match_general(pTHX_ SV *target, PMOP *pm, OP *regcomp_op,
                           SV *re_sv, IV *out_matched);
 bool jit_analyze_tok_rx(pTHX_ PMOP *pm, REGEXP *rx, JitTokRxSpec *out);
+bool jit_tok_rx_same_pattern(SV *rv, const REGEXP *expected);
 bool jit_sv_match_tok_rx(pTHX_ SV *target, JitTokRxSpec *spec,
                          SV *re_sv, IV *out_matched);
 bool jit_sv_pos_get(pTHX_ SV *sv, SV *targ, SV **out_sv);

@@ -61,14 +61,15 @@ sub lex_toml_like {
         T:sec_1 NL K:alpha EQ V:42 NL K:beta EQ V:3.14 CMT NL
         T:sec-2 NL K:gamma EQ V:7 NL
     )];
+    my @results;
     my $st0 = Perl::JIT::stats();
     my $comp0 = $st0->{regions_compiled};
     my $mid0  = $st0->{mid_deopts};
 
-    my $res;
     for (1 .. 80) {
-        $res = lex_toml_like($sample);
+        push @results, lex_toml_like($sample);
     }
+    my $res = $results[-1];
     my $st1 = Perl::JIT::stats();
     is_deeply($res, $expected, 'TOML-like lexer with state qr/\G.../x, interpolated $WS, and (?= =)');
     ok($st1->{regions_compiled} > $comp0, 'lex_toml_like loop compiled');

@@ -75,14 +75,15 @@ BEGIN {
 }
 
 {
+    my @toks;
     my $st0 = Perl::JIT::stats();
     my $comp0 = $st0->{regions_compiled};
     my $mid0  = $st0->{mid_deopts};
 
-    my $last;
     for my $i (1 .. 80) {
-        $last = M29::Tok->new(source => "key_$i = $i\n");
+        push @toks, M29::Tok->new(source => "key_$i = $i\n");
     }
+    my $last = $toks[-1];
     my $st1 = Perl::JIT::stats();
     ok($st1->{regions_compiled} > $comp0, 'M29::Tok::new compiled');
     is($st1->{mid_deopts}, $mid0, 'zero mid-deopts on anonhash+length+bless constructor');

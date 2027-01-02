@@ -1518,10 +1518,24 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                     ir_IF_TRUE(if_rok);
                     rv = ir_LOAD_A(ir_ADD_OFFSET(re_sv, (intptr_t)JIT_OFF_SV_RV));
                     if_same_rx = ir_IF(ir_NE(rv, ir_CONST_ADDR(tspec->expected_rx)));
-                    ir_IF_TRUE_cold(if_same_rx);
-                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                    ir_IF_FALSE(if_same_rx);
+                    {
+                        ir_ref end_cold, end_fast;
+                        ir_IF_TRUE_cold(if_same_rx);
+                        {
+                            ir_ref same_pat = ir_CALL_2(IR_BOOL,
+                                                        ir_CONST_ADDR(jit_tok_rx_same_pattern),
+                                                        rv, ir_CONST_ADDR(tspec->expected_rx));
+                            ir_ref if_diff = ir_IF(ir_EQ(same_pat, ir_CONST_BOOL(0)));
+                            ir_IF_TRUE_cold(if_diff);
+                            jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                                    &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                            ir_IF_FALSE(if_diff);
+                            end_cold = ir_END();
+                        }
+                        ir_IF_FALSE(if_same_rx);
+                        end_fast = ir_END();
+                        ir_MERGE_2(end_cold, end_fast);
+                    }
                     re_ref = re_sv;
                 }
 #ifdef MULTIPLICITY
