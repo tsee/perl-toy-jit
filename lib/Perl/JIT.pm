@@ -1,11 +1,43 @@
 package Perl::JIT;
-use strict;
-use warnings;
 
 our $VERSION = '0.001';
 
-require XSLoader;
-XSLoader::load('Perl::JIT', $VERSION);
+{
+    my $loaded;
+    if (!defined(&DynaLoader::dl_error) && defined(&DynaLoader::boot_DynaLoader)) {
+        DynaLoader::boot_DynaLoader('DynaLoader');
+    }
+    if (defined &DynaLoader::dl_load_file) {
+        my $ext = $^O eq 'darwin' ? 'bundle'
+                : $^O eq 'MSWin32' ? 'dll'
+                : 'so';
+        for my $dir (@INC) {
+            next if !defined($dir) || ref($dir);
+            my $lib = "$dir/auto/Perl/JIT/JIT.$ext";
+            if (-f $lib) {
+                my $libref = DynaLoader::dl_load_file($lib, 0);
+                if ($libref) {
+                    my $sym = DynaLoader::dl_find_symbol($libref, 'boot_Perl__JIT');
+                    if ($sym) {
+                        my $boot = DynaLoader::dl_install_xsub(
+                            'Perl::JIT::bootstrap', $sym, $lib
+                        );
+                        push(@DynaLoader::dl_librefs, $libref);
+                        push(@DynaLoader::dl_modules, 'Perl::JIT');
+                        push(@DynaLoader::dl_shared_objects, $lib);
+                        $boot->('Perl::JIT', $VERSION);
+                        $loaded = 1;
+                        last;
+                    }
+                }
+            }
+        }
+    }
+    if (!$loaded) {
+        require XSLoader;
+        XSLoader::load('Perl::JIT', $VERSION);
+    }
+}
 
 1;
 

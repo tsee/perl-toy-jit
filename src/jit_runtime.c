@@ -716,7 +716,7 @@ jit_table_rehook_all(pTHX)
     JIT_UNLOCK();
 }
 
-#define JIT_OPSET_INLINE_CAP 256
+#define JIT_OPSET_INLINE_CAP 64
 
 typedef struct JitOpSet {
     OP    **slots;
@@ -2154,6 +2154,7 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         if (snap->region && snap->deopt_reason == JIT_DEOPT_TYPE_GUARD
             && !jit_atomic_load_u32(&g_disabled_threads)) {
             if (++snap->region->mid_deopt_count >= JIT_MAX_MID_DEOPTS) {
+                snap->region->sub_alive = 0;
                 if (snap->region->entry_op->op_ppaddr != snap->region->orig_ppaddr) {
                     snap->region->entry_op->op_ppaddr = snap->region->orig_ppaddr;
                     g_regions_disabled++;
