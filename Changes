@@ -243,3 +243,15 @@ Revision history for Perl::JIT
       stores) shared across loop JIT, sub-JIT, and stateful sub-JIT; gate the
       live stash recheck in jit_new_anonhash() on num_perl_call_sites > 0 to
       recover d_hash_oo_pipeline performance.
+    - M17: generalize stateful sub-JIT and JitSubSlot from 0-arg functions to
+      1..4 arg subs and monomorphic OO methods: extend JitStatefulRet with
+      typed inline argument slots, add OP_MULTIPARAM / OP_PADRANGE+OP_AASSIGN /
+      leading OP_SHIFT prologues with accurate remaining-@_ reconstruction on
+      deopt, add fast SVf_ROK clearing in jit_stateful_clear_locals() and
+      SVf_ROK pad-slot fast store in jit_sv_store_sv_safe(), wire inline
+      machine-code dispatch (jit_emit_slot_fast) for 0..4 arg direct calls,
+      add monomorphic HvMROMETA(stash)->pkg_gen-guarded method caching in
+      JitPerlCallRuntime, expand stateful sub body ops via jit_ir_sv.[ch]
+      (OP_MULTIDEREF reads/exists/writes, OP_RV2AV/OP_AV2ARYLEN/OP_RV2HV/
+      OP_HELEM/OP_AELEM, OP_REF, OP_MULTIPLY, N-arg direct and method calls,
+      and I64/BOOL returns), and add t/32-m17-narg-stateful-subs.t.
