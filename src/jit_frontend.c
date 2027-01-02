@@ -154,7 +154,7 @@ fe_build_snap(FeCtx *fe, OP *resume_op, COP *resume_cop, U8 block_depth,
             snap.stack_padix[snap.num_stack_slots]  = 0;
             snap.stack_val_id[snap.num_stack_slots] = stk[s].val_id;
         }
-        else if (stk[s].type == JT_SV || stk[s].type == JT_AV) {
+        else if (stk[s].type == JT_SV || stk[s].type == JT_AV || stk[s].type == JT_HV) {
             snap.stack_kind[snap.num_stack_slots]   = DEOPT_DEST_STACK_SV;
             snap.stack_padix[snap.num_stack_slots]  = 0;
             snap.stack_val_id[snap.num_stack_slots] = stk[s].val_id;
@@ -166,6 +166,18 @@ fe_build_snap(FeCtx *fe, OP *resume_op, COP *resume_cop, U8 block_depth,
     }
 
     return jit_ir_add_snap(fe->fn, &snap);
+}
+
+static bool
+fe_stk_has_container(const OpStackEntry *stk, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (stk[i].type == JT_AV || stk[i].type == JT_HV) {
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 static bool
@@ -491,6 +503,9 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                     push_av_val = stk[--sp].val_id;
                     after_op = pop_op->op_next;
                 }
+                if (fe_stk_has_container(stk, sp)) {
+                    return FALSE;
+                }
 
                 site_idx = fe->fn->num_perl_call_sites++;
                 ps = &fe->fn->perl_call_sites[site_idx];
@@ -712,8 +727,9 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         case OP_PADSV: {
             I32 v_idx = fe_find_var(fe, op->op_targ);
             bool suppress_lval = (mark_sp > 0 && marks[mark_sp - 1].ic != NULL)
-                                 || (mark_sp > 0 && marks[mark_sp - 1].push_rv2av_op != NULL
-                                     && op->op_next == marks[mark_sp - 1].push_rv2av_op);
+                                 || (op->op_next != NULL
+                                     && (op->op_next->op_type == OP_RV2AV
+                                         || op->op_next->op_type == OP_RV2HV));
             if (v_idx < 0 || sp >= JIT_MAX_STACK_LIVE || cur_vals[v_idx] < 0) {
                 return FALSE;
             }
@@ -746,7 +762,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             I32 v_idx = fe_find_var(fe, op->op_targ);
             I32 rhs;
             JitType rhs_t;
-            if (mark_sp > 0 || v_idx < 0 || sp < 1) {
+            if (mark_sp > 0 || v_idx < 0 || sp < 1
+                || fe_stk_has_container(stk, sp - 1)) {
                 return FALSE;
             }
             rhs   = stk[sp - 1].val_id;
@@ -826,7 +843,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             I32 v_idx;
             I32 rhs;
             JitType rhs_t;
-            if (mark_sp > 0 || sp < 2 || !stk[sp - 1].is_pad_lval) {
+            if (mark_sp > 0 || sp < 2 || !stk[sp - 1].is_pad_lval
+                || fe_stk_has_container(stk, sp - 2)) {
                 return FALSE;
             }
             v_idx = fe_find_var(fe, stk[sp - 1].padix);
@@ -1948,11 +1966,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             if (sp >= JIT_MAX_STACK_LIVE || c_v < 0 || cur_vals[c_v] < 0) {
                 return FALSE;
             }
-            if (((op->op_flags & OPf_REF) && op->op_next
-                 && (op->op_next->op_type == OP_AV2ARYLEN
-                     || op->op_next->op_type == OP_POP
-                     || op->op_next->op_type == OP_SHIFT))
-                || fe_find_push_site_by_padav(fe, op) != NULL) {
+            if ((op->op_flags & OPf_REF) || fe_find_push_site_by_padav(fe, op) != NULL) {
                 stk[sp].val_id = cur_vals[c_v];
                 stk[sp].type   = JT_AV;
             }
@@ -1976,11 +1990,27 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             break;
         }
 
+        case OP_PADHV: {
+            I32 c_v = fe_find_var(fe, op->op_targ);
+            if (sp >= JIT_MAX_STACK_LIVE || c_v < 0 || cur_vals[c_v] < 0) {
+                return FALSE;
+            }
+            stk[sp].val_id      = cur_vals[c_v];
+            stk[sp].type        = JT_HV;
+            stk[sp].is_pad_lval = FALSE;
+            stk[sp].is_sv_lval  = FALSE;
+            stk[sp].padix       = 0;
+            sp++;
+            op = op->op_next;
+            break;
+        }
+
         case OP_POP:
         case OP_SHIFT: {
             bool want_val = ((op->op_flags & OPf_WANT) == OPf_WANT_SCALAR) ? TRUE : FALSE;
             I32 snap_id, ps_id;
-            if (mark_sp > 0 || sp < 1 || stk[sp - 1].type != JT_AV) {
+            if (mark_sp > 0 || sp < 1 || stk[sp - 1].type != JT_AV
+                || fe_stk_has_container(stk, sp - 1)) {
                 return FALSE;
             }
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
@@ -2144,6 +2174,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
         case OP_RV2AV: {
             I32 snap_id, av_id, len_id;
             bool is_push_av = (mark_sp > 0 && marks[mark_sp - 1].push_rv2av_op == op);
+            bool is_ref = (is_push_av || (op->op_flags & OPf_REF)) ? TRUE : FALSE;
             if (sp < 1 || stk[sp - 1].type != JT_SV) return FALSE;
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                     cur_vals, stk, sp, -1);
@@ -2152,8 +2183,10 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                                 stk[sp - 1].val_id, JIT_VAL_NONE);
             if (av_id < 0) return FALSE;
             fe->fn->insns[av_id].snap_id = snap_id;
-            if (is_push_av) {
-                fe->fn->insns[av_id].imm_u8 = 2;
+            if (is_ref) {
+                if (is_push_av || (op->op_flags & OPf_MOD)) {
+                    fe->fn->insns[av_id].imm_u8 = 2;
+                }
                 stk[sp - 1].val_id      = av_id;
                 stk[sp - 1].type        = JT_AV;
                 stk[sp - 1].is_pad_lval = FALSE;
@@ -2167,6 +2200,103 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             fe->fn->insns[len_id].snap_id = snap_id;
             stk[sp - 1].val_id      = len_id;
             stk[sp - 1].type        = JT_I64;
+            stk[sp - 1].is_pad_lval = FALSE;
+            stk[sp - 1].is_sv_lval  = FALSE;
+            stk[sp - 1].padix       = 0;
+            op = op->op_next;
+            break;
+        }
+
+        case OP_RV2HV: {
+            I32 snap_id, hv_id;
+            if (sp < 1 || stk[sp - 1].type != JT_SV) return FALSE;
+            snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                    cur_vals, stk, sp, -1);
+            if (snap_id < 0) return FALSE;
+            hv_id = jit_ir_emit(fe->fn, bb_id, JIR_RV_TO_HV, JT_HV,
+                                stk[sp - 1].val_id, JIT_VAL_NONE);
+            if (hv_id < 0) return FALSE;
+            fe->fn->insns[hv_id].snap_id = snap_id;
+            stk[sp - 1].val_id      = hv_id;
+            stk[sp - 1].type        = JT_HV;
+            stk[sp - 1].is_pad_lval = FALSE;
+            stk[sp - 1].is_sv_lval  = FALSE;
+            stk[sp - 1].padix       = 0;
+            op = op->op_next;
+            break;
+        }
+
+        case OP_AELEM: {
+            I32 snap_id, idx_id, res_id;
+            if (sp < 2 || stk[sp - 2].type != JT_AV) return FALSE;
+            snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                    cur_vals, stk, sp, -1);
+            if (snap_id < 0) return FALSE;
+            if (stk[sp - 1].type == JT_I64) {
+                idx_id = stk[sp - 1].val_id;
+            }
+            else if (stk[sp - 1].type == JT_SV) {
+                idx_id = jit_ir_emit(fe->fn, bb_id, JIR_UNBOX_IV, JT_I64,
+                                     stk[sp - 1].val_id, JIT_VAL_NONE);
+                if (idx_id < 0) return FALSE;
+                fe->fn->insns[idx_id].snap_id = snap_id;
+            }
+            else {
+                return FALSE;
+            }
+            res_id = jit_ir_emit(fe->fn, bb_id, JIR_AV_FETCH, JT_SV,
+                                 stk[sp - 2].val_id, idx_id);
+            if (res_id < 0) return FALSE;
+            fe->fn->insns[res_id].snap_id = snap_id;
+            sp--;
+            stk[sp - 1].val_id      = res_id;
+            stk[sp - 1].type        = JT_SV;
+            stk[sp - 1].is_pad_lval = FALSE;
+            stk[sp - 1].is_sv_lval  = FALSE;
+            stk[sp - 1].padix       = 0;
+            op = op->op_next;
+            break;
+        }
+
+        case OP_HELEM: {
+            I32 snap_id, res_id;
+            if (sp < 2 || stk[sp - 2].type != JT_HV || stk[sp - 1].type != JT_SV) {
+                return FALSE;
+            }
+            snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                    cur_vals, stk, sp, -1);
+            if (snap_id < 0) return FALSE;
+            res_id = jit_ir_emit(fe->fn, bb_id, JIR_HV_FETCH_DYN, JT_SV,
+                                 stk[sp - 2].val_id, stk[sp - 1].val_id);
+            if (res_id < 0) return FALSE;
+            fe->fn->insns[res_id].imm_u32 = JIT_DYN_KEY_RUNTIME;
+            fe->fn->insns[res_id].snap_id = snap_id;
+            sp--;
+            stk[sp - 1].val_id      = res_id;
+            stk[sp - 1].type        = JT_SV;
+            stk[sp - 1].is_pad_lval = FALSE;
+            stk[sp - 1].is_sv_lval  = FALSE;
+            stk[sp - 1].padix       = 0;
+            op = op->op_next;
+            break;
+        }
+
+        case OP_EXISTS: {
+            I32 snap_id, ex_id;
+            if (sp < 2 || stk[sp - 2].type != JT_HV || stk[sp - 1].type != JT_SV) {
+                return FALSE;
+            }
+            snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                    cur_vals, stk, sp, -1);
+            if (snap_id < 0) return FALSE;
+            ex_id = jit_ir_emit(fe->fn, bb_id, JIR_HV_EXISTS_DYN, JT_BOOL,
+                                stk[sp - 2].val_id, stk[sp - 1].val_id);
+            if (ex_id < 0) return FALSE;
+            fe->fn->insns[ex_id].imm_u32 = JIT_DYN_KEY_RUNTIME;
+            fe->fn->insns[ex_id].snap_id = snap_id;
+            sp--;
+            stk[sp - 1].val_id      = ex_id;
+            stk[sp - 1].type        = JT_BOOL;
             stk[sp - 1].is_pad_lval = FALSE;
             stk[sp - 1].is_sv_lval  = FALSE;
             stk[sp - 1].padix       = 0;
@@ -2534,7 +2664,8 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             I32 snap_id, idx_val, rhs, st_id;
             JitType rhs_t;
             JitIrOp st_op;
-            if (mark_sp > 0 || sp < 1 || c_v < 0 || cur_vals[c_v] < 0) {
+            if (mark_sp > 0 || sp < 1 || c_v < 0 || cur_vals[c_v] < 0
+                || fe_stk_has_container(stk, sp - 1)) {
                 return FALSE;
             }
             snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE, cur_vals, stk, sp, -1);
@@ -2572,6 +2703,9 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             bool is_direct_store = FALSE;
             U16 s, fetch_steps;
             if (!fe_decode_multideref(aTHX_ op, &plan)) {
+                return FALSE;
+            }
+            if ((plan.is_mod || plan.is_delete) && fe_stk_has_container(stk, sp)) {
                 return FALSE;
             }
             if (!(plan.is_delete && (op->op_flags & OPf_WANT) == OPf_WANT_VOID)
