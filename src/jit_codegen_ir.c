@@ -398,8 +398,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             dst_pc->dispatch_sv   = src_pc->dispatch_sv;
             dst_pc->call_cop      = src_pc->call_cop;
             if (src_pc->callee_first_op && src_pc->callee_cv) {
-                dst_pc->sub_slot = jit_sub_slot_get_or_create(aTHX_ src_pc->callee_first_op,
-                                                              src_pc->callee_cv);
+                dst_pc->sub_slot  = jit_sub_slot_get_or_create(aTHX_ src_pc->callee_first_op,
+                                                               src_pc->callee_cv);
+                dst_pc->direct_cv = src_pc->callee_cv;
             }
             dst_pc->is_method     = src_pc->is_method;
             dst_pc->want_val      = src_pc->want_val;

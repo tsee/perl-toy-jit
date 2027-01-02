@@ -35,9 +35,12 @@
 #define JIT_OFF_GP_CVGEN      offsetof(GP, gp_cvgen)
 #define JIT_OFF_XPVCV_ROOT    offsetof(XPVCV, xcv_root_u.xcv_root)
 #define JIT_OFF_XPVCV_DEPTH   offsetof(XPVCV, xcv_depth)
+#define JIT_OFF_XPVCV_FLAGS   offsetof(XPVCV, xcv_flags)
 #define JIT_OFF_XPVCV_PADLIST offsetof(XPVCV, xcv_padlist_u.xcv_padlist)
-#define JIT_OFF_PADLIST_MAX   offsetof(PADLIST, xpadl_max)
-#define JIT_OFF_PADLIST_ARR   offsetof(PADLIST, xpadl_arr.xpadlarr_alloc)
+#define JIT_OFF_PADLIST_MAX       offsetof(PADLIST, xpadl_max)
+#define JIT_OFF_PADLIST_ARR       offsetof(PADLIST, xpadl_arr.xpadlarr_alloc)
+#define JIT_OFF_MROMETA_CACHE_GEN offsetof(struct mro_meta, cache_gen)
+#define JIT_OFF_MROMETA_PKG_GEN   offsetof(struct mro_meta, pkg_gen)
 
 #ifdef ObjectFIELDS
 #  define JIT_OFF_XPVOBJ_MAXFIELD offsetof(XPVOBJ, xobject_maxfield)
@@ -88,7 +91,10 @@ STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_cur) == 8);
 STATIC_ASSERT_DECL(sizeof(((XPV *)0)->xpv_len_u.xpvlenu_len) == 8);
 STATIC_ASSERT_DECL(sizeof(((GP *)0)->gp_cvgen) == 4);
 STATIC_ASSERT_DECL(sizeof(((XPVCV *)0)->xcv_depth) == 4);
+STATIC_ASSERT_DECL(sizeof(((XPVCV *)0)->xcv_flags) == 4);
 STATIC_ASSERT_DECL(sizeof(((PADLIST *)0)->xpadl_max) == 8);
+STATIC_ASSERT_DECL(sizeof(((struct mro_meta *)0)->cache_gen) == 4);
+STATIC_ASSERT_DECL(sizeof(((struct mro_meta *)0)->pkg_gen)   == 4);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(comppad) == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curpad)  == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curcop)  == 8);
@@ -344,7 +350,13 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
         || (const void *)((const char *)GvGP(PL_defgv) + JIT_OFF_GP_CVGEN) != (const void *)&GvGP(PL_defgv)->gp_cvgen
         || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_ROOT) != (const void *)&CvROOT(cv_chk)
         || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_DEPTH) != (const void *)&CvDEPTH(cv_chk)
+        || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_FLAGS) != (const void *)&CvFLAGS(cv_chk)
         || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_PADLIST) != (const void *)&CvPADLIST(cv_chk)
+        || (PL_defstash && HvMROMETA(PL_defstash)
+            && ((const void *)((const char *)HvMROMETA(PL_defstash) + JIT_OFF_MROMETA_CACHE_GEN)
+                != (const void *)&HvMROMETA(PL_defstash)->cache_gen
+                || (const void *)((const char *)HvMROMETA(PL_defstash) + JIT_OFF_MROMETA_PKG_GEN)
+                != (const void *)&HvMROMETA(PL_defstash)->pkg_gen))
         || (PL_main_cv && CvPADLIST(PL_main_cv)
             && ((const void *)((const char *)CvPADLIST(PL_main_cv) + JIT_OFF_PADLIST_MAX)
                 != (const void *)&PadlistMAX(CvPADLIST(PL_main_cv))

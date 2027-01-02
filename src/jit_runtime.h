@@ -74,20 +74,31 @@ typedef struct {
 typedef struct JitRegion JitRegion;
 typedef struct JitSubSlot JitSubSlot;
 
+#define JIT_METHOD_PIC_SIZE 2
+
 typedef struct {
-    SV         *dispatch_sv;
-    COP        *call_cop;
-    JitSubSlot *sub_slot;
-    HV         *cached_stash;     /* M17: monomorphic method stash cache (pinned) */
-    U32         cached_pkg_gen;   /* M17: expected HvMROMETA(cached_stash)->pkg_gen */
-    U32         cached_cache_gen; /* M17: expected HvMROMETA(cached_stash)->cache_gen */
-    U32         site_sub_gen;
-    U8          is_method;
-    U8          want_val;
-    U8          argc;
-    U16         iter_arg_mask;
-    U8          arg_types[JIT_PERL_CALL_MAX_ARGS];
-    PADOFFSET   arg_padix[JIT_PERL_CALL_MAX_ARGS];
+    HV              *stash;      /* pinned HV* stash of receiver (NULL = empty) */
+    struct mro_meta *mro_meta;   /* HvMROMETA(stash) (guarded by HvARRAY(stash) != NULL) */
+    U32              pkg_gen;    /* expected mro_meta->pkg_gen */
+    U32              cache_gen;  /* expected mro_meta->cache_gen */
+    CV              *callee_cv;  /* resolved CV* (validated via pkg_gen/cache_gen/cv_root) */
+    OP              *cv_root;    /* expected CvROOT(callee_cv) */
+    JitSubSlot      *sub_slot;   /* owning ref (released in jit_region_release) */
+} JitMethodPicEntry;
+
+typedef struct {
+    SV               *dispatch_sv;
+    COP              *call_cop;
+    JitSubSlot       *sub_slot;
+    CV               *direct_cv;    /* M18b: target CV* for direct calls (incl. CvCLONED) */
+    JitMethodPicEntry pic[JIT_METHOD_PIC_SIZE]; /* M18a: 2-entry inline method PIC */
+    U32               site_sub_gen;
+    U8                is_method;
+    U8                want_val;
+    U8                argc;
+    U16               iter_arg_mask;
+    U8                arg_types[JIT_PERL_CALL_MAX_ARGS];
+    PADOFFSET         arg_padix[JIT_PERL_CALL_MAX_ARGS];
 } JitPerlCallRuntime;
 
 typedef struct {
@@ -111,6 +122,7 @@ typedef union {
 typedef struct {
     SV       *sv;                              /* offset 0: 1-SV return value when rc == 1 */
     AV       *push_av;                         /* non-NULL iff caller is list-push (want == 2) */
+    CV       *callee_cv;                       /* M18b: live target CV* (shared code for CvCLONED) */
     U8        want;                            /* 0 = G_VOID, 1 = G_SCALAR, 2 = G_LIST (into push_av) */
     U8        argc;                            /* 0..JIT_STATEFUL_MAX_ARGS */
     U8        arg_types[JIT_STATEFUL_MAX_ARGS];/* JT_I64=1, JT_F64=2, JT_BOOL=3, JT_SV=4 */
@@ -154,7 +166,8 @@ struct JitSubSlot {
     U8                in_call;
     U8                compile_tried;
     U8                owns_region;
-    U8                _pad[3];
+    U8                is_cloned;   /* M18b: 1 if shared across CvCLONED closures (callee_cv is NULL) */
+    U8                _pad[2];
     JitRegion        *region;      /* non-owning unless owns_region == 1 */
     JitStatefulSubFn  stateful_fn;
     JitStatefulFrame  lw_frame;    /* exclusive to non-reentrant JIT_SLOT_LOOP_WRAPPER */

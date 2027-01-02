@@ -2537,7 +2537,8 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                     }
                 }
 
-                /* 3. Call Perl via jit_emit_slot_fast (0..4 arg direct) or jit_perl_call. */
+                /* 3. Call Perl via jit_emit_slot_fast (0..4 arg direct),
+                 *    jit_emit_method_pic_fast (2-entry inline PIC), or jit_perl_call. */
                 out_p = (ps->want_val == 2) ? val_map[ins->op1]
                       : ((ps->want_val == 1) ? scratch_sv_slot : ir_CONST_ADDR(NULL));
                 if (!ps->is_method && ps->argc <= JIT_STATEFUL_MAX_ARGS
@@ -2546,6 +2547,13 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                                                  (ps->want_val == 1) ? scratch_sv_slot : IR_UNUSED,
                                                  cg->sret_slot, pc_val_buf, mut_iter_slot,
                                                  FALSE, TRUE);
+                }
+                else if (ps->is_method && ps->argc >= 1 && ps->argc <= JIT_STATEFUL_MAX_ARGS
+                         && ps->want_val != 2) {
+                    jmp_ret = jit_emit_method_pic_fast(ctx, thx_ref, rt,
+                                                       (ps->want_val == 1) ? scratch_sv_slot : IR_UNUSED,
+                                                       cg->sret_slot, pc_val_buf, mut_iter_slot,
+                                                       TRUE);
                 }
                 else {
 #ifdef MULTIPLICITY

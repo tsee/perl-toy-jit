@@ -990,8 +990,8 @@ fe_add_call_guard(FeCtx *fe, const JitCallGuard *cg)
     return (I32)i;
 }
 
-static SV *
-fe_sample_pad_sv(pTHX_ FeCtx *fe, PADOFFSET padix)
+static HV *
+fe_sample_monomorphic_stash(pTHX_ FeCtx *fe, PADOFFSET padix)
 {
     if (fe->fn->kind == JIT_LOOP_PATTERN_B
         && ((padix != 0 && padix == fe->fn->iter_padix)
@@ -1006,12 +1006,38 @@ fe_sample_pad_sv(pTHX_ FeCtx *fe, PADOFFSET padix)
             }
         }
         if (ary_sv && SvTYPE(ary_sv) == SVt_PVAV && AvFILLp((AV *)ary_sv) >= 0) {
-            SV **elem = av_fetch((AV *)ary_sv, 0, 0);
-            return elem ? *elem : NULL;
+            SSize_t fill = AvFILLp((AV *)ary_sv);
+            SSize_t lim  = (fill < 7) ? fill : 7;
+            HV *first_st = NULL;
+            SSize_t idx;
+            for (idx = 0; idx <= lim; idx++) {
+                SV **elem = av_fetch((AV *)ary_sv, idx, 0);
+                SV *sv = elem ? *elem : NULL;
+                HV *st;
+                if (!sv || !SvROK(sv) || !SvOBJECT(SvRV(sv))) {
+                    return NULL;
+                }
+                st = SvSTASH(SvRV(sv));
+                if (!st) return NULL;
+                if (!first_st) {
+                    first_st = st;
+                }
+                else if (st != first_st) {
+                    /* Polymorphic array: skip monomorphic speculation -> use M18a Method PIC */
+                    return NULL;
+                }
+            }
+            return first_st;
         }
         return NULL;
     }
-    return (padix != 0) ? PL_curpad[padix] : NULL;
+    {
+        SV *sample = (padix != 0) ? PL_curpad[padix] : NULL;
+        if (sample && SvROK(sample) && SvOBJECT(SvRV(sample))) {
+            return SvSTASH(SvRV(sample));
+        }
+    }
+    return NULL;
 }
 
 bool
@@ -1138,10 +1164,7 @@ fe_try_recognize_inline_call(pTHX_ FeCtx *fe, OP *pushmark_op, OP *entersub_op)
                 stash = meth_sv ? gv_stashsv(class_sv, 0) : NULL;
             }
             else {
-                SV *sample = meth_sv ? fe_sample_pad_sv(aTHX_ fe, invocant_padix) : NULL;
-                if (sample && SvROK(sample) && SvOBJECT(SvRV(sample))) {
-                    stash = SvSTASH(SvRV(sample));
-                }
+                stash = meth_sv ? fe_sample_monomorphic_stash(aTHX_ fe, invocant_padix) : NULL;
             }
             if (stash && meth_sv) {
                 const char *pname = HvNAME(stash);

@@ -3,8 +3,8 @@
 
 #include "jit_runtime.h"
 
-/* Compile a 0-arg stateful Perl sub (loop-free DAG or prologue + compiled loop)
- * into a direct JitStatefulSubFn stored in a JitRegion owned by slot. */
-JitRegion *jit_compile_stateful_sub(pTHX_ JitSubSlot *slot);
+/* Compile a 0..4-arg stateful Perl sub or CvCLONED closure (DAG or prologue +
+ * compiled loop) into a direct JitStatefulSubFn stored in a JitRegion owned by slot. */
+JitRegion *jit_compile_stateful_sub(pTHX_ JitSubSlot *slot, CV *sample_cv);
 
 #endif /* PERL_JIT_STATEFUL_SUB_H */

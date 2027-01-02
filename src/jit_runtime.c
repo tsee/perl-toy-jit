@@ -217,13 +217,20 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
     if (reg->perl_call_sites) {
         U16 i;
         for (i = 0; i < reg->num_perl_call_sites; i++) {
+            U8 k;
             if (reg->perl_call_sites[i].sub_slot) {
                 jit_sub_slot_release(reg->perl_call_sites[i].sub_slot);
             }
-            if (release_svs && !PL_dirty && reg->perl_call_sites[i].cached_stash) {
-                SV *st_sv = (SV *)reg->perl_call_sites[i].cached_stash;
-                if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(st_sv);
-                else SvREFCNT_dec_NN(st_sv);
+            for (k = 0; k < JIT_METHOD_PIC_SIZE; k++) {
+                JitMethodPicEntry *pe = &reg->perl_call_sites[i].pic[k];
+                if (pe->sub_slot) {
+                    jit_sub_slot_release(pe->sub_slot);
+                }
+                if (release_svs && !PL_dirty && pe->stash) {
+                    SV *st_sv = (SV *)pe->stash;
+                    if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(st_sv);
+                    else SvREFCNT_dec_NN(st_sv);
+                }
             }
         }
     }
@@ -276,8 +283,8 @@ jit_cv_first_op(CV *cv)
 {
     OP *first;
     if (!cv || SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
-        || CvCLONE(cv) || CvCLONED(cv) || CvLVALUE(cv) || CvCONST(cv)
-        || !CvSTART(cv)) {
+        || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv)
+        || !CvSTART(cv) || !CvROOT(cv)) {
         return NULL;
     }
     first = CvSTART(cv);
@@ -332,10 +339,12 @@ JitSubSlot *
 jit_sub_slot_get_or_create(pTHX_ OP *first_op, CV *cv)
 {
     JitSubSlot *s;
+    bool is_cloned;
     if (!first_op || !cv || SvTYPE((SV *)cv) != SVt_PVCV
-        || CvCLONE(cv) || CvCLONED(cv)) {
+        || CvCLONE(cv) || !CvROOT(cv)) {
         return NULL;
     }
+    is_cloned = CvCLONED(cv) ? TRUE : FALSE;
     JIT_LOCK();
     if (!g_slot_buckets) {
         g_num_slot_buckets = 64;
@@ -359,18 +368,21 @@ jit_sub_slot_get_or_create(pTHX_ OP *first_op, CV *cv)
             return NULL;
         }
         s->first_op    = first_op;
-        s->callee_cv   = cv;
+        s->callee_cv   = is_cloned ? NULL : cv;
         s->cv_root     = CvROOT(cv);
         s->refcnt      = 1; /* table ref */
         s->sub_gen     = PL_sub_generation;
         s->in_table    = 1;
-        s->lw_frame.cv = cv;
+        s->is_cloned   = is_cloned ? 1 : 0;
+        s->lw_frame.cv = is_cloned ? NULL : cv;
         /* If first_op is already compiled as an eligible loop-wrapper, bind now */
-        e = jit_table_find_locked(first_op);
-        if (e && e->state == JIT_STATE_COMPILED && e->region && e->region->sub_alive) {
-            if (e->region->loop_sub_eligible) {
-                s->kind   = JIT_SLOT_LOOP_WRAPPER;
-                s->region = e->region;
+        if (!is_cloned) {
+            e = jit_table_find_locked(first_op);
+            if (e && e->state == JIT_STATE_COMPILED && e->region && e->region->sub_alive) {
+                if (e->region->loop_sub_eligible) {
+                    s->kind   = JIT_SLOT_LOOP_WRAPPER;
+                    s->region = e->region;
+                }
             }
         }
         b = jit_hash_op(first_op, g_num_slot_buckets - 1);
@@ -378,8 +390,14 @@ jit_sub_slot_get_or_create(pTHX_ OP *first_op, CV *cv)
         g_slot_buckets[b] = s;
         jit_atomic_store_u32(&g_num_slots, g_num_slots + 1);
     }
-    else if (s->callee_cv != cv) {
-        /* Distinct CV sharing first_op (e.g. cloned closure): refuse to alias */
+    else if (is_cloned) {
+        /* Distinct CvCLONED closures sharing the same CvROOT share one JitSubSlot */
+        if (!s->is_cloned || s->cv_root != CvROOT(cv)) {
+            JIT_UNLOCK();
+            return NULL;
+        }
+    }
+    else if (s->is_cloned || s->callee_cv != cv) {
         JIT_UNLOCK();
         return NULL;
     }
@@ -3037,7 +3055,7 @@ jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                       I32 saved_depth, JitStatefulRet *ret)
 {
     JitRegion *lreg         = site->cached_reg;
-    CV *cv                  = site->cv;
+    CV *cv                  = (ret && ret->callee_cv) ? ret->callee_cv : site->cv;
     OP *enterloop_op        = site->enterloop_op;
     COP *cur_cop            = site->cur_cop;
     U8 bdepth               = site->bdepth;
@@ -3179,16 +3197,16 @@ jit_slot_can_dispatch(pTHX)
 }
 
 static void
-jit_slot_try_compile(pTHX_ JitSubSlot *slot)
+jit_slot_try_compile(pTHX_ JitSubSlot *slot, CV *active_cv)
 {
     if (!slot || !slot->in_table || slot->kind != JIT_SLOT_NONE
-        || slot->compile_tried || !jit_runtime_is_enabled()) {
+        || slot->compile_tried || !active_cv || !jit_runtime_is_enabled()) {
         return;
     }
     if (++slot->call_count >= g_threshold) {
         JitRegion *sreg;
         slot->compile_tried = 1;
-        sreg = jit_compile_stateful_sub(aTHX_ slot);
+        sreg = jit_compile_stateful_sub(aTHX_ slot, active_cv);
         if (sreg && sreg->sub_inner_fn) {
             JitRegion *drop_sreg = NULL;
             JIT_LOCK();
@@ -3217,12 +3235,15 @@ jit_slot_try_compile(pTHX_ JitSubSlot *slot)
 }
 
 static JitSubSlot *
-jit_slot_resolve_method(pTHX_ JitPerlCallRuntime *site, SV *inv)
+jit_slot_resolve_method_pic(pTHX_ JitPerlCallRuntime *site, SV *inv, CV **out_cv)
 {
     SV *rv;
     HV *stash;
     struct mro_meta *meta;
     U32 pgen, cgen;
+    U8 k;
+    JitMethodPicEntry *slot_entry = NULL;
+
     if (!site || !site->is_method || !site->dispatch_sv || !SvPOK(site->dispatch_sv)
         || !inv || !SvROK(inv) || SvGMAGICAL(inv)) {
         return NULL;
@@ -3232,7 +3253,7 @@ jit_slot_resolve_method(pTHX_ JitPerlCallRuntime *site, SV *inv)
         return NULL;
     }
     stash = SvSTASH(rv);
-    if (!stash) {
+    if (!stash || !HvARRAY(stash)) {
         return NULL;
     }
     meta = HvMROMETA(stash);
@@ -3241,17 +3262,39 @@ jit_slot_resolve_method(pTHX_ JitPerlCallRuntime *site, SV *inv)
     }
     pgen = meta->pkg_gen;
     cgen = meta->cache_gen;
-    if (LIKELY(site->sub_slot && site->cached_stash == stash
-               && site->cached_pkg_gen == pgen
-               && site->cached_cache_gen == cgen)) {
-        JitSubSlot *slot = site->sub_slot;
-        if (slot->in_table && slot->callee_cv
-            && CvROOT(slot->callee_cv) == slot->cv_root) {
-            return slot;
+
+    /* 1. Probe existing 2-entry PIC */
+    for (k = 0; k < JIT_METHOD_PIC_SIZE; k++) {
+        JitMethodPicEntry *pe = &site->pic[k];
+        if (pe->stash == stash) {
+            if (LIKELY(pe->mro_meta == meta
+                       && pe->pkg_gen == pgen && pe->cache_gen == cgen
+                       && pe->sub_slot && pe->sub_slot->in_table
+                       && pe->callee_cv && CvROOT(pe->callee_cv) == pe->cv_root)) {
+                if (out_cv) *out_cv = pe->callee_cv;
+                return pe->sub_slot;
+            }
+            slot_entry = pe;
+            break;
         }
     }
-    /* Monomorphic M17 bind (first stash or stale pkg_gen/cache_gen on same stash). */
-    if (!site->cached_stash || site->cached_stash == stash) {
+
+    /* 2. If not present, claim an empty PIC entry (if any) */
+    if (!slot_entry) {
+        for (k = 0; k < JIT_METHOD_PIC_SIZE; k++) {
+            if (site->pic[k].stash == NULL) {
+                slot_entry = &site->pic[k];
+                break;
+            }
+        }
+    }
+    if (!slot_entry) {
+        /* 3rd distinct class (megamorphic): leave 2 hot entries intact */
+        return NULL;
+    }
+
+    /* 3. Resolve method via Perl MRO (without AUTOLOAD) and populate PIC entry */
+    {
         GV *mgv = gv_fetchmethod_sv_flags(stash, site->dispatch_sv, 0);
         meta = HvMROMETA(stash);
         if (mgv && isGV_with_GP(mgv) && meta) {
@@ -3260,53 +3303,70 @@ jit_slot_resolve_method(pTHX_ JitPerlCallRuntime *site, SV *inv)
             if (fop && !CvISXSUB(mcv)) {
                 JitSubSlot *nslot = jit_sub_slot_get_or_create(aTHX_ fop, mcv);
                 if (nslot) {
-                    if (site->sub_slot) {
-                        jit_sub_slot_release(site->sub_slot);
+                    if (slot_entry->sub_slot) {
+                        jit_sub_slot_release(slot_entry->sub_slot);
                     }
-                    site->sub_slot = nslot;
-                    if (!site->cached_stash) {
+                    if (!slot_entry->stash) {
                         SvREFCNT_inc_simple_void_NN((SV *)stash);
-                        site->cached_stash = stash;
+                        slot_entry->stash = stash;
                     }
-                    site->cached_pkg_gen   = meta->pkg_gen;
-                    site->cached_cache_gen = meta->cache_gen;
+                    slot_entry->mro_meta  = meta;
+                    slot_entry->sub_slot  = nslot;
+                    slot_entry->callee_cv = mcv;
+                    slot_entry->cv_root   = CvROOT(mcv);
+                    slot_entry->pkg_gen   = meta->pkg_gen;
+                    slot_entry->cache_gen = meta->cache_gen;
+                    if (out_cv) *out_cv = mcv;
                     return nslot;
                 }
             }
         }
         /* Method deleted/changed to XSUB/AUTOLOAD: drop stale slot */
-        if (site->sub_slot) {
-            jit_sub_slot_release(site->sub_slot);
-            site->sub_slot = NULL;
+        if (slot_entry->sub_slot) {
+            jit_sub_slot_release(slot_entry->sub_slot);
+            slot_entry->sub_slot = NULL;
         }
-        if (site->cached_stash == stash && meta) {
-            site->cached_pkg_gen   = meta->pkg_gen;
-            site->cached_cache_gen = meta->cache_gen;
+        slot_entry->callee_cv = NULL;
+        slot_entry->cv_root   = NULL;
+        if (slot_entry->stash == stash && meta) {
+            slot_entry->mro_meta  = meta;
+            slot_entry->pkg_gen   = meta->pkg_gen;
+            slot_entry->cache_gen = meta->cache_gen;
         }
     }
     return NULL;
 }
 
 PERL_STATIC_INLINE bool
-jit_slot_check_site_gen(pTHX_ JitPerlCallRuntime *site, const JitSubSlot *slot)
+jit_slot_resolve_direct(pTHX_ const JitPerlCallRuntime *site,
+                        const JitSubSlot *slot, CV **out_cv)
 {
     SV *dsv = site->dispatch_sv;
-    CV *cur_cv;
+    CV *cur_cv = NULL;
     PERL_UNUSED_CONTEXT;
-    if (site->is_method) {
-        return (slot && slot->callee_cv && CvROOT(slot->callee_cv) == slot->cv_root)
-               ? TRUE : FALSE;
+    if (!slot || site->is_method) {
+        return FALSE;
     }
     if (LIKELY(dsv && isGV_with_GP(dsv) && GvGP((GV *)dsv))) {
         cur_cv = GvCVu((GV *)dsv);
-        return (cur_cv && cur_cv == slot->callee_cv
-                && CvROOT(cur_cv) == slot->cv_root) ? TRUE : FALSE;
     }
-    if (dsv && SvROK(dsv) && SvTYPE(SvRV(dsv)) == SVt_PVCV) {
+    else if (dsv && SvROK(dsv) && SvTYPE(SvRV(dsv)) == SVt_PVCV) {
         cur_cv = (CV *)SvRV(dsv);
-        return (cur_cv == slot->callee_cv && CvROOT(cur_cv) == slot->cv_root) ? TRUE : FALSE;
     }
-    return FALSE;
+    if (!cur_cv || SvTYPE((SV *)cur_cv) != SVt_PVCV || CvISXSUB(cur_cv)
+        || CvROOT(cur_cv) != slot->cv_root) {
+        return FALSE;
+    }
+    if (slot->is_cloned) {
+        if (!CvCLONED(cur_cv)) {
+            return FALSE;
+        }
+    }
+    else if (cur_cv != slot->callee_cv) {
+        return FALSE;
+    }
+    if (out_cv) *out_cv = cur_cv;
+    return TRUE;
 }
 
 static I32
@@ -3516,23 +3576,24 @@ jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv)
 {
     if (jit_slot_can_dispatch(aTHX) && site->sub_slot) {
         JitSubSlot *slot = site->sub_slot;
+        CV *active_cv = NULL;
         if (slot->in_table && !slot->in_call && slot->region
             && slot->region->sub_alive
             && slot->region->deopt_count < JIT_MAX_ENTRY_DEOPTS
-            && jit_slot_check_site_gen(aTHX_ site, slot)) {
+            && jit_slot_resolve_direct(aTHX_ site, slot, &active_cv)) {
             if (slot->kind == JIT_SLOT_STATEFUL_SUB && slot->stateful_fn
-                && slot->callee_cv
-                && !jit_cv_has_active_sub_cx(aTHX_ slot->callee_cv)) {
+                && active_cv
+                && !jit_cv_has_active_sub_cx(aTHX_ active_cv)) {
                 JitStatefulFrame *saved_sf = g_stateful_frame;
                 COP *saved_cop = PL_curcop;
-                CV *active_cv = slot->callee_cv;
                 JitRegion *active_reg = slot->region;
                 JitStatefulRet sret;
                 I32 rc;
-                sret.sv      = NULL;
-                sret.push_av = NULL;
-                sret.want    = site->want_val;
-                sret.argc    = 0;
+                sret.sv        = NULL;
+                sret.push_av   = NULL;
+                sret.callee_cv = active_cv;
+                sret.want      = site->want_val;
+                sret.argc      = 0;
                 SvREFCNT_inc_simple_void_NN((SV *)active_cv);
                 active_reg->refcnt++;
                 g_stateful_frame = NULL;
@@ -3554,8 +3615,9 @@ jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv)
                     return (I32)(-rc);
                 }
             }
-            else if (slot->kind == JIT_SLOT_LOOP_WRAPPER && site->want_val == 0) {
-                CV *cv = slot->callee_cv;
+            else if (slot->kind == JIT_SLOT_LOOP_WRAPPER && !slot->is_cloned
+                     && site->want_val == 0) {
+                CV *cv = active_cv;
                 JitRegion *lreg = slot->region;
                 if (cv && CvDEPTH(cv) == 0 && CvPADLIST(cv)
                     && PadlistMAX(CvPADLIST(cv)) >= 1
@@ -3715,27 +3777,27 @@ jit_call_slot_narg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret)
 {
     if (jit_slot_can_dispatch(aTHX) && ret && ret->argc <= JIT_STATEFUL_MAX_ARGS) {
         JitSubSlot *slot = NULL;
+        CV *active_cv = NULL;
         if (site->is_method) {
             if (ret->argc >= 1 && ret->arg_types[0] == 4) {
-                slot = jit_slot_resolve_method(aTHX_ site, ret->args[0].sv);
+                slot = jit_slot_resolve_method_pic(aTHX_ site, ret->args[0].sv, &active_cv);
             }
         }
-        else if (site->sub_slot && jit_slot_check_site_gen(aTHX_ site, site->sub_slot)) {
+        else if (site->sub_slot && jit_slot_resolve_direct(aTHX_ site, site->sub_slot, &active_cv)) {
             slot = site->sub_slot;
         }
-        if (slot) {
-            jit_slot_try_compile(aTHX_ slot);
+        if (slot && active_cv) {
+            jit_slot_try_compile(aTHX_ slot, active_cv);
             if (slot->in_table && !slot->in_call && slot->region
                 && slot->region->sub_alive
                 && slot->region->deopt_count < JIT_MAX_ENTRY_DEOPTS
                 && slot->kind == JIT_SLOT_STATEFUL_SUB && slot->stateful_fn
-                && slot->callee_cv
-                && !jit_cv_has_active_sub_cx(aTHX_ slot->callee_cv)) {
+                && !jit_cv_has_active_sub_cx(aTHX_ active_cv)) {
                 JitStatefulFrame *saved_sf = g_stateful_frame;
                 COP *saved_cop = PL_curcop;
-                CV *active_cv = slot->callee_cv;
                 JitRegion *active_reg = slot->region;
                 I32 rc;
+                ret->callee_cv = active_cv;
                 SvREFCNT_inc_simple_void_NN((SV *)active_cv);
                 active_reg->refcnt++;
                 g_stateful_frame = NULL;
@@ -3801,9 +3863,10 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
 
     g_stateful_frame = NULL;
 
-    /* Fast path: 0..4 arg direct or monomorphic method dispatch via JitSubSlot */
+    /* Fast path: 0..4 arg direct or 2-entry PIC method dispatch via JitSubSlot */
     if (jit_slot_can_dispatch(aTHX) && site->argc <= JIT_STATEFUL_MAX_ARGS) {
         JitSubSlot *slot = NULL;
+        CV *active_cv = NULL;
         SV *inv_sv = NULL;
         if (site->is_method) {
             if (site->argc >= 1) {
@@ -3813,21 +3876,21 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                 else if (args && site->arg_types[0] == 4) {
                     inv_sv = args[0].sv;
                 }
-                slot = jit_slot_resolve_method(aTHX_ site, inv_sv);
+                slot = jit_slot_resolve_method_pic(aTHX_ site, inv_sv, &active_cv);
             }
         }
-        else if (site->sub_slot && jit_slot_check_site_gen(aTHX_ site, site->sub_slot)) {
+        else if (site->sub_slot && jit_slot_resolve_direct(aTHX_ site, site->sub_slot, &active_cv)) {
             slot = site->sub_slot;
         }
 
-        if (slot) {
-            jit_slot_try_compile(aTHX_ slot);
+        if (slot && active_cv) {
+            jit_slot_try_compile(aTHX_ slot, active_cv);
             if (slot->in_table && !slot->in_call && slot->region
                 && slot->region->sub_alive
                 && slot->region->deopt_count < JIT_MAX_ENTRY_DEOPTS) {
-                if (slot->kind == JIT_SLOT_LOOP_WRAPPER
+                if (slot->kind == JIT_SLOT_LOOP_WRAPPER && !slot->is_cloned
                     && site->argc == 0 && !site->is_method && site->want_val == 0) {
-                    CV *cv = slot->callee_cv;
+                    CV *cv = active_cv;
                     JitRegion *lreg = slot->region;
                     if (cv && CvDEPTH(cv) == 0 && CvPADLIST(cv)
                         && PadlistMAX(CvPADLIST(cv)) >= 1
@@ -3841,17 +3904,16 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                     }
                 }
                 else if (slot->kind == JIT_SLOT_STATEFUL_SUB && slot->stateful_fn
-                         && slot->callee_cv
                          && (site->iter_arg_mask == 0 || slot->region->ssub_no_arg_alias)
-                         && !jit_cv_has_active_sub_cx(aTHX_ slot->callee_cv)) {
-                    CV *active_cv = slot->callee_cv;
+                         && !jit_cv_has_active_sub_cx(aTHX_ active_cv)) {
                     JitRegion *active_reg = slot->region;
                     JitStatefulRet sret;
                     I32 rc;
-                    sret.sv      = NULL;
-                    sret.push_av = (site->want_val == 2) ? (AV *)out_sv : NULL;
-                    sret.want    = site->want_val;
-                    sret.argc    = site->argc;
+                    sret.sv        = NULL;
+                    sret.push_av   = (site->want_val == 2) ? (AV *)out_sv : NULL;
+                    sret.callee_cv = active_cv;
+                    sret.want      = site->want_val;
+                    sret.argc      = site->argc;
                     for (i = 0; i < site->argc; i++) {
                         if (site->arg_padix[i] != 0) {
                             SV *psv = PL_curpad[site->arg_padix[i]];
