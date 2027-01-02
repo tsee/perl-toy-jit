@@ -1523,6 +1523,21 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
         PL_curpad = saved_curpad;
         return NULL;
     }
+    /* Reject subs with no native return or loop path (100% cold-deopt stubs) */
+    {
+        bool has_native_term = sc.has_enterloop ? TRUE : FALSE;
+        U16 oi;
+        for (oi = 0; !has_native_term && oi < sc.num_ops; oi++) {
+            OPCODE ot = sc.ops[oi]->op_type;
+            if (ot == OP_RETURN || ot == OP_LEAVESUB) {
+                has_native_term = TRUE;
+            }
+        }
+        if (!has_native_term) {
+            PL_curpad = saved_curpad;
+            return NULL;
+        }
+    }
     /* Require at least 2 ops for 0-arg subs (N-arg subs wrapping a loop may have 1 body op) */
     if ((sc.num_ops < 2 && sc.num_params == 0)
         || sc.num_ops == 0
@@ -4271,6 +4286,15 @@ jit_compile_stateful_sub_entry(pTHX_ JitEntry *entry)
     if (!cv || SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
         || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv) || !CvROOT(cv)) {
         return NULL;
+    }
+    {
+        OP *first = CvSTART(cv);
+        while (first && (first->op_type == OP_NEXTSTATE || first->op_type == OP_NULL)) {
+            first = first->op_next;
+        }
+        if (entry->entry_op != first) {
+            return NULL;
+        }
     }
 
     slot = jit_sub_slot_get_or_create(aTHX_ entry->entry_op, cv);

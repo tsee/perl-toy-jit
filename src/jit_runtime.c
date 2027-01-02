@@ -1993,6 +1993,7 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
         JMPENV_PUSH(jr);
         if (jr == 0) {
             U16 k;
+            CATCH_SET(TRUE);
             for (k = 0; k < v_n; k++) {
                 PADOFFSET pix = v_locals[k];
                 SV *sv = (pix != 0) ? v_pad[pix] : NULL;
@@ -2057,6 +2058,7 @@ jit_entry_bailout(pTHX_ JitRegion *reg)
         g_loop_catch_throw = 0;
         JMPENV_PUSH(jr);
         if (jr == 0) {
+            CATCH_SET(TRUE);
             res = v_orig(aTHX);
         }
         JMPENV_POP;
@@ -2444,6 +2446,7 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
             int jr = 0;
             JMPENV_PUSH(jr);
             if (jr == 0) {
+                CATCH_SET(TRUE);
                 PERL_ASYNC_CHECK();
             }
             JMPENV_POP;
@@ -3011,6 +3014,7 @@ jit_push_0_to_tied_av(pTHX_ AV *av)
         }
         JMPENV_PUSH(jr);
         if (jr == 0) {
+            CATCH_SET(TRUE);
             jit_push_stack_items_to_av_unsafe(aTHX_ vav, 0);
             FREETMPS;
             LEAVE;
@@ -3047,6 +3051,7 @@ jit_push_1sv_to_av_slow(pTHX_ AV *av, SV *val)
     }
     JMPENV_PUSH(jr);
     if (jr == 0) {
+        CATCH_SET(TRUE);
         rpp_extend(1);
         rpp_push_1(vv);
         jit_push_stack_items_to_av_unsafe(aTHX_ vav, 1);
@@ -3101,6 +3106,7 @@ jit_stateful_collect_return(pTHX_ SSize_t base_sp, JitStatefulRet *ret)
         }
         JMPENV_PUSH(jr);
         if (jr == 0) {
+            CATCH_SET(TRUE);
 #ifdef PERL_RC_STACK
             mc = sv_mortalcopy(r ? r : &PL_sv_undef);
 #else
@@ -3143,6 +3149,7 @@ jit_stateful_collect_return(pTHX_ SSize_t base_sp, JitStatefulRet *ret)
         }
         JMPENV_PUSH(jr);
         if (jr == 0) {
+            CATCH_SET(TRUE);
             jit_push_stack_items_to_av_unsafe(aTHX_ push_av, cnt);
             FREETMPS;
             LEAVE;
@@ -3240,6 +3247,7 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
         g_loop_catch_throw = 0;
         JMPENV_PUSH(jr);
         if (jr == 0) {
+            CATCH_SET(TRUE);
             PL_op = deopt_op;
             if (LIKELY(PL_op != NULL)) {
                 g_top_ssub_bypass = TRUE;
@@ -3299,6 +3307,7 @@ jit_stateful_run_loop_resume(pTHX_ JitStatefulFrame *frame, OP *next_op,
     g_loop_catch_throw = 0;
     JMPENV_PUSH(jr);
     if (jr == 0) {
+        CATCH_SET(TRUE);
         PL_op = next_op;
         CALLRUNOPS(aTHX);
         JMPENV_POP;
@@ -3666,6 +3675,7 @@ jit_slot_call_loop_wrapper_slow(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv,
     g_loop_catch_throw = 0;
     JMPENV_PUSH(jr);
     if (jr == 0) {
+        CATCH_SET(TRUE);
         PL_op = start_op;
         CALLRUNOPS(aTHX);
         JMPENV_POP;
@@ -3962,7 +3972,9 @@ jit_call_slot_narg_tail_fallback(pTHX_ const JitPerlCallRuntime *site,
             U8 w = want;
             I32 flags = ((w == 2) ? G_ARRAY : ((w == 1) ? G_SCALAR : (G_VOID | G_DISCARD)))
                         | (site->is_method ? G_METHOD : 0);
-            I32 cnt = call_sv(site->dispatch_sv, flags);
+            I32 cnt;
+            CATCH_SET(TRUE);
+            cnt = call_sv(site->dispatch_sv, flags);
             if (w == 0) {
                 tail_rc = 2;
             }
@@ -4290,7 +4302,9 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                 I32 flags = ((site->want_val == 2) ? G_ARRAY
                              : ((site->want_val == 1) ? G_SCALAR : (G_VOID | G_DISCARD)))
                             | (site->is_method ? G_METHOD : 0);
-                I32 cnt = call_sv(site->dispatch_sv, flags);
+                I32 cnt;
+                CATCH_SET(TRUE);
+                cnt = call_sv(site->dispatch_sv, flags);
                 if (site->want_val == 1) {
                     if (cnt > 0) {
                         SV *r = *PL_stack_sp;

@@ -296,5 +296,11 @@ Revision history for Perl::JIT
       - Fix SVs_PADSTALE clearing in jit_sv_store_iv_safe()/nv_safe() and
         fix jit_real_cx_comppad() to walk si->si_prev across nested PERL_SI
         stacks (overload/magic callbacks).
-      - Add t/35-m20-standalone-stateful-subs.t (41 tests) and Tier D
+      - Add t/35-m20-standalone-stateful-subs.t (49 tests) and Tier D
         benchmark bench/macro/d_oo_callgraph.pl.
+      - Soundness: verify entry->entry_op == CvSTART first op in
+        jit_compile_stateful_sub_entry() (preventing mid-sub branch targets
+        from compiling as top-level sub entries), reject 100%-cold-deopt
+        stubs with no native return/loop path, and set CATCH_SET(TRUE)
+        across all JMPENV_PUSH sites so eval{} inside deopted CALLRUNOPS
+        establishes a local JMPENV.

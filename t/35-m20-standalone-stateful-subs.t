@@ -272,4 +272,46 @@ package M20::OverloadNum {
     is(Perl::JIT::stats()->{regions_disabled}, $d0, 'zero regions disabled for loop-containing sub');
 }
 
+# =====================================================================
+# 8. Mid-function branch starting with $_[0] / multideref must NOT compile
+#    as a separate top-level sub entry (regression from Mojo::DOM::attr)
+# =====================================================================
+{
+    sub m20_branch_with_defav {
+        my $self = shift;
+        my $attrs = $self->{attrs};
+        return $attrs unless @_;
+        return $attrs->{$_[0]} unless @_ > 1 || ref $_[0];
+        $attrs->{$_[0]} = $_[1];
+        return $self;
+    }
+
+    my $obj = { attrs => { id => 'top', cls => 'hero' } };
+    for (1 .. 65) {
+        is(m20_branch_with_defav($obj, 'id'), 'top', 'mid-sub $_[0] branch intact') if $_ == 1 || $_ == 65;
+        my $h = m20_branch_with_defav($obj);
+        is($h->{cls}, 'hero', 'early return before mid-sub branch intact') if $_ == 65;
+    }
+    m20_branch_with_defav($obj, 'id', 'updated');
+    is(m20_branch_with_defav($obj, 'id'), 'updated', 'post-branch mutation intact');
+}
+
+# =====================================================================
+# 9. eval { die } caught locally inside deopted stateful sub (CATCH_SET)
+#    (regression from Mojo::JSON::j)
+# =====================================================================
+{
+    sub m20_eval_inside_deopt {
+        return "REF" if ref $_[0] eq 'ARRAY';
+        return scalar eval { die "inner_fail\n" if $_[0] eq 'bad'; "OK:$_[0]" };
+    }
+
+    my @ew = map { m20_eval_inside_deopt([]) } (1 .. 65);
+    is($ew[-1], 'REF', 'eval-bearing standalone sub warmed on fast branch');
+    is(m20_eval_inside_deopt('good'), 'OK:good', 'deopt branch eval succeeds cleanly');
+    my $caught = m20_eval_inside_deopt('bad');
+    is($caught, undef, 'deopt branch eval { die } caught locally and returns undef');
+    like($@, qr/inner_fail/, 'local eval $@ preserved after CATCH_SET(TRUE)');
+}
+
 done_testing();
