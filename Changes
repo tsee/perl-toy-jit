@@ -270,3 +270,15 @@ Revision history for Perl::JIT
         stateless sub-JIT, and stateful sub-JIT.
       - M18d: Tier D polymorphic OO benchmark (bench/macro/d_oo_poly_dispatch.pl)
         and t/33-m18-oo-pic-closures-intrinsics.t.
+    - M19: cold startup optimization and sub-compiler consolidation:
+      - M19a: zero-dependency lean XS boot in lib/Perl/JIT.pm via Perl's
+        built-in DynaLoader::boot_DynaLoader/dl_load_file (with automatic
+        XSLoader fallback), cutting e_cold_startup from 5.48 ms to 2.11 ms
+        (-91% overhead vs stock Perl); shrink JIT_OPSET_INLINE_CAP 256 -> 64;
+        clear sub_alive when a loop trips JIT_MAX_MID_DEOPTS.
+      - M19b: extract shared sub-compiler infrastructure into
+        src/jit_sub_common.[ch] (unified OP_MULTIDEREF decoder, padname
+        helpers, OP_CONST classifier, and DAG/RPO verifier) shared by
+        src/jit_sub.c and src/jit_stateful_sub.c, fix live callee_cv in
+        jit_stateful_run_loop_nolocals(), and add
+        t/34-m19-startup-and-sub-common.t.

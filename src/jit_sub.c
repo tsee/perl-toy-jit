@@ -12,6 +12,7 @@
 #include "jit_ir_sv.h"
 #include "jit_frontend_internal.h"
 #include "jit_codegen_ir.h"
+#include "jit_sub_common.h"
 #include "jit_sub.h"
 
 #include "ir.h"
@@ -152,8 +153,6 @@ static I32
 sub_find_or_add_outer(pTHX_ SubCtx *sc, PADOFFSET padix, char expect_sigil)
 {
     I32 idx = sub_find_var(sc, padix);
-    PADNAMELIST *pnl;
-    PADNAME *pn;
     PERL_UNUSED_CONTEXT;
     if (idx >= 0) {
         return idx;
@@ -161,13 +160,7 @@ sub_find_or_add_outer(pTHX_ SubCtx *sc, PADOFFSET padix, char expect_sigil)
     if (padix == 0 || sc->num_vars >= JIT_SUB_MAX_VARS || !sc->cv || !CvPADLIST(sc->cv)) {
         return -1;
     }
-    pnl = PadlistNAMES(CvPADLIST(sc->cv));
-    if (!pnl || padix > (PADOFFSET)PadnamelistMAX(pnl)) {
-        return -1;
-    }
-    pn = PadnamelistARRAY(pnl)[padix];
-    if (!pn || !PadnamePV(pn) || PadnamePV(pn)[0] != expect_sigil
-        || PadnameIsSTATE(pn) || !PadnameOUTER(pn)) {
+    if (!jit_sub_padname_is_outer(PadlistNAMES(CvPADLIST(sc->cv)), padix, expect_sigil)) {
         return -1;
     }
     idx = (I32)sc->num_vars++;
@@ -247,181 +240,14 @@ sub_add_edge(SubCtx *sc, U16 from, U16 to)
 static bool
 sub_const_info(pTHX_ const OP *op, JitType *out_t, I64 *out_i, double *out_f, SV **out_sv)
 {
-    SV *sv;
-    if (!op || op->op_type != OP_CONST) {
-        return FALSE;
-    }
-    sv = cSVOPx_sv((OP *)op);
-    if (!sv || SvGMAGICAL(sv) || SvROK(sv)) {
-        return FALSE;
-    }
-    if (out_sv) *out_sv = sv;
-    if ((SvFLAGS(sv) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT
-        && !(SvFLAGS(sv) & SVf_NOK)) {
-        if (out_t) *out_t = JT_I64;
-        if (out_i) *out_i = (I64)SvIVX(sv);
-        return TRUE;
-    }
-    if ((SvFLAGS(sv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
-        if (out_t) *out_t = JT_F64;
-        if (out_f) *out_f = (double)SvNVX(sv);
-        return TRUE;
-    }
-    if (!SvOK(sv) || SvPOK(sv)) {
-        if (out_t) *out_t = JT_SV;
-        return TRUE;
-    }
-    return FALSE;
+    return jit_sub_const_info(aTHX_ op, out_t, out_i, out_f, out_sv);
 }
 
 /* Decode multideref (reads, exists, and OPf_MOD writes paired with OP_SASSIGN) */
 static bool
-sub_decode_multideref(pTHX_ const OP *op, MderefPlan *plan)
+sub_decode_multideref(pTHX_ const OP *op, JitSubMderefPlan *plan)
 {
-    UNOP_AUX_item *items;
-    UV actions;
-
-    if (!op || op->op_type != OP_MULTIDEREF) {
-        return FALSE;
-    }
-    if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
-        && !((op->op_flags & OPf_MOD) && !(op->op_private & OPpLVAL_DEFER))) {
-        return FALSE;
-    }
-    if (op->op_private & (OPpLVAL_INTRO | OPpMULTIDEREF_DELETE)) {
-        return FALSE;
-    }
-    if ((op->op_flags & OPf_MOD) && !(op->op_private & OPpLVAL_DEFER)) {
-        if (!op->op_next || op->op_next->op_type != OP_SASSIGN
-            || (op->op_next->op_private & OPpASSIGN_BACKWARDS)) {
-            return FALSE;
-        }
-    }
-
-    items = cUNOP_AUXx((OP *)op)->op_aux;
-    if (!items) return FALSE;
-    actions = items->uv;
-    memset(plan, 0, sizeof(*plan));
-    plan->is_defer  = (op->op_private & OPpLVAL_DEFER) ? TRUE : FALSE;
-    plan->is_mod    = (op->op_flags & OPf_MOD) ? TRUE : FALSE;
-    plan->is_exists = (op->op_private & OPpMULTIDEREF_EXISTS) ? TRUE : FALSE;
-    if (plan->is_exists && (plan->is_mod || plan->is_defer)) {
-        return FALSE;
-    }
-
-    while (1) {
-        UV act = actions & MDEREF_ACTION_MASK;
-        UV idx_kind = actions & MDEREF_INDEX_MASK;
-        MderefStep *st;
-        bool is_hv = FALSE;
-
-        if (act == MDEREF_reload) {
-            actions = (++items)->uv;
-            continue;
-        }
-        if (plan->num_steps >= JIT_MDEREF_MAX_STEPS) {
-            return FALSE;
-        }
-        st = &plan->steps[plan->num_steps];
-        memset(st, 0, sizeof(*st));
-
-        switch (act) {
-        case MDEREF_HV_padsv_vivify_rv2hv_helem:
-            if (plan->num_steps != 0) return FALSE;
-            st->kind = MSTEP_RV_HV;
-            st->root_padix = (++items)->pad_offset;
-            if (st->root_padix == 0) return FALSE;
-            is_hv = TRUE;
-            break;
-        case MDEREF_HV_padhv_helem:
-            if (plan->num_steps != 0) return FALSE;
-            st->kind = MSTEP_PAD_HV;
-            st->root_padix = (++items)->pad_offset;
-            if (st->root_padix == 0) return FALSE;
-            is_hv = TRUE;
-            break;
-        case MDEREF_HV_vivify_rv2hv_helem:
-            if (plan->num_steps == 0) return FALSE;
-            st->kind = MSTEP_RV_HV;
-            is_hv = TRUE;
-            break;
-        case MDEREF_AV_padsv_vivify_rv2av_aelem:
-            if (plan->num_steps != 0) return FALSE;
-            st->kind = MSTEP_RV_AV;
-            st->root_padix = (++items)->pad_offset;
-            if (st->root_padix == 0) return FALSE;
-            break;
-        case MDEREF_AV_padav_aelem:
-            if (plan->num_steps != 0) return FALSE;
-            st->kind = MSTEP_PAD_AV;
-            st->root_padix = (++items)->pad_offset;
-            if (st->root_padix == 0) return FALSE;
-            break;
-        case MDEREF_AV_vivify_rv2av_aelem:
-            if (plan->num_steps == 0) return FALSE;
-            st->kind = MSTEP_RV_AV;
-            break;
-        case MDEREF_AV_gvav_aelem: {
-            SV *gsv;
-            if (plan->num_steps != 0) return FALSE;
-            gsv = UNOP_AUX_item_sv(++items);
-            if (gsv != (SV *)PL_defgv) return FALSE;
-            st->kind = MSTEP_PAD_AV;
-            st->root_is_defgv = TRUE;
-            break;
-        }
-        default:
-            return FALSE;
-        }
-
-        switch (idx_kind) {
-        case MDEREF_INDEX_const:
-            st->is_const_idx = TRUE;
-            if (is_hv) {
-                SV *ksv = UNOP_AUX_item_sv(++items);
-                if (!ksv || !SvIsCOW_shared_hash(ksv) || SvUTF8(ksv)) {
-                    return FALSE;
-                }
-                st->key_sv = ksv;
-            }
-            else {
-                IV idx = (++items)->iv;
-                if (idx < 0) return FALSE;
-                if (st->root_is_defgv && idx >= JIT_SUB_MAX_ARGS) return FALSE;
-                st->av_const_idx = idx;
-            }
-            break;
-        case MDEREF_INDEX_padsv:
-            if (st->root_is_defgv) return FALSE;
-            st->is_const_idx = FALSE;
-            st->idx_padix = (++items)->pad_offset;
-            if (st->idx_padix == 0) {
-                return FALSE;
-            }
-            break;
-        default:
-            return FALSE;
-        }
-
-        plan->num_steps++;
-        if (actions & MDEREF_FLAG_last) {
-            break;
-        }
-        actions >>= MDEREF_SHIFT;
-    }
-
-    if (plan->num_steps == 0) return FALSE;
-    if (plan->is_exists) {
-        MderefStepKind lk = plan->steps[plan->num_steps - 1].kind;
-        if (lk != MSTEP_RV_HV && lk != MSTEP_PAD_HV) return FALSE;
-    }
-    if (plan->is_mod && !plan->is_defer) {
-        const MderefStep *last = &plan->steps[plan->num_steps - 1];
-        if (last->root_is_defgv || (last->kind != MSTEP_RV_HV && last->kind != MSTEP_RV_AV)) {
-            return FALSE;
-        }
-    }
-    return TRUE;
+    return jit_sub_decode_multideref(aTHX_ op, plan, JIT_SUB_MAX_ARGS, FALSE);
 }
 
 static bool
@@ -651,14 +477,14 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             if (op->op_private & OPpASSIGN_BACKWARDS) return FALSE;
             break;
         case OP_MULTIDEREF: {
-            MderefPlan mp;
+            JitSubMderefPlan mp;
             U16 s;
             if (!sub_decode_multideref(aTHX_ op, &mp)) return FALSE;
             if (mp.is_mod && !mp.is_defer) {
                 sc->has_container_write = TRUE;
             }
             for (s = 0; s < mp.num_steps; s++) {
-                const MderefStep *st = &mp.steps[s];
+                const JitSubMdStep *st = &mp.steps[s];
                 if (st->root_is_defgv) {
                     U8 pi;
                     if (st->av_const_idx < 0
@@ -671,8 +497,8 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
                     sc->uses_defav = TRUE;
                 }
                 else if (st->root_padix != 0) {
-                    char sigil = (st->kind == MSTEP_PAD_HV) ? '%'
-                               : ((st->kind == MSTEP_PAD_AV) ? '@' : '$');
+                    char sigil = (st->kind == JIT_SMD_PAD_HV) ? '%'
+                               : ((st->kind == JIT_SMD_PAD_AV) ? '@' : '$');
                     I32 v = sub_find_or_add_outer(aTHX_ sc, st->root_padix, sigil);
                     if (v < 0) return FALSE;
                     sc->vars[v].must_be_sv = TRUE;
@@ -680,7 +506,7 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
                 if (!st->is_const_idx && st->idx_padix != 0) {
                     I32 v = sub_find_or_add_outer(aTHX_ sc, st->idx_padix, '$');
                     if (v < 0) return FALSE;
-                    if (st->kind == MSTEP_RV_HV || st->kind == MSTEP_PAD_HV) {
+                    if (st->kind == JIT_SMD_RV_HV || st->kind == JIT_SMD_PAD_HV) {
                         sc->vars[v].must_be_sv = TRUE;
                     }
                 }
@@ -1119,13 +945,11 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
 static bool
 sub_build_cfg_and_rpo(SubCtx *sc, U16 *rpo_rev, U16 *out_rpo_cnt)
 {
-    U16 indeg[JIT_SUB_MAX_OPS];
-    U16 i, j;
-    U8  color[JIT_SUB_MAX_BLOCKS]; /* 0=white, 1=gray, 2=black */
-    U16 dfs_bb[JIT_SUB_MAX_BLOCKS];
-    U8  dfs_si[JIT_SUB_MAX_BLOCKS];
-    int sp = 0;
-    U16 rpo_cnt = 0;
+    U16  indeg[JIT_SUB_MAX_OPS];
+    U16  i, j;
+    U8   num_succs[JIT_SUB_MAX_BLOCKS];
+    U16  succs[JIT_SUB_MAX_BLOCKS][2];
+    bool reachable[JIT_SUB_MAX_BLOCKS];
 
     if (sub_add_block(sc, sc->body_start) < 0) return FALSE;
 
@@ -1190,38 +1014,20 @@ sub_build_cfg_and_rpo(SubCtx *sc, U16 *rpo_rev, U16 *out_rpo_cnt)
         }
     }
 
-    /* Iterative DFS for RPO + cycle rejection (pure DAG required) */
-    memset(color, 0, sizeof(color));
-    dfs_bb[0] = 0;
-    dfs_si[0] = 0;
-    color[0]  = 1;
-    sp = 1;
-    while (sp > 0) {
-        U16 b = dfs_bb[sp - 1];
-        U8 si = dfs_si[sp - 1];
-        if (si < sc->blocks[b].num_succs) {
-            U16 nb = sc->blocks[b].succ[si];
-            dfs_si[sp - 1]++;
-            if (color[nb] == 1) {
-                /* Backedge / cycle detected -> reject */
-                return FALSE;
-            }
-            if (color[nb] == 0) {
-                color[nb] = 1;
-                dfs_bb[sp] = nb;
-                dfs_si[sp] = 0;
-                sp++;
-            }
-        }
-        else {
-            color[b] = 2;
-            sc->blocks[b].is_reachable = TRUE;
-            rpo_rev[rpo_cnt++] = b;
-            sp--;
-        }
+    /* Verify strict DAG and compute reverse-RPO via shared CFG helper */
+    for (i = 0; i < sc->num_blocks; i++) {
+        num_succs[i] = sc->blocks[i].num_succs;
+        succs[i][0]  = sc->blocks[i].succ[0];
+        succs[i][1]  = sc->blocks[i].succ[1];
     }
-    *out_rpo_cnt = rpo_cnt;
-    return rpo_cnt > 0;
+    if (!jit_sub_cfg_verify_dag_rpo(sc->num_blocks, num_succs, succs,
+                                    rpo_rev, out_rpo_cnt, reachable)) {
+        return FALSE;
+    }
+    for (i = 0; i < sc->num_blocks; i++) {
+        sc->blocks[i].is_reachable = reachable[i];
+    }
+    return TRUE;
 }
 
 static bool
@@ -1414,7 +1220,7 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                     break;
                 }
                 case OP_MULTIDEREF: {
-                    MderefPlan mp;
+                    JitSubMderefPlan mp;
                     if (sub_decode_multideref(aTHX_ op, &mp)) {
                         if (mp.is_mod && !mp.is_defer && op->op_next
                             && op->op_next->op_type == OP_SASSIGN) {
@@ -2361,7 +2167,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
             }
 
             case OP_MULTIDEREF: {
-                MderefPlan mp;
+                JitSubMderefPlan mp;
                 U16 s, fetch_steps;
                 bool is_write;
                 ir_ref cur_sv = IR_UNUSED;
@@ -2386,12 +2192,12 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     /* Only allow 1-step HV const read on the already-verified written root HV. */
                     bool ok_post = FALSE;
                     if (mp.num_steps == 2 && mp.steps[0].root_is_defgv
-                        && mp.steps[1].kind == MSTEP_RV_HV && mp.steps[1].is_const_idx
+                        && mp.steps[1].kind == JIT_SMD_RV_HV && mp.steps[1].is_const_idx
                         && !mp.is_exists
                         && param_refs[mp.steps[0].av_const_idx] == written_root_sv) {
                         ok_post = TRUE;
                     }
-                    else if (mp.num_steps == 1 && mp.steps[0].kind == MSTEP_RV_HV
+                    else if (mp.num_steps == 1 && mp.steps[0].kind == JIT_SMD_RV_HV
                              && mp.steps[0].is_const_idx && !mp.is_exists
                              && mp.steps[0].root_padix != 0) {
                         I32 rv_v = sub_find_var(sc, mp.steps[0].root_padix);
@@ -2406,9 +2212,9 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 }
                 fetch_steps = is_write ? (U16)(mp.num_steps - 1) : mp.num_steps;
                 for (s = 0; s < fetch_steps; s++) {
-                    const MderefStep *st = &mp.steps[s];
-                    bool is_hv = (st->kind == MSTEP_RV_HV || st->kind == MSTEP_PAD_HV);
-                    bool is_pad_cont = (st->kind == MSTEP_PAD_HV || st->kind == MSTEP_PAD_AV);
+                    const JitSubMdStep *st = &mp.steps[s];
+                    bool is_hv = (st->kind == JIT_SMD_RV_HV || st->kind == JIT_SMD_PAD_HV);
+                    bool is_pad_cont = (st->kind == JIT_SMD_PAD_HV || st->kind == JIT_SMD_PAD_AV);
                     bool is_last_exists = (mp.is_exists && s + 1 == mp.num_steps);
                     ir_ref rv_in, cont;
                     if (st->root_is_defgv) {
@@ -2557,8 +2363,8 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     }
                 }
                 if (is_write) {
-                    const MderefStep *st = &mp.steps[mp.num_steps - 1];
-                    bool is_hv = (st->kind == MSTEP_RV_HV);
+                    const JitSubMdStep *st = &mp.steps[mp.num_steps - 1];
+                    bool is_hv = (st->kind == JIT_SMD_RV_HV);
                     OP *sa_op = op->op_next;
                     ir_ref rv_in, cont, ok, if_fail;
                     ir_ref rhs_r = stk[sp - 1].ref;
