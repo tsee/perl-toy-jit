@@ -1752,6 +1752,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
     ir_ref scratch_slot, rec_ret_slot = IR_UNUSED;
     ir_ref sig_v, if_stop;
     U16    pin_cursor = 0;
+    U16    isa_pic_cursor = 0;
     uint32_t dom[JIT_SUB_MAX_BLOCKS];
     struct {
         U16    bb_id;
@@ -3468,9 +3469,20 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 }
                 else {
                     JitSvEmit se;
+                    ir_ref ic_ref = IR_UNUSED;
+                    const OP *cls_op = (op->op_flags & OPf_KIDS)
+                                       ? OpSIBLING(cUNOPx(op)->op_first) : NULL;
                     if (stk[sp - 1].type != JT_SV) { ir_free(ctx); return NULL; }
+                    if (cls_op && cls_op->op_type == OP_CONST
+                        && reg->isa_pics && isa_pic_cursor < reg->num_isa_pics) {
+                        SV *csv = cSVOPx_sv(cls_op);
+                        if (csv && SvPOK(csv) && !SvGMAGICAL(csv)) {
+                            ic_ref = ir_CONST_ADDR(&reg->isa_pics[isa_pic_cursor++]);
+                        }
+                    }
                     se = sub_sv_emitter(ctx, thx_ref);
-                    bv = jit_sv_emit_isa(&se, stk[sp - 2].ref, stk[sp - 1].ref, scratch_slot);
+                    bv = jit_sv_emit_isa(&se, stk[sp - 2].ref, stk[sp - 1].ref,
+                                         scratch_slot, ic_ref);
                 }
                 sp -= 2;
                 stk[sp].ref      = bv;
@@ -3489,6 +3501,44 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     return NULL;
                 }
                 targ_sv = reg->pinned_svs[pin_cursor++];
+                /* M22: fuse defined(blessed($x)) -> inline is_blessed */
+                if (t == OP_BLESSED && op->op_next && op->op_next->op_type == OP_DEFINED
+                    && sub_find_block(sc, op->op_next) < 0) {
+                    if (stk[sp - 1].type == JT_SV) {
+                        JitSvEmit se = sub_sv_emitter(ctx, thx_ref);
+                        stk[sp - 1].ref = jit_sv_emit_is_blessed(&se, stk[sp - 1].ref);
+                    }
+                    else {
+                        stk[sp - 1].ref = ir_CONST_BOOL(0);
+                    }
+                    stk[sp - 1].type     = JT_BOOL;
+                    stk[sp - 1].is_lval  = FALSE;
+                    stk[sp - 1].lval_var = -1;
+                    op = op->op_next;
+                    break;
+                }
+                /* M22: fuse reftype($x) eq/ne 'HASH'|... -> inline svtype compare */
+                if (t == OP_REFTYPE && stk[sp - 1].type == JT_SV
+                    && op->op_next && op->op_next->op_type == OP_CONST
+                    && op->op_next->op_next
+                    && (op->op_next->op_next->op_type == OP_SEQ
+                        || op->op_next->op_next->op_type == OP_SNE)
+                    && sub_find_block(sc, op->op_next) < 0
+                    && sub_find_block(sc, op->op_next->op_next) < 0) {
+                    U32 target_svt = 0;
+                    if (jit_classify_reftype_const(aTHX_ cSVOPx_sv(op->op_next), &target_svt)) {
+                        OP *cmp_op = op->op_next->op_next;
+                        JitSvEmit se = sub_sv_emitter(ctx, thx_ref);
+                        stk[sp - 1].ref = jit_sv_emit_reftype_eq(
+                            &se, stk[sp - 1].ref, target_svt,
+                            (cmp_op->op_type == OP_SNE) ? TRUE : FALSE, NULL);
+                        stk[sp - 1].type     = JT_BOOL;
+                        stk[sp - 1].is_lval  = FALSE;
+                        stk[sp - 1].lval_var = -1;
+                        op = cmp_op;
+                        break;
+                    }
+                }
                 if (stk[sp - 1].type == JT_SV) {
                     JitSvEmit se = sub_sv_emitter(ctx, thx_ref);
                     if (t == OP_BLESSED) {
@@ -4088,6 +4138,26 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
         memcpy(reg->subst_specs, sc.subst_specs,
                (size_t)sc.num_subst_specs * sizeof(JitSubstSpec));
         reg->num_subst_specs = sc.num_subst_specs;
+    }
+
+    /* M22: allocate 2-entry inline caches for OP_ISA sites */
+    {
+        U16 oi, n_isa = 0;
+        for (oi = 0; oi < sc.num_ops; oi++) {
+            if (sc.ops[oi]->op_type == OP_ISA) {
+                n_isa++;
+            }
+        }
+        if (n_isa > 0) {
+            reg->isa_pics = (JitIsaPic *)calloc(n_isa, sizeof(JitIsaPic));
+            if (!reg->isa_pics) {
+                free(reg->subst_specs);
+                free(reg->trans_specs);
+                free(reg);
+                return NULL;
+            }
+            reg->num_isa_pics = n_isa;
+        }
     }
 
     if (sc.has_scratch_sv) {

@@ -1973,8 +1973,29 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             case JIR_SV_ISA: {
                 CgSvFailCtx fc;
                 JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                ir_ref ic_ref = (ins->imm_u8 == 1 && reg->isa_pics
+                                 && ins->imm_u32 < reg->num_isa_pics)
+                    ? ir_CONST_ADDR(&reg->isa_pics[ins->imm_u32]) : IR_UNUSED;
                 val_map[cur] = jit_sv_emit_isa(&se, val_map[ins->op1],
-                                               val_map[ins->op2], scratch_iv_slot);
+                                               val_map[ins->op2], scratch_iv_slot,
+                                               ic_ref);
+                break;
+            }
+
+            case JIR_SV_IS_BLESSED: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                val_map[cur] = jit_sv_emit_is_blessed(&se, val_map[ins->op1]);
+                break;
+            }
+
+            case JIR_SV_REFTYPE_EQ: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                val_map[cur] = jit_sv_emit_reftype_eq(&se, val_map[ins->op1],
+                                                      ins->imm_u32,
+                                                      ins->imm_u8 ? TRUE : FALSE,
+                                                      (const COP *)ins->imm_ptr);
                 break;
             }
 
@@ -1988,7 +2009,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
             case JIR_SV_REFTYPE: {
                 CgSvFailCtx fc;
                 JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
-                val_map[cur] = jit_sv_emit_reftype(&se, val_map[ins->op1], IR_UNUSED);
+                ir_ref targ = ins->imm_u32
+                    ? ir_LOAD_A(ir_ADD_OFFSET(curpad, (intptr_t)(ins->imm_u32 * sizeof(SV *))))
+                    : IR_UNUSED;
+                val_map[cur] = jit_sv_emit_reftype(&se, val_map[ins->op1], targ);
                 break;
             }
 

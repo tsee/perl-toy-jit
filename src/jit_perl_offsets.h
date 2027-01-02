@@ -95,6 +95,7 @@ STATIC_ASSERT_DECL(sizeof(((XPVCV *)0)->xcv_flags) == 4);
 STATIC_ASSERT_DECL(sizeof(((PADLIST *)0)->xpadl_max) == 8);
 STATIC_ASSERT_DECL(sizeof(((struct mro_meta *)0)->cache_gen) == 4);
 STATIC_ASSERT_DECL(sizeof(((struct mro_meta *)0)->pkg_gen)   == 4);
+STATIC_ASSERT_DECL(sizeof(HE *) == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(comppad) == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curpad)  == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curcop)  == 8);

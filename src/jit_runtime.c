@@ -254,6 +254,7 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
     free(reg->subst_specs);
     free(reg->perl_call_sites);
     free(reg->anon_sites);
+    free(reg->isa_pics);
     free(reg->pinned_svs);
     free(reg->stateful_locals);
     free(reg);

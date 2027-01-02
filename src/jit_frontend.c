@@ -2517,13 +2517,22 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             }
             else {
                 I32 snap_id;
+                bool is_const_cls = FALSE;
                 if (stk[sp - 1].type != JT_SV) return FALSE;
                 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                         cur_vals, stk, sp, -1);
                 if (snap_id < 0) return FALSE;
+                if (stk[sp - 1].val_id >= 0
+                    && fe->fn->insns[stk[sp - 1].val_id].op == JIR_CONST_SV) {
+                    SV *csv = (SV *)fe->fn->insns[stk[sp - 1].val_id].imm_ptr;
+                    if (csv && SvPOK(csv) && !SvGMAGICAL(csv)) {
+                        is_const_cls = TRUE;
+                    }
+                }
                 res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_ISA, JT_BOOL,
                                      stk[sp - 2].val_id, stk[sp - 1].val_id);
                 if (res_id < 0) return FALSE;
+                fe->fn->insns[res_id].imm_u8  = is_const_cls ? 1 : 0;
                 fe->fn->insns[res_id].snap_id = snap_id;
             }
             sp -= 2;
@@ -2542,7 +2551,61 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             I32 res_id;
             JitIrOp jop;
             if (sp < 1) return FALSE;
-            jop = (op->op_type == OP_BLESSED) ? JIR_SV_BLESSED : JIR_SV_REFTYPE;
+            /* M22: fuse defined(blessed($x)) -> JIR_SV_IS_BLESSED (0 allocs, 0 C calls) */
+            if (t == OP_BLESSED && op->op_next && op->op_next->op_type == OP_DEFINED
+                && fe_find_bmap(fe, op->op_next) < 0) {
+                if (stk[sp - 1].type == JT_SV) {
+                    I32 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                                cur_vals, stk, sp, -1);
+                    if (snap_id < 0) return FALSE;
+                    res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_IS_BLESSED, JT_BOOL,
+                                         stk[sp - 1].val_id, JIT_VAL_NONE);
+                    if (res_id < 0) return FALSE;
+                    fe->fn->insns[res_id].snap_id = snap_id;
+                }
+                else {
+                    res_id = jit_ir_emit_const_bool(fe->fn, bb_id, FALSE);
+                    if (res_id < 0) return FALSE;
+                }
+                stk[sp - 1].val_id      = res_id;
+                stk[sp - 1].type        = JT_BOOL;
+                stk[sp - 1].is_pad_lval = FALSE;
+                stk[sp - 1].is_sv_lval  = FALSE;
+                stk[sp - 1].padix       = 0;
+                op = op->op_next->op_next;
+                break;
+            }
+            /* M22: fuse reftype($x) eq/ne 'HASH'|'ARRAY'|... -> JIR_SV_REFTYPE_EQ */
+            if (t == OP_REFTYPE && stk[sp - 1].type == JT_SV
+                && op->op_next && op->op_next->op_type == OP_CONST
+                && op->op_next->op_next
+                && (op->op_next->op_next->op_type == OP_SEQ
+                    || op->op_next->op_next->op_type == OP_SNE)
+                && fe_find_bmap(fe, op->op_next) < 0
+                && fe_find_bmap(fe, op->op_next->op_next) < 0) {
+                U32 target_svt = 0;
+                if (jit_classify_reftype_const(aTHX_ cSVOPx_sv(op->op_next), &target_svt)) {
+                    OP *cmp_op = op->op_next->op_next;
+                    I32 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
+                                                cur_vals, stk, sp, -1);
+                    if (snap_id < 0) return FALSE;
+                    res_id = jit_ir_emit(fe->fn, bb_id, JIR_SV_REFTYPE_EQ, JT_BOOL,
+                                         stk[sp - 1].val_id, JIT_VAL_NONE);
+                    if (res_id < 0) return FALSE;
+                    fe->fn->insns[res_id].imm_u32 = target_svt;
+                    fe->fn->insns[res_id].imm_u8  = (cmp_op->op_type == OP_SNE) ? 1 : 0;
+                    fe->fn->insns[res_id].imm_ptr = (void *)cur_cop;
+                    fe->fn->insns[res_id].snap_id = snap_id;
+                    stk[sp - 1].val_id      = res_id;
+                    stk[sp - 1].type        = JT_BOOL;
+                    stk[sp - 1].is_pad_lval = FALSE;
+                    stk[sp - 1].is_sv_lval  = FALSE;
+                    stk[sp - 1].padix       = 0;
+                    op = cmp_op->op_next;
+                    break;
+                }
+            }
+            jop = (t == OP_BLESSED) ? JIR_SV_BLESSED : JIR_SV_REFTYPE;
             if (stk[sp - 1].type == JT_SV) {
                 I32 snap_id = fe_build_snap(fe, op, cur_cop, bdepth, FALSE,
                                             cur_vals, stk, sp, -1);
@@ -2550,6 +2613,7 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
                 res_id = jit_ir_emit(fe->fn, bb_id, jop, JT_SV,
                                      stk[sp - 1].val_id, JIT_VAL_NONE);
                 if (res_id < 0) return FALSE;
+                fe->fn->insns[res_id].imm_u32 = (t == OP_REFTYPE) ? (U32)op->op_targ : 0;
                 fe->fn->insns[res_id].snap_id = snap_id;
             }
             else {

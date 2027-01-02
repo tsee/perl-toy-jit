@@ -113,6 +113,20 @@ typedef struct {
     HV       *bless_stash;
 } JitAnonRuntime;
 
+typedef struct {
+    HV              *stash;
+    struct mro_meta *mro_meta;
+    U32              pkg_gen;
+    U32              cache_gen;
+    U32              sub_gen;
+    U8               result;
+} JitIsaPicEntry;
+
+typedef struct {
+    JitIsaPicEntry entries[2];
+    U8             next_evict;
+} JitIsaPic;
+
 typedef union {
     IV  iv;
     NV  nv;
@@ -338,6 +352,8 @@ struct JitRegion {
     U16                 num_perl_call_sites;
     JitAnonRuntime     *anon_sites;
     U16                 num_anon_sites;
+    JitIsaPic          *isa_pics;
+    U16                 num_isa_pics;
     SV                **pinned_svs;
     U16            num_pinned_svs;
     JitRegion    **pinned_sub_regs;
@@ -567,6 +583,9 @@ bool       jit_sv_store_ret_arg_safe(pTHX_ SV *dst, const JitStatefulRet *ret, U
 SV        *jit_stateful_arg_to_sv(pTHX_ const JitStatefulRet *ret, U8 idx);
 SV        *jit_sv_newmortal_iv(pTHX_ IV val);
 bool       jit_sv_isa_check(pTHX_ SV *sv, SV *class_sv, IV *out_bool);
+bool       jit_sv_isa_check_pic(pTHX_ SV *sv, SV *class_sv, JitIsaPic *pic, IV *out_bool);
+bool       jit_sv_reftype_nonref_ok(pTHX_ const COP *cop);
+bool       jit_classify_reftype_const(pTHX_ SV *sv, U32 *out_svtype);
 SV        *jit_sv_blessed_str(pTHX_ SV *sv, SV *targ);
 SV        *jit_sv_reftype_str(pTHX_ SV *rv, SV *targ);
 I32        jit_slot_loop_wrapper_finish_cold(pTHX_ const JitLoopWrapperFinishArgs *a);

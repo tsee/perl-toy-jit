@@ -564,6 +564,102 @@ jit_sv_isa_check(pTHX_ SV *sv, SV *class_sv, IV *out_bool)
     return TRUE;
 }
 
+bool
+jit_sv_isa_check_pic(pTHX_ SV *sv, SV *class_sv, JitIsaPic *pic, IV *out_bool)
+{
+    SV *rv;
+    HV *stash;
+    if (!jit_sv_isa_check(aTHX_ sv, class_sv, out_bool)) {
+        return FALSE;
+    }
+    if (pic && sv && SvROK(sv) && (rv = SvRV(sv)) != NULL && SvOBJECT(rv)
+        && (stash = SvSTASH(rv)) != NULL
+        && HvARRAY(stash) != NULL && HvHasAUX(stash)) {
+        struct mro_meta *meta = HvMROMETA(stash);
+        if (meta) {
+            U8 idx;
+            if (pic->entries[0].stash == stash) {
+                idx = 0;
+            }
+            else if (pic->entries[1].stash == stash) {
+                idx = 1;
+            }
+            else if (pic->entries[0].stash == NULL) {
+                idx = 0;
+            }
+            else if (pic->entries[1].stash == NULL) {
+                idx = 1;
+            }
+            else {
+                idx = pic->next_evict;
+                pic->next_evict ^= 1;
+            }
+            pic->entries[idx].stash     = stash;
+            pic->entries[idx].mro_meta  = meta;
+            pic->entries[idx].pkg_gen   = meta->pkg_gen;
+            pic->entries[idx].cache_gen = meta->cache_gen;
+            pic->entries[idx].sub_gen   = PL_sub_generation;
+            pic->entries[idx].result    = (*out_bool) ? 1 : 0;
+        }
+    }
+    return TRUE;
+}
+
+bool
+jit_sv_reftype_nonref_ok(pTHX_ const COP *cop)
+{
+    COP *saved_cop = PL_curcop;
+    bool warn_uninit;
+    if (cop) {
+        PL_curcop = (COP *)cop;
+    }
+    warn_uninit = ckWARN(WARN_UNINITIALIZED) ? TRUE : FALSE;
+    PL_curcop = saved_cop;
+    return warn_uninit ? FALSE : TRUE;
+}
+
+bool
+jit_classify_reftype_const(pTHX_ SV *sv, U32 *out_svtype)
+{
+    const char *pv;
+    STRLEN len = 0;
+    U32 svt;
+    if (!sv || !SvPOK(sv) || SvGMAGICAL(sv) || SvUTF8(sv)) {
+        return FALSE;
+    }
+    pv = SvPV_nomg_const(sv, len);
+    if (len == 4 && memcmp(pv, "HASH", 4) == 0) {
+        svt = SVt_PVHV;
+    }
+    else if (len == 5 && memcmp(pv, "ARRAY", 5) == 0) {
+        svt = SVt_PVAV;
+    }
+    else if (len == 4 && memcmp(pv, "CODE", 4) == 0) {
+        svt = SVt_PVCV;
+    }
+    else if (len == 6 && memcmp(pv, "REGEXP", 6) == 0) {
+        svt = SVt_REGEXP;
+    }
+    else if (len == 4 && memcmp(pv, "GLOB", 4) == 0) {
+        svt = SVt_PVGV;
+    }
+    else if (len == 2 && memcmp(pv, "IO", 2) == 0) {
+        svt = SVt_PVIO;
+    }
+#ifdef ObjectFIELDS
+    else if (len == 6 && memcmp(pv, "OBJECT", 6) == 0) {
+        svt = SVt_PVOBJ;
+    }
+#endif
+    else {
+        return FALSE;
+    }
+    if (out_svtype) {
+        *out_svtype = svt;
+    }
+    return TRUE;
+}
+
 SV *
 jit_sv_blessed_str(pTHX_ SV *sv, SV *targ)
 {
@@ -576,7 +672,12 @@ jit_sv_blessed_str(pTHX_ SV *sv, SV *targ)
     stash = SvSTASH(rv);
     hek   = stash ? HvNAME_HEK(stash) : NULL;
     if (!hek) {
-        return &PL_sv_undef;
+        if (targ) {
+            sv_setpvs(targ, "__ANON__");
+            SvUTF8_off(targ);
+            return targ;
+        }
+        return newSVpvs_flags("__ANON__", SVs_TEMP);
     }
     if (targ) {
         sv_setpvn(targ, HEK_KEY(hek), HEK_LEN(hek));

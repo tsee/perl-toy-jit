@@ -1465,6 +1465,7 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
     bool has_locals;
     bool has_match;
     U16 i;
+    U16 isa_pic_cursor = 0;
     int r_i;
     void *code_fn;
     SV *substr_scratches[SSUB_MAX_SUBSTR];
@@ -1656,6 +1657,25 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
             reg->stateful_loop_sites[i].prologue_shifted = sc.prologue_shifted;
         }
         reg->num_stateful_loop_sites = sc.num_enterloops;
+    }
+
+    /* M22: allocate 2-entry inline caches for OP_ISA sites */
+    {
+        U16 n_isa = 0;
+        for (i = 0; i < sc.num_ops; i++) {
+            if (sc.ops[i]->op_type == OP_ISA) {
+                n_isa++;
+            }
+        }
+        if (n_isa > 0) {
+            reg->isa_pics = (JitIsaPic *)calloc(n_isa, sizeof(JitIsaPic));
+            if (!reg->isa_pics) {
+                PL_curpad = saved_curpad;
+                jit_region_release(aTHX_ reg, TRUE);
+                return NULL;
+            }
+            reg->num_isa_pics = n_isa;
+        }
     }
 
     /* Pin outer SVs (non-cloned only), dispatch SVs, and per-site substr/ref scratch SVs */
@@ -3151,7 +3171,17 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
                 else {
                     SsubSvFailCtx fc;
                     JitSvEmit se;
+                    ir_ref ic_ref = IR_UNUSED;
+                    const OP *cls_op = (op->op_flags & OPf_KIDS)
+                                       ? OpSIBLING(cUNOPx(op)->op_first) : NULL;
                     if (stk[sp - 1].type != JT_SV) goto compile_fail;
+                    if (cls_op && cls_op->op_type == OP_CONST
+                        && reg->isa_pics && isa_pic_cursor < reg->num_isa_pics) {
+                        SV *csv = cSVOPx_sv(cls_op);
+                        if (csv && SvPOK(csv) && !SvGMAGICAL(csv)) {
+                            ic_ref = ir_CONST_ADDR(&reg->isa_pics[isa_pic_cursor++]);
+                        }
+                    }
                     fc.thx_ref          = thx_ref;
                     fc.cv_ref           = cv_ref;
                     fc.deopt_op         = op;
@@ -3175,7 +3205,8 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
                     se.thx_ref          = thx_ref;
                     se.emit_fail        = ssub_sv_fail;
                     se.fail_ctx         = &fc;
-                    bv = jit_sv_emit_isa(&se, stk[sp - 2].ref, stk[sp - 1].ref, tmp_iv_slot);
+                    bv = jit_sv_emit_isa(&se, stk[sp - 2].ref, stk[sp - 1].ref,
+                                         tmp_iv_slot, ic_ref);
                 }
                 sp -= 2;
                 stk[sp].ref        = bv;
@@ -3194,6 +3225,101 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
             case OP_BLESSED:
             case OP_REFTYPE: {
                 if (sp < 1) goto compile_fail;
+                /* M22: fuse defined(blessed($x)) -> inline is_blessed */
+                if (op->op_type == OP_BLESSED && op->op_next
+                    && op->op_next->op_type == OP_DEFINED
+                    && ssub_find_block(&sc, op->op_next) < 0) {
+                    if (stk[sp - 1].type != JT_SV) {
+                        stk[sp - 1].ref = ir_CONST_BOOL(0);
+                    }
+                    else {
+                        SsubSvFailCtx fc;
+                        JitSvEmit se;
+                        fc.thx_ref          = thx_ref;
+                        fc.cv_ref           = cv_ref;
+                        fc.deopt_op         = op;
+                        fc.deopt_cop        = cur_cop;
+                        fc.has_locals       = has_locals;
+                        fc.old_comppad_slot = old_comppad_slot;
+                        fc.old_curpad_slot  = old_curpad_slot;
+                        fc.old_depth_slot   = old_depth_slot;
+                        fc.bdepth           = bdepth;
+                        fc.prologue_shifted = sc.prologue_shifted;
+                        fc.reg              = reg;
+                        fc.deopt_val_buf    = deopt_val_buf;
+                        fc.deopt_type_buf   = deopt_type_buf;
+                        fc.deopt_mark_buf   = deopt_mark_buf;
+                        fc.stk              = stk;
+                        fc.sp               = sp;
+                        fc.mark_base        = mark_base;
+                        fc.mark_sp          = mark_sp;
+                        fc.out_ret_ref      = out_ret_ref;
+                        se.ctx              = ctx;
+                        se.thx_ref          = thx_ref;
+                        se.emit_fail        = ssub_sv_fail;
+                        se.fail_ctx         = &fc;
+                        stk[sp - 1].ref = jit_sv_emit_is_blessed(&se, stk[sp - 1].ref);
+                    }
+                    stk[sp - 1].type       = JT_BOOL;
+                    stk[sp - 1].is_lval    = FALSE;
+                    stk[sp - 1].is_outer   = FALSE;
+                    stk[sp - 1].is_scratch = FALSE;
+                    stk[sp - 1].is_const   = FALSE;
+                    stk[sp - 1].padix      = 0;
+                    stk[sp - 1].outer_sv   = NULL;
+                    op = op->op_next->op_next;
+                    break;
+                }
+                /* M22: fuse reftype($x) eq/ne 'HASH'|... -> inline svtype compare */
+                if (op->op_type == OP_REFTYPE && stk[sp - 1].type == JT_SV
+                    && op->op_next && op->op_next->op_type == OP_CONST
+                    && op->op_next->op_next
+                    && (op->op_next->op_next->op_type == OP_SEQ
+                        || op->op_next->op_next->op_type == OP_SNE)
+                    && ssub_find_block(&sc, op->op_next) < 0
+                    && ssub_find_block(&sc, op->op_next->op_next) < 0) {
+                    U32 target_svt = 0;
+                    if (jit_classify_reftype_const(aTHX_ cSVOPx_sv(op->op_next), &target_svt)) {
+                        OP *cmp_op = op->op_next->op_next;
+                        SsubSvFailCtx fc;
+                        JitSvEmit se;
+                        fc.thx_ref          = thx_ref;
+                        fc.cv_ref           = cv_ref;
+                        fc.deopt_op         = op;
+                        fc.deopt_cop        = cur_cop;
+                        fc.has_locals       = has_locals;
+                        fc.old_comppad_slot = old_comppad_slot;
+                        fc.old_curpad_slot  = old_curpad_slot;
+                        fc.old_depth_slot   = old_depth_slot;
+                        fc.bdepth           = bdepth;
+                        fc.prologue_shifted = sc.prologue_shifted;
+                        fc.reg              = reg;
+                        fc.deopt_val_buf    = deopt_val_buf;
+                        fc.deopt_type_buf   = deopt_type_buf;
+                        fc.deopt_mark_buf   = deopt_mark_buf;
+                        fc.stk              = stk;
+                        fc.sp               = sp;
+                        fc.mark_base        = mark_base;
+                        fc.mark_sp          = mark_sp;
+                        fc.out_ret_ref      = out_ret_ref;
+                        se.ctx              = ctx;
+                        se.thx_ref          = thx_ref;
+                        se.emit_fail        = ssub_sv_fail;
+                        se.fail_ctx         = &fc;
+                        stk[sp - 1].ref = jit_sv_emit_reftype_eq(
+                            &se, stk[sp - 1].ref, target_svt,
+                            (cmp_op->op_type == OP_SNE) ? TRUE : FALSE, cur_cop);
+                        stk[sp - 1].type       = JT_BOOL;
+                        stk[sp - 1].is_lval    = FALSE;
+                        stk[sp - 1].is_outer   = FALSE;
+                        stk[sp - 1].is_scratch = FALSE;
+                        stk[sp - 1].is_const   = FALSE;
+                        stk[sp - 1].padix      = 0;
+                        stk[sp - 1].outer_sv   = NULL;
+                        op = cmp_op->op_next;
+                        break;
+                    }
+                }
                 if (stk[sp - 1].type != JT_SV) {
                     stk[sp - 1].ref = SSUB_PL_ADDR(thx_ref, sv_undef);
                 }
@@ -3227,7 +3353,11 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
                         stk[sp - 1].ref = jit_sv_emit_blessed(&se, stk[sp - 1].ref, IR_UNUSED);
                     }
                     else {
-                        stk[sp - 1].ref = jit_sv_emit_reftype(&se, stk[sp - 1].ref, IR_UNUSED);
+                        ir_ref targ = (op->op_targ && curpad_ref != IR_UNUSED)
+                            ? ir_LOAD_A(ir_ADD_OFFSET(curpad_ref,
+                                                      (intptr_t)(op->op_targ * sizeof(SV *))))
+                            : IR_UNUSED;
+                        stk[sp - 1].ref = jit_sv_emit_reftype(&se, stk[sp - 1].ref, targ);
                     }
                 }
                 stk[sp - 1].type       = JT_SV;

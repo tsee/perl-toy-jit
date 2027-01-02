@@ -331,3 +331,19 @@ Revision history for Perl::JIT
         8.29x, d_lexer_tokenizer 1.05x).
       - Add t/36-m21-regex-loops-and-builtins.t (54 tests) and Tier D
         benchmark bench/macro/d_lexer_tokenizer.pl.
+    - M22: fast inline isa / blessed / reftype caches:
+      - Add 2-entry inline JitIsaPic IC (guarded by stash, HvARRAY,
+        mro_meta pkg_gen/cache_gen, and PL_sub_generation) for constant-class
+        OP_ISA across loop JIT, stateless sub-JIT, and stateful sub-JIT.
+      - Fuse defined(blessed($x)) -> JIR_SV_IS_BLESSED as an inline
+        !SvGMAGICAL && SvROK && SvOBJECT(SvRV) check with zero C calls and
+        zero mortal allocations (matching Perl's pp_blessed "__ANON__"
+        semantics on deleted stashes, and fixing jit_sv_blessed_str() parity
+        for deleted stashes while keeping boolean blessed($x) exact for pkg
+        "0").
+      - Fuse reftype($x) eq/ne 'HASH'|'ARRAY'|'CODE'|'REGEXP'|'GLOB'|'IO'|
+        'OBJECT' -> JIR_SV_REFTYPE_EQ inline SvTYPE compare (preserving
+        uninitialized warnings on non-refs via jit_sv_reftype_nonref_ok),
+        and reuse OP_REFTYPE PADTMPs for unfused reftype($x).
+      - Speeds up d_oo_poly_dispatch from 2.64 ms (1.40x) to 1.05 ms (3.56x);
+        add t/37-m22-fast-oo-intrinsics.t.

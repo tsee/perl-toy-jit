@@ -448,6 +448,32 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         reg->num_anon_sites = fn.num_anon_sites;
     }
 
+    /* M22: allocate 2-entry inline caches for constant-class JIR_SV_ISA sites. */
+    {
+        U32 iu;
+        U16 n_isa = 0;
+        for (iu = 0; iu < fn.num_insns; iu++) {
+            if (fn.insns[iu].op == JIR_SV_ISA && fn.insns[iu].imm_u8 == 1) {
+                n_isa++;
+            }
+        }
+        if (n_isa > 0) {
+            U16 ic_i = 0;
+            reg->isa_pics = (JitIsaPic *)calloc(n_isa, sizeof(JitIsaPic));
+            if (!reg->isa_pics) {
+                jit_cg_free_region(aTHX_ reg);
+                jit_ir_free(&fn);
+                return NULL;
+            }
+            reg->num_isa_pics = n_isa;
+            for (iu = 0; iu < fn.num_insns; iu++) {
+                if (fn.insns[iu].op == JIR_SV_ISA && fn.insns[iu].imm_u8 == 1) {
+                    fn.insns[iu].imm_u32 = ic_i++;
+                }
+            }
+        }
+    }
+
     /* Pin callee JitRegions referenced by JIR_CALL_SUB_JIT sites. */
     if (fn.num_sub_call_sites > 0) {
         U16 sc_i, j, n_uniq = 0;
@@ -1122,7 +1148,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 fn_has_mortals   = TRUE;
             }
             if (op == JIR_ANONHASH || op == JIR_ANONLIST
-                || op == JIR_SV_BLESSED || op == JIR_SV_REFTYPE
+                || op == JIR_SV_BLESSED
+                || (op == JIR_SV_REFTYPE && fn.insns[iu].imm_u32 == 0)
                 || (op == JIR_SV_POS_GET && fn.insns[iu].imm_u32 == 0)
                 || (op == JIR_RX_CAPTURE && fn.insns[iu].imm_u8 == 0)
                 || ((op == JIR_SV_JOIN || op == JIR_SV_SPRINTF)
