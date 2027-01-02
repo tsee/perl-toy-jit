@@ -384,4 +384,12 @@ Revision history for Perl::JIT
       - Support Perl 5.44 OP_MULTIPARAM optional signature defaults (`=`,
         `//=`, `||=`) via OP_PARAMTEST / OP_PARAMSTORE / OP_LINESEQ and
         `sub_min_argc..sub_argc` arity range guards.
-      - Add t/39-m24-classic-prologs-and-defaults.t (34 tests).
+      - Add t/39-m24-classic-prologs-and-defaults.t (39 tests).
+    - Soundness: guard inline shared-HEK hash fetch/exists misses on
+      SVphv_HASKFLAGS HVs across jit_ir_sv.c, jit_cg_arena.c, and
+      jit_cg_ops.c so UTF-8-flagged ASCII/Latin-1 keys route to the Perl
+      fallback with zero deopts and zero fast-hit overhead (fixing
+      Graph-Easy t/ascii.t and t/gv.t; 0 regressions across all 53 CPAN
+      dists / 2,652 tests).
+    - Add extended 38-dist CPAN correctness corpus manifest
+      (tools/cpan-corpus-extended.json, 1,314 test files).

@@ -375,14 +375,15 @@ jit_sv_emit_hv_fetch_const(const JitSvEmit *e, ir_ref hv, SV *ksv,
             (intptr_t)JIT_OFF_XPVHV_MAX));
         ir_ref bucket_idx = ir_AND_A(ir_ZEXT_A(hash_u32), hv_max);
         ir_ref he = ir_LOAD_A(ir_ADD_A(hv_arr, ir_SHL_A(bucket_idx, ir_CONST_ADDR(3))));
+        ir_ref null_ends[4];
+        ir_ref fb_ends[2];
+        ir_ref hvf, if_kflags;
         uint32_t step;
         for (step = 0; step < 4; step++) {
             ir_ref if_null = ir_IF(ir_EQ(he, ir_CONST_ADDR(NULL)));
             ir_ref he_hek, if_hit;
             ir_IF_TRUE(if_null);
-            ok_ends[n_ok] = ir_END();
-            ok_vals[n_ok] = is_exists ? ir_CONST_BOOL(0) : JIT_SV_PL_ADDR(thx_ref, sv_undef);
-            n_ok++;
+            null_ends[step] = ir_END();
             ir_IF_FALSE(if_null);
 
             he_hek = ir_LOAD_A(ir_ADD_OFFSET(he, (intptr_t)JIT_OFF_HE_HEK));
@@ -395,6 +396,26 @@ jit_sv_emit_hv_fetch_const(const JitSvEmit *e, ir_ref hv, SV *ksv,
             ir_IF_FALSE(if_hit);
             he = ir_LOAD_A(ir_ADD_OFFSET(he, (intptr_t)JIT_OFF_HE_NEXT));
         }
+        fb_ends[0] = ir_END(); /* chain length >= 4 */
+
+        /*
+         * On bucket-chain miss, if SVphv_HASKFLAGS is set on the HV, the key
+         * may still exist under a UTF-8-flagged HEK* (different pointer from
+         * the non-UTF-8 compile-time shared HEK). Route to Perl fallback with
+         * zero deopts and zero overhead on the fast hit path.
+         */
+        ir_MERGE_N(4, null_ends);
+        hvf = ir_LOAD_U32(ir_ADD_OFFSET(hv, (intptr_t)JIT_OFF_SV_FLAGS));
+        if_kflags = ir_IF(ir_NE(ir_AND_U32(hvf, ir_CONST_U32(SVphv_HASKFLAGS)),
+                                ir_CONST_U32(0)));
+        ir_IF_FALSE(if_kflags);
+        ok_ends[n_ok] = ir_END();
+        ok_vals[n_ok] = is_exists ? ir_CONST_BOOL(0) : JIT_SV_PL_ADDR(thx_ref, sv_undef);
+        n_ok++;
+
+        ir_IF_TRUE_cold(if_kflags);
+        fb_ends[1] = ir_END();
+        ir_MERGE_2(fb_ends[0], fb_ends[1]);
         {
             ir_ref ok, if_fail;
             if (is_exists) {

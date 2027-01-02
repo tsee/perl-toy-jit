@@ -464,9 +464,32 @@ jit_emit_hv_fetch(ir_ctx *ctx, ir_ref thx_ref, JitRegion *reg,
             jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id, snap, live_buf, val_map);
         }
         else if (step == 0) {
+            ir_ref hvf = ir_LOAD_U32(ir_ADD_OFFSET(hv, (intptr_t)JIT_OFF_SV_FLAGS));
+            ir_ref if_kf = ir_IF(ir_NE(ir_AND_U32(hvf, ir_CONST_U32(SVphv_HASKFLAGS)),
+                                       ir_CONST_U32(0)));
+            ir_IF_FALSE(if_kf);
             ok_ends[n_ok] = ir_END();
             ok_vals[n_ok] = JIT_PL_ADDR(thx_ref, sv_undef);
             n_ok++;
+            ir_IF_TRUE_cold(if_kf);
+            {
+                ir_ref ok, if_fail, fb;
+#ifdef MULTIPLICITY
+                ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                               thx_ref, hv, key_sv, hash_u32, scratch_sv_slot);
+#else
+                ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                               hv, key_sv, hash_u32, scratch_sv_slot);
+#endif
+                if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_fail);
+                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id, snap, live_buf, val_map);
+                ir_IF_FALSE(if_fail);
+                fb = ir_LOAD_A(scratch_sv_slot);
+                ok_ends[n_ok] = ir_END();
+                ok_vals[n_ok] = fb;
+                n_ok++;
+            }
         }
         else {
             ir_ref ok, if_fail, fb;

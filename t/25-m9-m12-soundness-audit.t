@@ -436,4 +436,54 @@ Perl::JIT::enable();
     is($obj3->{_method}, 'UPDATED', 'hash slot updated');
 }
 
+# ---------------------------------------------------------------------------
+# P0: SVphv_HASKFLAGS UTF-8-flagged ASCII/Latin-1 keys in inline HEK probes
+# (caught by Graph::Easy::label on extended CPAN corpus)
+# ---------------------------------------------------------------------------
+{
+    my $k_lbl = 'label';
+    utf8::upgrade($k_lbl);
+    my $k_lat = "\xe4";
+    utf8::upgrade($k_lat);
+    my %uh = ( $k_lbl => 'My Graph', $k_lat => 'Umlaut' );
+
+    # Stateless sub-JIT fetch + exists
+    my $sub_fetch  = sub ($h) { return $h->{label} // 'MISS' };
+    my $sub_exists = sub ($h) { return exists($h->{label}) ? 1 : 0 };
+    # Stateful sub-JIT fetch + exists (with local + //= so it stays stateful)
+    my $ssub_fetch = sub ($h) {
+        my $v = $h->{label};
+        $v //= 'MISS';
+        return $v;
+    };
+    # Loop JIT fetch + exists (both ASCII utf8-flagged and Latin-1 key)
+    my $loop_probe = sub ($arr) {
+        my $hits = 0;
+        for my $h (@$arr) {
+            my $v = $h->{label};
+            $hits++ if defined($v) && $v eq 'My Graph';
+            $hits++ if exists($h->{label});
+            $hits++ if exists($h->{"\xe4"}) && ($h->{"\xe4"} // '') eq 'Umlaut';
+        }
+        return $hits;
+    };
+
+    my @arr = (\%uh, \%uh, \%uh);
+    my $st0 = Perl::JIT::stats();
+    my ($sf, $se, $ssf, $lp);
+    for (1 .. 100) {
+        $sf  = $sub_fetch->(\%uh);
+        $se  = $sub_exists->(\%uh);
+        $ssf = $ssub_fetch->(\%uh);
+        $lp  = $loop_probe->(\@arr);
+    }
+    my $st1 = Perl::JIT::stats();
+    is($sf,  'My Graph', 'stateless sub-JIT finds UTF-8-flagged ASCII key in HASKFLAGS HV');
+    is($se,  1,          'stateless sub-JIT exists() finds UTF-8-flagged ASCII key');
+    is($ssf, 'My Graph', 'stateful sub-JIT finds UTF-8-flagged ASCII key in HASKFLAGS HV');
+    is($lp,  9,          'loop JIT fetch + exists finds UTF-8-flagged ASCII & Latin-1 keys');
+    is($st1->{mid_deopts}, $st0->{mid_deopts},
+       'HASKFLAGS HV fallback produces zero mid-deopts');
+}
+
 done_testing();
