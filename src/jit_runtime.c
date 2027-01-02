@@ -848,7 +848,10 @@ jit_rpeep_cb(pTHX_ OP *o)
                              || cur->op_next->op_type == OP_CONST
                              || cur->op_next->op_type == OP_PADSV
                              || cur->op_next->op_type == OP_AELEMFAST
+                             || cur->op_next->op_type == OP_AELEMFAST_LEX
                              || cur->op_next->op_type == OP_MULTIDEREF
+                             || cur->op_next->op_type == OP_RV2AV
+                             || cur->op_next->op_type == OP_RV2HV
                              || cur->op_next->op_type == OP_UC
                              || cur->op_next->op_type == OP_LC
                              || cur->op_next->op_type == OP_TRANSR)) {
@@ -864,7 +867,48 @@ jit_rpeep_cb(pTHX_ OP *o)
                              || cur->op_next->op_type == OP_REF
                              || cur->op_next->op_type == OP_DEFINED
                              || cur->op_next->op_type == OP_NOT
+                             || cur->op_next->op_type == OP_RV2AV
+                             || cur->op_next->op_type == OP_RV2HV
                              || cur->op_next->op_type == OP_CONST)) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
+                else if (cur->op_type == OP_AELEMFAST_LEX
+                         && PL_curpad && cur->op_targ != 0
+                         && (I8)cur->op_private >= 0
+                         && !(cur->op_flags & OPf_MOD)
+                         && cur->op_next
+                         && (cur->op_next->op_type == OP_LEAVESUB
+                             || cur->op_next->op_type == OP_DEFINED
+                             || cur->op_next->op_type == OP_NOT
+                             || cur->op_next->op_type == OP_REF
+                             || cur->op_next->op_type == OP_LENGTH
+                             || cur->op_next->op_type == OP_ORD
+                             || cur->op_next->op_type == OP_DOR
+                             || cur->op_next->op_type == OP_AND
+                             || cur->op_next->op_type == OP_OR
+                             || cur->op_next->op_type == OP_COND_EXPR
+                             || cur->op_next->op_type == OP_CONST
+                             || cur->op_next->op_type == OP_PADSV
+                             || cur->op_next->op_type == OP_RV2AV
+                             || cur->op_next->op_type == OP_RV2HV
+                             || cur->op_next->op_type == OP_UC
+                             || cur->op_next->op_type == OP_LC
+                             || cur->op_next->op_type == OP_TRANSR)) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
+                else if (cur->op_type == OP_PADAV
+                         && PL_curpad && cur->op_targ != 0
+                         && !(cur->op_flags & OPf_MOD)
+                         && !(cur->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                         && cur->op_next
+                         && (cur->op_next->op_type == OP_AV2ARYLEN
+                             || cur->op_next->op_type == OP_LEAVESUB
+                             || cur->op_next->op_type == OP_COND_EXPR
+                             || cur->op_next->op_type == OP_AND
+                             || cur->op_next->op_type == OP_OR
+                             || cur->op_next->op_type == OP_NOT
+                             || cur->op_next->op_type == OP_CONST
+                             || cur->op_next->op_type == OP_PADSV)) {
                     jit_table_register_candidate(aTHX_ cur);
                 }
                 else if (cur->op_type == OP_GV
@@ -889,6 +933,7 @@ jit_opfree_cb(pTHX_ OP *o)
             || o->op_type == OP_MULTIPARAM || o->op_type == OP_PADRANGE
             || o->op_type == OP_SHIFT || o->op_type == OP_MULTIDEREF
             || o->op_type == OP_GV || o->op_type == OP_AELEMFAST
+            || o->op_type == OP_AELEMFAST_LEX || o->op_type == OP_PADAV
             || o->op_type == OP_NULL) {
             jit_table_evict_op(aTHX_ o);
         }

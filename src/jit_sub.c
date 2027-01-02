@@ -526,6 +526,8 @@ sub_parse_prologue(pTHX_ SubCtx *sc, OP *entry_op, CV *cv)
     }
     if (entry_op->op_type == OP_MULTIDEREF
         || entry_op->op_type == OP_AELEMFAST
+        || entry_op->op_type == OP_AELEMFAST_LEX
+        || entry_op->op_type == OP_PADAV
         || entry_op->op_type == OP_GV) {
         sc->argc        = 0;
         sc->min_argc    = 0;
@@ -596,14 +598,17 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
         }
         case OP_PADSV: {
             I32 v;
+            bool is_dref = (op->op_next != NULL
+                            && (op->op_next->op_type == OP_RV2AV
+                                || op->op_next->op_type == OP_RV2HV));
             if ((op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO)) || op->op_targ == 0) {
                 return FALSE;
             }
-            v = (op->op_flags & OPf_MOD)
+            v = ((op->op_flags & OPf_MOD) && !is_dref)
                 ? sub_find_var(sc, op->op_targ)
                 : sub_find_or_add_outer(aTHX_ sc, op->op_targ, '$');
             if (v < 0) return FALSE;
-            if (sc->vars[v].is_outer && (op->op_flags & OPf_MOD)) {
+            if (sc->vars[v].is_outer && (op->op_flags & OPf_MOD) && !is_dref) {
                 return FALSE;
             }
             if (op->op_next) {
@@ -614,7 +619,8 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
                     || nt == OP_SUBSTR || nt == OP_SUBSTR_LEFT || nt == OP_INDEX
                     || nt == OP_SEQ || nt == OP_SNE || nt == OP_SLT
                     || nt == OP_SLE || nt == OP_SGT || nt == OP_SGE
-                    || nt == OP_TRANS || nt == OP_TRANSR || nt == OP_SUBST) {
+                    || nt == OP_TRANS || nt == OP_TRANSR || nt == OP_SUBST
+                    || nt == OP_RV2AV || nt == OP_RV2HV) {
                     sc->vars[v].must_be_sv = TRUE;
                 }
             }
@@ -704,15 +710,85 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             sc->uses_defav = TRUE;
             break;
         }
+        case OP_AELEMFAST_LEX: {
+            I32 v;
+            if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || op->op_targ == 0 || (I8)op->op_private < 0) {
+                return FALSE;
+            }
+            v = sub_find_or_add_outer(aTHX_ sc, op->op_targ, '@');
+            if (v < 0) return FALSE;
+            sc->vars[v].must_be_sv = TRUE;
+            break;
+        }
+        case OP_PADAV: {
+            I32 v;
+            if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || (op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                || op->op_targ == 0) {
+                return FALSE;
+            }
+            v = sub_find_or_add_outer(aTHX_ sc, op->op_targ, '@');
+            if (v < 0) return FALSE;
+            sc->vars[v].must_be_sv = TRUE;
+            break;
+        }
         case OP_RV2AV: {
             OP *kid;
+            bool is_defgv;
+            if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || !(op->op_flags & OPf_KIDS)
+                || (op->op_private & (OPpLVAL_INTRO | OPpOUR_INTRO | OPpSLICE))) {
+                return FALSE;
+            }
+            kid = cUNOPx(op)->op_first;
+            is_defgv = (kid != NULL && kid->op_type == OP_GV && OpSIBLING(kid) == NULL
+                        && cGVOPx_gv(kid) == PL_defgv);
+            if (is_defgv) {
+                if (op->op_flags & OPf_REF) {
+                    JitType ct = JT_VOID;
+                    I64 iv = 0;
+                    U8 pi;
+                    if (!op->op_next || op->op_next->op_type != OP_CONST
+                        || !op->op_next->op_next
+                        || op->op_next->op_next->op_type != OP_AELEM
+                        || !sub_const_info(aTHX_ op->op_next, &ct, &iv, NULL, NULL)
+                        || ct != JT_I64 || iv < 0
+                        || (IV)sc->init_shifts + iv >= JIT_SUB_MAX_ARGS) {
+                        return FALSE;
+                    }
+                    pi = (U8)(sc->init_shifts + (U8)iv);
+                    if ((U8)(pi + 1) > sc->argc) sc->argc = (U8)(pi + 1);
+                    sc->vars[pi].must_be_sv = TRUE;
+                    sc->uses_defav = TRUE;
+                }
+            }
+            break;
+        }
+        case OP_RV2HV:
+            if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || !(op->op_flags & OPf_REF) || !(op->op_flags & OPf_KIDS)
+                || (op->op_private & (OPpLVAL_INTRO | OPpOUR_INTRO | OPpSLICE | OPpMAYBE_LVSUB))) {
+                return FALSE;
+            }
+            break;
+        case OP_AV2ARYLEN:
             if ((op->op_flags & OPf_MOD) || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
                 || !(op->op_flags & OPf_KIDS)) {
                 return FALSE;
             }
-            kid = cUNOPx(op)->op_first;
-            if (!kid || kid->op_type != OP_GV || OpSIBLING(kid) != NULL
-                || cGVOPx_gv(kid) != PL_defgv) {
+            break;
+        case OP_AELEM:
+        case OP_HELEM: {
+            bool ok_dref_mod = ((op->op_flags & OPf_MOD) != 0
+                                && (op->op_private & OPpDEREF) != 0
+                                && op->op_next != NULL
+                                && (op->op_next->op_type == OP_RV2AV
+                                    || op->op_next->op_type == OP_RV2HV));
+            if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || !(op->op_flags & OPf_KIDS)
+                || (op->op_private & (OPpLVAL_DEFER | OPpLVAL_INTRO))
+                || ((op->op_flags & OPf_MOD) && !ok_dref_mod)) {
                 return FALSE;
             }
             break;
@@ -1340,6 +1416,7 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                     break;
                 }
                 case OP_AELEMFAST:
+                case OP_AELEMFAST_LEX:
                 case OP_SHIFT:
                 case OP_UNDEF:
                     if (tsp < JIT_SUB_MAX_STACK) {
@@ -1348,11 +1425,67 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                         tsp++;
                     }
                     break;
-                case OP_RV2AV:
+                case OP_PADAV:
                     if (tsp < JIT_SUB_MAX_STACK) {
-                        tstk[tsp] = (op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_I64;
+                        tstk[tsp] = (op->op_flags & OPf_REF)
+                                    ? JT_AV
+                                    : ((op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_I64);
                         lval_v[tsp] = -1;
                         tsp++;
+                    }
+                    break;
+                case OP_RV2AV: {
+                    OP *kid = (op->op_flags & OPf_KIDS) ? cUNOPx(op)->op_first : NULL;
+                    bool is_defgv = (kid != NULL && kid->op_type == OP_GV
+                                     && OpSIBLING(kid) == NULL
+                                     && cGVOPx_gv(kid) == PL_defgv);
+                    JitType rt = (op->op_flags & OPf_REF)
+                                 ? JT_AV
+                                 : ((op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_I64);
+                    if (is_defgv) {
+                        if (tsp < JIT_SUB_MAX_STACK) {
+                            tstk[tsp] = rt;
+                            lval_v[tsp] = -1;
+                            tsp++;
+                        }
+                    }
+                    else if (tsp >= 1) {
+                        tstk[tsp - 1] = rt;
+                        lval_v[tsp - 1] = -1;
+                    }
+                    break;
+                }
+                case OP_RV2HV:
+                    if (tsp >= 1) {
+                        tstk[tsp - 1] = JT_HV;
+                        lval_v[tsp - 1] = -1;
+                    }
+                    break;
+                case OP_AV2ARYLEN:
+                    if (tsp >= 1) {
+                        if (tstk[tsp - 1] != JT_AV) return FALSE;
+                        tstk[tsp - 1] = JT_I64;
+                        lval_v[tsp - 1] = -1;
+                    }
+                    break;
+                case OP_AELEM:
+                    if (tsp >= 2) {
+                        if (tstk[tsp - 2] != JT_AV || tstk[tsp - 1] == JT_F64) {
+                            return FALSE;
+                        }
+                        tsp--;
+                        tstk[tsp - 1] = JT_SV;
+                        lval_v[tsp - 1] = -1;
+                    }
+                    break;
+                case OP_HELEM:
+                    if (tsp >= 2) {
+                        if (tstk[tsp - 2] != JT_HV || tstk[tsp - 1] != JT_SV) {
+                            return FALSE;
+                        }
+                        tsp--;
+                        tstk[tsp - 1] = JT_SV;
+                        lval_v[tsp - 1] = -1;
                     }
                     break;
                 case OP_UC:
@@ -2787,34 +2920,238 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 break;
             }
 
-            case OP_RV2AV: {
-                if (sp >= JIT_SUB_MAX_STACK || cur_shifts >= 255) {
+            case OP_AELEMFAST_LEX: {
+                I32 v = sub_find_var(sc, op->op_targ);
+                ir_ref av, elem;
+                if (did_mem_write || sp >= JIT_SUB_MAX_STACK || v < 0
+                    || cur_vars[v] == IR_UNUSED) {
                     ir_free(ctx);
                     return NULL;
                 }
-                if (op->op_private & OPpTRUEBOOL) {
-                    stk[sp].ref  = ir_GT(argc_ref, ir_CONST_I64((I64)cur_shifts));
-                    stk[sp].type = JT_BOOL;
+                av   = sub_emit_pad_container(ctx, cur_vars[v], FALSE);
+                elem = sub_emit_av_fetch(ctx, thx_ref, av,
+                                         ir_CONST_I64((I64)(I8)op->op_private));
+                stk[sp].ref      = elem;
+                stk[sp].type     = JT_SV;
+                stk[sp].is_lval  = FALSE;
+                stk[sp].lval_var = -1;
+                sp++;
+                break;
+            }
+
+            case OP_PADAV: {
+                I32 v = sub_find_var(sc, op->op_targ);
+                ir_ref av;
+                if (did_mem_write || sp >= JIT_SUB_MAX_STACK || v < 0
+                    || cur_vars[v] == IR_UNUSED) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                av = sub_emit_pad_container(ctx, cur_vars[v], FALSE);
+                if (op->op_flags & OPf_REF) {
+                    stk[sp].ref  = av;
+                    stk[sp].type = JT_AV;
                 }
                 else {
-                    ir_ref rem = (cur_shifts > 0)
-                                 ? ir_SUB_I64(argc_ref, ir_CONST_I64((I64)cur_shifts))
-                                 : argc_ref;
-                    ir_ref if_neg = ir_IF(ir_LT(rem, ir_CONST_I64(0)));
-                    ir_ref ends[2], vals[2];
-                    ir_IF_TRUE(if_neg);
-                    ends[0] = ir_END();
-                    vals[0] = ir_CONST_I64(0);
-                    ir_IF_FALSE(if_neg);
-                    ends[1] = ir_END();
-                    vals[1] = rem;
-                    ir_MERGE_2(ends[0], ends[1]);
-                    stk[sp].ref  = ir_PHI_2(IR_I64, vals[0], vals[1]);
-                    stk[sp].type = JT_I64;
+                    ir_ref fill = ir_LOAD_I64(ir_ADD_OFFSET(
+                        ir_LOAD_A(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_SV_ANY)),
+                        (intptr_t)JIT_OFF_XPVAV_FILL));
+                    if (op->op_private & OPpTRUEBOOL) {
+                        stk[sp].ref  = ir_GE(fill, ir_CONST_I64(0));
+                        stk[sp].type = JT_BOOL;
+                    }
+                    else {
+                        stk[sp].ref  = ir_ADD_I64(fill, ir_CONST_I64(1));
+                        stk[sp].type = JT_I64;
+                    }
                 }
                 stk[sp].is_lval  = FALSE;
                 stk[sp].lval_var = -1;
                 sp++;
+                break;
+            }
+
+            case OP_RV2AV: {
+                OP *kid = (op->op_flags & OPf_KIDS) ? cUNOPx(op)->op_first : NULL;
+                bool is_defgv = (kid != NULL && kid->op_type == OP_GV
+                                 && OpSIBLING(kid) == NULL
+                                 && cGVOPx_gv(kid) == PL_defgv);
+                if (is_defgv) {
+                    if (sp >= JIT_SUB_MAX_STACK || cur_shifts >= 255) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    if (op->op_flags & OPf_REF) {
+                        stk[sp].ref  = IR_UNUSED;
+                        stk[sp].type = JT_AV;
+                    }
+                    else if (op->op_private & OPpTRUEBOOL) {
+                        stk[sp].ref  = ir_GT(argc_ref, ir_CONST_I64((I64)cur_shifts));
+                        stk[sp].type = JT_BOOL;
+                    }
+                    else {
+                        ir_ref rem = (cur_shifts > 0)
+                                     ? ir_SUB_I64(argc_ref, ir_CONST_I64((I64)cur_shifts))
+                                     : argc_ref;
+                        ir_ref if_neg = ir_IF(ir_LT(rem, ir_CONST_I64(0)));
+                        ir_ref ends[2], vals[2];
+                        ir_IF_TRUE(if_neg);
+                        ends[0] = ir_END();
+                        vals[0] = ir_CONST_I64(0);
+                        ir_IF_FALSE(if_neg);
+                        ends[1] = ir_END();
+                        vals[1] = rem;
+                        ir_MERGE_2(ends[0], ends[1]);
+                        stk[sp].ref  = ir_PHI_2(IR_I64, vals[0], vals[1]);
+                        stk[sp].type = JT_I64;
+                    }
+                    stk[sp].is_lval  = FALSE;
+                    stk[sp].lval_var = -1;
+                    sp++;
+                    break;
+                }
+                if (did_mem_write || sp < 1 || stk[sp - 1].type != JT_SV) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                {
+                    ir_ref av = sub_emit_rv_to_container(ctx, stk[sp - 1].ref, FALSE);
+                    if (op->op_flags & OPf_REF) {
+                        stk[sp - 1].ref  = av;
+                        stk[sp - 1].type = JT_AV;
+                    }
+                    else {
+                        ir_ref fill = ir_LOAD_I64(ir_ADD_OFFSET(
+                            ir_LOAD_A(ir_ADD_OFFSET(av, (intptr_t)JIT_OFF_SV_ANY)),
+                            (intptr_t)JIT_OFF_XPVAV_FILL));
+                        if (op->op_private & OPpTRUEBOOL) {
+                            stk[sp - 1].ref  = ir_GE(fill, ir_CONST_I64(0));
+                            stk[sp - 1].type = JT_BOOL;
+                        }
+                        else {
+                            stk[sp - 1].ref  = ir_ADD_I64(fill, ir_CONST_I64(1));
+                            stk[sp - 1].type = JT_I64;
+                        }
+                    }
+                    stk[sp - 1].is_lval  = FALSE;
+                    stk[sp - 1].lval_var = -1;
+                }
+                break;
+            }
+
+            case OP_RV2HV: {
+                ir_ref hv;
+                if (did_mem_write || sp < 1 || stk[sp - 1].type != JT_SV) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                hv = sub_emit_rv_to_container(ctx, stk[sp - 1].ref, TRUE);
+                stk[sp - 1].ref      = hv;
+                stk[sp - 1].type     = JT_HV;
+                stk[sp - 1].is_lval  = FALSE;
+                stk[sp - 1].lval_var = -1;
+                break;
+            }
+
+            case OP_AV2ARYLEN: {
+                ir_ref fill;
+                if (sp < 1 || stk[sp - 1].type != JT_AV
+                    || stk[sp - 1].ref == IR_UNUSED) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                fill = ir_LOAD_I64(ir_ADD_OFFSET(
+                    ir_LOAD_A(ir_ADD_OFFSET(stk[sp - 1].ref, (intptr_t)JIT_OFF_SV_ANY)),
+                    (intptr_t)JIT_OFF_XPVAV_FILL));
+                stk[sp - 1].ref      = fill;
+                stk[sp - 1].type     = JT_I64;
+                stk[sp - 1].is_lval  = FALSE;
+                stk[sp - 1].lval_var = -1;
+                break;
+            }
+
+            case OP_AELEM: {
+                if (did_mem_write || sp < 2 || stk[sp - 2].type != JT_AV) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                if (stk[sp - 2].ref == IR_UNUSED) {
+                    OP *iop = cBINOPx(op)->op_last;
+                    JitType ct = JT_VOID;
+                    I64 iv = 0;
+                    int eff_idx;
+                    if (!iop || iop->op_type != OP_CONST
+                        || !sub_const_info(aTHX_ iop, &ct, &iv, NULL, NULL)
+                        || ct != JT_I64 || iv < 0 || cur_shifts >= 255) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    eff_idx = (int)cur_shifts + (int)iv;
+                    if (eff_idx >= (int)sc->argc || sc->vars[eff_idx].type != JT_SV) {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    sp--;
+                    stk[sp - 1].ref = param_refs[eff_idx];
+                }
+                else {
+                    ir_ref idx_r, elem;
+                    if (stk[sp - 1].type == JT_I64) {
+                        idx_r = stk[sp - 1].ref;
+                    }
+                    else if (stk[sp - 1].type == JT_SV) {
+                        idx_r = sub_emit_unbox_iv(ctx, stk[sp - 1].ref);
+                    }
+                    else {
+                        ir_free(ctx);
+                        return NULL;
+                    }
+                    elem = sub_emit_av_fetch(ctx, thx_ref, stk[sp - 2].ref, idx_r);
+                    sp--;
+                    stk[sp - 1].ref = elem;
+                }
+                stk[sp - 1].type     = JT_SV;
+                stk[sp - 1].is_lval  = FALSE;
+                stk[sp - 1].lval_var = -1;
+                break;
+            }
+
+            case OP_HELEM: {
+                OP *kop;
+                ir_ref elem;
+                if (did_mem_write || sp < 2 || stk[sp - 2].type != JT_HV
+                    || stk[sp - 1].type != JT_SV) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                kop = cBINOPx(op)->op_last;
+                if (kop && kop->op_type == OP_CONST && cSVOPx_sv(kop)
+                    && SvIsCOW_shared_hash(cSVOPx_sv(kop))) {
+                    elem = sub_emit_hv_fetch_const(ctx, thx_ref, stk[sp - 2].ref,
+                                                   cSVOPx_sv(kop), scratch_slot, FALSE);
+                }
+                else {
+                    ir_ref ok, if_fail;
+#ifdef MULTIPLICITY
+                    ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                                   thx_ref, stk[sp - 2].ref, stk[sp - 1].ref,
+                                   ir_CONST_U32(0), scratch_slot);
+#else
+                    ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_hv_fetch_rval_fallback),
+                                   stk[sp - 2].ref, stk[sp - 1].ref,
+                                   ir_CONST_U32(0), scratch_slot);
+#endif
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
+                    ir_RETURN(ir_CONST_BOOL(0));
+                    ir_IF_FALSE(if_fail);
+                    elem = ir_LOAD_A(scratch_slot);
+                }
+                sp--;
+                stk[sp - 1].ref      = elem;
+                stk[sp - 1].type     = JT_SV;
+                stk[sp - 1].is_lval  = FALSE;
+                stk[sp - 1].lval_var = -1;
                 break;
             }
 

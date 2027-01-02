@@ -282,7 +282,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         || entry->entry_op->op_type == OP_SHIFT
         || entry->entry_op->op_type == OP_MULTIDEREF
         || entry->entry_op->op_type == OP_GV
-        || entry->entry_op->op_type == OP_AELEMFAST) {
+        || entry->entry_op->op_type == OP_AELEMFAST
+        || entry->entry_op->op_type == OP_AELEMFAST_LEX
+        || entry->entry_op->op_type == OP_PADAV) {
         return jit_compile_sub_entry(aTHX_ entry);
     }
     if (!jit_frontend_build_ir(aTHX_ entry->entry_op, &fn, &rej)) {
