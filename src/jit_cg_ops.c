@@ -2462,18 +2462,51 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 U8 ai;
                 ir_ref ok, if_fail;
 
-                /* Verify callee sub region is still alive and generation matches. */
+                /* Verify callee sub region is still alive; only check PL_sub_generation
+                 * if this loop can call arbitrary Perl (preheader JitCallGuard already
+                 * verified the callee GV/method when no_perl_calls). */
                 alive_v = ir_LOAD_U8(ir_CONST_ADDR(&cr->sub_alive));
                 dc_v    = ir_LOAD_U32(ir_CONST_ADDR(&cr->deopt_count));
-                sg_v    = ir_LOAD_U32(JIT_PL_ADDR(thx_ref, sub_generation));
-                if_stale = ir_IF(ir_OR_B(
-                    ir_OR_B(ir_EQ(alive_v, ir_CONST_U8(0)),
-                            ir_UGE(dc_v, ir_CONST_U32(JIT_MAX_ENTRY_DEOPTS))),
-                    ir_NE(sg_v, ir_CONST_U32(cr->sub_gen))));
-                ir_IF_TRUE_cold(if_stale);
-                jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
-                                        &cg->fn->snaps[ins->snap_id], live_buf, val_map);
-                ir_IF_FALSE(if_stale);
+                if (cr->sub_self_gv) {
+                    ir_ref gp = ir_LOAD_A(ir_ADD_OFFSET(
+                        ir_CONST_ADDR(cr->sub_self_gv), (intptr_t)JIT_OFF_SV_ANY));
+                    ir_ref if_bad = ir_IF(ir_OR_B(
+                        ir_OR_B(ir_EQ(alive_v, ir_CONST_U8(0)),
+                                ir_UGE(dc_v, ir_CONST_U32(JIT_MAX_ENTRY_DEOPTS))),
+                        ir_EQ(gp, ir_CONST_ADDR(NULL))));
+                    ir_ref gcv, if_gcv;
+                    ir_IF_TRUE_cold(if_bad);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_bad);
+                    gcv = ir_LOAD_A(ir_ADD_OFFSET(gp, (intptr_t)JIT_OFF_GP_CV));
+                    if_gcv = ir_IF(ir_NE(gcv, ir_CONST_ADDR(cr->sub_cv)));
+                    ir_IF_TRUE_cold(if_gcv);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_gcv);
+                }
+                else if (cg->fn->num_perl_call_sites > 0) {
+                    sg_v = ir_LOAD_U32(JIT_PL_ADDR(thx_ref, sub_generation));
+                    if_stale = ir_IF(ir_OR_B(
+                        ir_OR_B(ir_EQ(alive_v, ir_CONST_U8(0)),
+                                ir_UGE(dc_v, ir_CONST_U32(JIT_MAX_ENTRY_DEOPTS))),
+                        ir_NE(sg_v, ir_CONST_U32(cr->sub_gen))));
+                    ir_IF_TRUE_cold(if_stale);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_stale);
+                }
+                else {
+                    (void)sg_v;
+                    if_stale = ir_IF(ir_OR_B(
+                        ir_EQ(alive_v, ir_CONST_U8(0)),
+                        ir_UGE(dc_v, ir_CONST_U32(JIT_MAX_ENTRY_DEOPTS))));
+                    ir_IF_TRUE_cold(if_stale);
+                    jit_emit_deopt_call_idx(ctx, thx_ref, reg, (U16)ins->snap_id,
+                                            &cg->fn->snaps[ins->snap_id], live_buf, val_map);
+                    ir_IF_FALSE(if_stale);
+                }
 
 #ifdef MULTIPLICITY
                 cargs[na++] = thx_ref;
@@ -2602,7 +2635,7 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                     }
                 }
                 cargs[na++] = ir_CONST_I64((I64)sc->actual_argc);
-                cargs[na++] = ir_CONST_I64(500);
+                cargs[na++] = ir_CONST_I64(100);
                 cargs[na++] = scratch_sv_slot;
 
                 ok = ir_CALL_N(IR_BOOL, ir_CONST_ADDR(cr->sub_inner_fn), na, cargs);

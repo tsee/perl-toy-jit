@@ -353,12 +353,13 @@ jit_sub_slot_get_or_create(pTHX_ OP *first_op, CV *cv)
             JIT_UNLOCK();
             return NULL;
         }
-        s->first_op  = first_op;
-        s->callee_cv = cv;
-        s->cv_root   = CvROOT(cv);
-        s->refcnt    = 1; /* table ref */
-        s->sub_gen   = PL_sub_generation;
-        s->in_table  = 1;
+        s->first_op    = first_op;
+        s->callee_cv   = cv;
+        s->cv_root     = CvROOT(cv);
+        s->refcnt      = 1; /* table ref */
+        s->sub_gen     = PL_sub_generation;
+        s->in_table    = 1;
+        s->lw_frame.cv = cv;
         /* If first_op is already compiled as an eligible loop-wrapper, bind now */
         e = jit_table_find_locked(first_op);
         if (e && e->state == JIT_STATE_COMPILED && e->region && e->region->sub_alive) {
@@ -873,9 +874,12 @@ jit_rpeep_cb(pTHX_ OP *o)
                     jit_table_register_candidate(aTHX_ cur);
                 }
                 else if (cur->op_type == OP_AELEMFAST_LEX
-                         && PL_curpad && cur->op_targ != 0
+                         && PL_curpad && PL_comppad_name && cur->op_targ != 0
                          && (I8)cur->op_private >= 0
                          && !(cur->op_flags & OPf_MOD)
+                         && cur->op_targ <= (PADOFFSET)PadnamelistMAX(PL_comppad_name)
+                         && PadnamelistARRAY(PL_comppad_name)[cur->op_targ]
+                         && PadnameOUTER(PadnamelistARRAY(PL_comppad_name)[cur->op_targ])
                          && cur->op_next
                          && (cur->op_next->op_type == OP_LEAVESUB
                              || cur->op_next->op_type == OP_DEFINED
@@ -897,9 +901,12 @@ jit_rpeep_cb(pTHX_ OP *o)
                     jit_table_register_candidate(aTHX_ cur);
                 }
                 else if (cur->op_type == OP_PADAV
-                         && PL_curpad && cur->op_targ != 0
+                         && PL_curpad && PL_comppad_name && cur->op_targ != 0
                          && !(cur->op_flags & OPf_MOD)
                          && !(cur->op_private & (OPpPAD_STATE | OPpLVAL_INTRO))
+                         && cur->op_targ <= (PADOFFSET)PadnamelistMAX(PL_comppad_name)
+                         && PadnamelistARRAY(PL_comppad_name)[cur->op_targ]
+                         && PadnameOUTER(PadnamelistARRAY(PL_comppad_name)[cur->op_targ])
                          && cur->op_next
                          && (cur->op_next->op_type == OP_AV2ARYLEN
                              || cur->op_next->op_type == OP_LEAVESUB
@@ -928,7 +935,11 @@ jit_rpeep_cb(pTHX_ OP *o)
 static void
 jit_opfree_cb(pTHX_ OP *o)
 {
-    if (g_abi_ok) {
+    if (g_abi_ok
+#ifdef MULTIPLICITY
+        && aTHX == g_owner_thx
+#endif
+    ) {
         if (o->op_type == OP_ENTERITER || o->op_type == OP_ENTERLOOP
             || o->op_type == OP_MULTIPARAM || o->op_type == OP_PADRANGE
             || o->op_type == OP_SHIFT || o->op_type == OP_MULTIDEREF
@@ -1470,6 +1481,14 @@ jit_real_cx_comppad(pTHX)
             }
             return PL_comppad;
         }
+        if (CxTYPE(cx) == CXt_FORMAT && cx->blk_format.cv) {
+            CV *cv = cx->blk_format.cv;
+            PADLIST *pl = CvPADLIST(cv);
+            if (pl && PadlistMAX(pl) >= 1) {
+                return PadlistARRAY(pl)[1];
+            }
+            return PL_comppad;
+        }
         if (CxTYPE(cx) == CXt_EVAL && !CxTRYBLOCK(cx)) {
             CV *cv = cx->blk_eval.cv;
             if (cv) {
@@ -1487,6 +1506,30 @@ jit_real_cx_comppad(pTHX)
         return PadlistARRAY(CvPADLIST(PL_main_cv))[1];
     }
     return PL_comppad;
+}
+
+bool
+jit_cv_has_active_sub_cx(pTHX_ const CV *cv)
+{
+    I32 ix;
+    PADLIST *pl;
+    if (LIKELY(!cv || CvDEPTH(cv) <= 0)) {
+        return FALSE;
+    }
+    pl = CvPADLIST(cv);
+    for (ix = cxstack_ix; ix >= 0; ix--) {
+        const PERL_CONTEXT *cx = &cxstack[ix];
+        if (CxTYPE(cx) == CXt_SUB && cx->blk_sub.cv == cv && CxHASARGS(cx)) {
+            I32 d = cx->blk_sub.olddepth + 1;
+            if (pl && d >= 1 && d <= PadlistMAX(pl) && PadlistARRAY(pl)[d]) {
+                AV *defav = MUTABLE_AV(PadARRAY(PadlistARRAY(pl)[d])[0]);
+                if (defav && AvFILLp(defav) >= 0) {
+                    return TRUE;
+                }
+            }
+        }
+    }
+    return FALSE;
 }
 
 static void
@@ -1650,6 +1693,25 @@ jit_entry_bailout(pTHX_ JitRegion *reg)
             reg->entry_op->op_ppaddr = orig;
             g_regions_disabled++;
         }
+    }
+    if (UNLIKELY(g_loop_catch_throw != 0)) {
+        dJMPENV;
+        int jr = 0;
+        JitPpFn volatile v_orig = orig;
+        volatile U8 prev_catch = g_loop_catch_throw;
+        OP * volatile res = NULL;
+        g_loop_catch_throw = 0;
+        JMPENV_PUSH(jr);
+        if (jr == 0) {
+            res = v_orig(aTHX);
+        }
+        JMPENV_POP;
+        g_loop_catch_throw = prev_catch;
+        if (jr != 0) {
+            g_pending_jmp_ret = (I32)jr;
+            return JIT_LOOP_THROW_SENTINEL;
+        }
+        return res;
     }
     return orig(aTHX);
 }
@@ -2018,10 +2080,30 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
 
     /* 5. Dispatch pending safe signals (may longjmp via die!) */
     if (snap->check_signals) {
-        JitStatefulFrame *saved_sf = g_stateful_frame;
-        g_stateful_frame = NULL;
-        PERL_ASYNC_CHECK();
-        g_stateful_frame = saved_sf;
+        JitStatefulFrame * volatile saved_sf = g_stateful_frame;
+        volatile U8 prev_catch = g_loop_catch_throw;
+        g_stateful_frame   = NULL;
+        g_loop_catch_throw = 0;
+        if (UNLIKELY(prev_catch != 0)) {
+            dJMPENV;
+            int jr = 0;
+            JMPENV_PUSH(jr);
+            if (jr == 0) {
+                PERL_ASYNC_CHECK();
+            }
+            JMPENV_POP;
+            g_stateful_frame   = saved_sf;
+            g_loop_catch_throw = prev_catch;
+            if (jr != 0) {
+                g_pending_jmp_ret = (I32)jr;
+                return JIT_LOOP_THROW_SENTINEL;
+            }
+        }
+        else {
+            PERL_ASYNC_CHECK();
+            g_stateful_frame   = saved_sf;
+            g_loop_catch_throw = prev_catch;
+        }
     }
 
     /* 6. Return resume_op to Perl_runops_standard */
@@ -3243,7 +3325,8 @@ jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv)
             && slot->region->deopt_count < JIT_MAX_ENTRY_DEOPTS
             && jit_slot_check_site_gen(aTHX_ site, slot)) {
             if (slot->kind == JIT_SLOT_STATEFUL_SUB && slot->stateful_fn
-                && slot->callee_cv) {
+                && slot->callee_cv
+                && !jit_cv_has_active_sub_cx(aTHX_ slot->callee_cv)) {
                 JitStatefulFrame *saved_sf = g_stateful_frame;
                 COP *saved_cop = PL_curcop;
                 CV *active_cv = slot->callee_cv;
@@ -3390,7 +3473,8 @@ jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret)
     if (jit_slot_can_dispatch(aTHX) && site->sub_slot) {
         JitSubSlot *slot = site->sub_slot;
         if (slot->in_table && slot->kind == JIT_SLOT_NONE
-            && !slot->compile_tried && jit_runtime_is_enabled()) {
+            && !slot->compile_tried && jit_runtime_is_enabled()
+            && jit_slot_check_site_gen(aTHX_ site, slot)) {
             if (++slot->call_count >= g_threshold) {
                 JitRegion *sreg;
                 slot->compile_tried = 1;
@@ -3426,7 +3510,8 @@ jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret)
             && slot->region->deopt_count < JIT_MAX_ENTRY_DEOPTS
             && jit_slot_check_site_gen(aTHX_ site, slot)) {
             if (slot->kind == JIT_SLOT_STATEFUL_SUB && slot->stateful_fn
-                && slot->callee_cv) {
+                && slot->callee_cv
+                && !jit_cv_has_active_sub_cx(aTHX_ slot->callee_cv)) {
                 JitStatefulFrame *saved_sf = g_stateful_frame;
                 COP *saved_cop = PL_curcop;
                 CV *active_cv = slot->callee_cv;
@@ -3473,7 +3558,8 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
     if (jit_slot_can_dispatch(aTHX) && site->sub_slot && site->argc == 0 && !site->is_method) {
         JitSubSlot *slot = site->sub_slot;
         if (slot->in_table && slot->kind == JIT_SLOT_NONE
-            && !slot->compile_tried && jit_runtime_is_enabled()) {
+            && !slot->compile_tried && jit_runtime_is_enabled()
+            && jit_slot_check_site_gen(aTHX_ site, slot)) {
             if (++slot->call_count >= g_threshold) {
                 JitRegion *sreg;
                 slot->compile_tried = 1;
@@ -3523,7 +3609,8 @@ jit_perl_call(pTHX_ JitPerlCallRuntime *site,
                 }
             }
             else if (slot->kind == JIT_SLOT_STATEFUL_SUB && slot->stateful_fn
-                     && slot->callee_cv) {
+                     && slot->callee_cv
+                     && !jit_cv_has_active_sub_cx(aTHX_ slot->callee_cv)) {
                 CV *active_cv = slot->callee_cv;
                 JitRegion *active_reg = slot->region;
                 JitStatefulRet sret;

@@ -684,11 +684,19 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         tgt_safe = TRUE; /* writes private PADTMP */
                     }
                     else {
-                        /* Fused substr->store targets var_svs[imm_u32] (JIT_VAR_WRITTEN). */
-                        tgt_safe = (ik->imm_u32 < fn.num_vars
-                                    && (fn.vars[ik->imm_u32].flags & JIT_VAR_WRITTEN)
-                                    && !(fn.vars[ik->imm_u32].flags & JIT_VAR_LOOP_ITER))
-                                   ? TRUE : FALSE;
+                        /* Fused substr->store targets padix (imm_u32) or ext_sv (imm_ptr). */
+                        U16 vi_s;
+                        for (vi_s = 0; vi_s < fn.num_vars; vi_s++) {
+                            const JitVarInfo *vs = &fn.vars[vi_s];
+                            bool match = ik->imm_ptr
+                                ? ((vs->flags & JIT_VAR_EXTERNAL_SV) && vs->ext_sv == (SV *)ik->imm_ptr)
+                                : (!(vs->flags & JIT_VAR_EXTERNAL_SV) && (U32)vs->padix == ik->imm_u32);
+                            if (match && (vs->flags & JIT_VAR_WRITTEN)
+                                && !(vs->flags & JIT_VAR_LOOP_ITER)) {
+                                tgt_safe = TRUE;
+                                break;
+                            }
+                        }
                     }
                 }
                 else if (ik->op == JIR_SV_MULTICONCAT) {
@@ -1880,16 +1888,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         OP  *loop_exit       = fn.exit_op;
         char lbl[224];
         if (no_direct_croak) {
-            U16 vi_c;
             U32 ii_c;
-            for (vi_c = 0; vi_c < fn.num_vars; vi_c++) {
-                if ((fn.vars[vi_c].flags & JIT_VAR_LOOP_LOCAL)
-                    && fn.vars[vi_c].loop_type == JT_SV) {
-                    no_direct_croak = FALSE;
-                    break;
-                }
-            }
-            for (ii_c = 0; no_direct_croak && ii_c < fn.num_insns; ii_c++) {
+            for (ii_c = 0; ii_c < fn.num_insns; ii_c++) {
                 if (jit_ir_op_effects(fn.insns[ii_c].op) & JIT_EFF_MAY_CROAK) {
                     no_direct_croak = FALSE;
                     break;

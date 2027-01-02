@@ -228,5 +228,12 @@ Revision history for Perl::JIT
       computed-key aelem/helem/exists (reusing existing IR opcodes); add
       sub-JIT outer @ARRAY (OP_AELEMFAST_LEX, OP_PADAV), $#$ref/$#OUTER
       (OP_AV2ARYLEN), scalar(@$ref) (OP_RV2AV), and OP_RV2HV/OP_AELEM/
-      OP_HELEM (unlocking patterns like YAML::PP::Parser::level); add
+      OP_HELEM (unlocking patterns like YAML::PP::Parser::level); add M16
+      compiler-review hardening (JMPENV longjmp guards in jit_entry_bailout/
+      jit_deopt_materialize, complete fe_stk_has_container UAF guards,
+      CXt_FORMAT & recursive @_ cx_popsub_args safety, atomic OP_PADRANGE+
+      OP_AASSIGN SvROK pre-check, live stash check in jit_new_anonhash,
+      JIR_CALL_SUB_JIT GvCVu guard + depth-100 recursion limit, post-CLONE
+      g_owner_thx opfree guard, non-outer PadnameOUTER rpeep filter, nothrow
+      jit_sv_clear_padlocal, and fused-substr ro_disallowed lookup fix); add
       t/31-m16-general-coverage.t.

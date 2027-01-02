@@ -489,6 +489,7 @@ I32        jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                                  I32 saved_depth, JitStatefulRet *ret);
 I32        jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_locals);
 bool       jit_sv_can_store_sv(pTHX_ SV *dst);
+bool       jit_cv_has_active_sub_cx(pTHX_ const CV *cv);
 SV        *jit_sv_mortalcopy_nomagic(pTHX_ SV *sv);
 SV        *jit_new_empty_hv_mortal(pTHX);
 SV        *jit_new_empty_av_mortal(pTHX);

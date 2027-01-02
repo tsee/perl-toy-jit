@@ -434,4 +434,75 @@ use Perl::JIT;
     pop @OUTER_TBL;
 }
 
+# =========================================================================
+# Part 5: M16 compiler-review P0/P1/P2 regression tests
+# =========================================================================
+
+{
+    # P0 #2: Mutating op while JT_HV is on operand stack must not compile/UAF.
+    sub m16_uaf_undef_key {
+        my ($n) = @_;
+        my $acc = 0;
+        for my $i (1 .. $n) {
+            my $hr = { a => $i };
+            my $v = $hr->{ (undef $hr) // 'a' };
+            $acc += ($v // 0);
+        }
+        return $acc;
+    }
+    my $c_uaf0 = Perl::JIT::stats()->{regions_compiled};
+    my $uaf_res = m16_uaf_undef_key(70);
+    is(Perl::JIT::stats()->{regions_compiled}, $c_uaf0,
+       'M16 audit P0 #2: $hr->{ undef($hr) } rejected (no bare JT_HV across undef)');
+    ok(defined $uaf_res, 'M16 audit P0 #2: $hr->{ undef($hr) } completes cleanly');
+
+    # P1 #4: Stateful-sub OP_PADRANGE + OP_AASSIGN atomicity when dst holds SvROK.
+    {
+        my ($sa, $sb, $sn);
+        sub m16_aassign_atomic {
+            ($sa, $sb) = ($sa + 1, $sn);
+            return $sa;
+        }
+        sub m16_aassign_driver {
+            my ($iters, $init_b) = @_;
+            $sa = 0;
+            $sb = $init_b;
+            $sn = 10;
+            my $last = 0;
+            for my $i (1 .. $iters) {
+                $last = m16_aassign_atomic();
+            }
+            return ($last, $sa, $sb);
+        }
+        my ($l1, $a1, $b1) = m16_aassign_driver(70, 0);
+        is($a1, 70, 'M16 audit P1 #4: warmup atomic aassign count');
+        # Now $sb starts as a reference (SvROK): must NOT double-increment $sa on deopt!
+        my ($l2, $a2, $b2) = m16_aassign_driver(1, { ref => 1 });
+        is($a2, 1, 'M16 audit P1 #4: ($sa, $sb) = ($sa + 1, $sn) atomic when $sb is SvROK');
+        is($b2, 10, 'M16 audit P1 #4: $sb updated cleanly via deopt');
+    }
+
+    # P2 #7: Deep recursion warning at depth 100 preserved when calling sub-JIT from loop.
+    {
+        sub m16_rec_count {
+            my ($n) = @_;
+            return $n <= 0 ? 0 : 1 + m16_rec_count($n - 1);
+        }
+        sub m16_rec_caller {
+            my ($iters, $depth) = @_;
+            my $s = 0;
+            for my $i (1 .. $iters) {
+                $s += m16_rec_count($depth);
+            }
+            return $s;
+        }
+        is(m16_rec_caller(70, 5), 350, 'M16 audit P2 #7: shallow sub-JIT recursion');
+        my $warned = '';
+        local $SIG{__WARN__} = sub { $warned .= $_[0] };
+        is(m16_rec_caller(1, 105), 105, 'M16 audit P2 #7: depth 105 returns exact result');
+        like($warned, qr/Deep recursion on subroutine/,
+             'M16 audit P2 #7: Deep recursion warning preserved at depth 100');
+    }
+}
+
 done_testing();

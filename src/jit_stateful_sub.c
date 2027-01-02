@@ -1476,6 +1476,32 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
         ir_RETURN(ir_CONST_I32(0));
         ir_IF_FALSE(if_pmax);
 
+        /* If recursively re-entering cv while an outer real CXt_SUB for cv
+         * is active, bail to Perl so CxHASARGS/CvDEPTH always match on unwind. */
+        {
+            ir_ref if_rec = ir_IF(ir_GT(old_d, ir_CONST_I32(0)));
+            ir_ref rec_e0, rec_e1;
+            ir_IF_TRUE_cold(if_rec);
+            {
+                ir_ref has_cx, if_hcx;
+#ifdef MULTIPLICITY
+                has_cx = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_cv_has_active_sub_cx),
+                                   thx_ref, ir_CONST_ADDR(cv));
+#else
+                has_cx = ir_CALL_1(IR_BOOL, ir_CONST_ADDR(jit_cv_has_active_sub_cx),
+                                   ir_CONST_ADDR(cv));
+#endif
+                if_hcx = ir_IF(ir_NE(has_cx, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_hcx);
+                ir_RETURN(ir_CONST_I32(0));
+                ir_IF_FALSE(if_hcx);
+                rec_e0 = ir_END();
+            }
+            ir_IF_FALSE(if_rec);
+            rec_e1 = ir_END();
+            ir_MERGE_2(rec_e0, rec_e1);
+        }
+
         pl_arr  = ir_LOAD_A(ir_ADD_OFFSET(pl_ref, (intptr_t)JIT_OFF_PADLIST_ARR));
         if_narr = ir_IF(ir_EQ(pl_arr, ir_CONST_ADDR(NULL)));
         ir_IF_TRUE_cold(if_narr);
