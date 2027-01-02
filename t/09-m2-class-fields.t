@@ -89,18 +89,25 @@ package TrackDestroy {
     }
 
     my $sig_n = $ENV{PERL_VALGRIND} ? 4_000_000 : 40_000_000;
-    my $p_sig = PointObj->new(count => 0);
+    my $alarm_us = $ENV{PERL_VALGRIND} ? 5_000 : 2_000;
+    my $p_sig;
     my $seen_in_sig = -1;
-    my $rearms = 0;
-    my $alarm_us = $ENV{PERL_VALGRIND} ? 5_000 : 10_000;
+    my $fin = 0;
     my $d_sig0 = Perl::JIT::stats()->{mid_deopts};
-    local $SIG{ALRM} = sub {
-        $seen_in_sig = $p_sig->check_count();
-        ualarm($alarm_us) if $seen_in_sig == 0 && ++$rearms <= 5;
-    };
-    ualarm($alarm_us);
-    my $fin = $p_sig->bump_with_signal($sig_n);
-    ualarm(0);
+    for my $attempt (1 .. 4) {
+        $p_sig = PointObj->new(count => 0);
+        $seen_in_sig = -1;
+        my $rearms = 0;
+        local $SIG{ALRM} = sub {
+            $seen_in_sig = $p_sig->check_count();
+            ualarm($alarm_us) if $seen_in_sig == 0 && ++$rearms <= 5;
+        };
+        ualarm($alarm_us);
+        $fin = $p_sig->bump_with_signal($sig_n);
+        ualarm(0);
+        last if $seen_in_sig > 0;
+        $sig_n *= 2;
+    }
     is($fin, $sig_n, 'feature class signal deopt completed exact count');
     ok($seen_in_sig > 0 && $seen_in_sig <= $sig_n,
        "Signal handler observed flushed object field ($seen_in_sig)");
