@@ -314,4 +314,47 @@ package M20::OverloadNum {
     like($@, qr/inner_fail/, 'local eval $@ preserved after CATCH_SET(TRUE)');
 }
 
+# =====================================================================
+# 10. Non-local `last LABEL` & caller() depth across standalone sub deopt
+#     (regressions from Test2::API::context and Test2::Hub::Subtest skip_all)
+# =====================================================================
+{
+    sub m20_check_caller_depth {
+        my ($n) = @_;
+        my @c0 = caller(0);
+        my @c1 = caller(1);
+        return ($c0[3] // '') . '|' . ($c1[3] // '');
+    }
+    sub m20_caller_middle ($x) {
+        return "FAST" unless $x;
+        return m20_check_caller_depth($x);
+    }
+
+    my @cw = map { m20_caller_middle(0) } (1 .. 65);
+    is($cw[-1], 'FAST', 'caller-depth middle sub warmed on fast path');
+    my $got_caller = m20_caller_middle(1);
+    like($got_caller, qr/main::m20_caller_middle/,
+         'caller() sees live CXt_SUB of standalone stateful sub during outgoing call');
+
+    # Non-local `last LABEL` out of a deopted standalone stateful sub (Test2 skip_all pattern)
+    sub m20_do_nonlocal_last {
+        no warnings 'exiting';
+        last M20_OUTER_BLK;
+    }
+    sub m20_maybe_last ($flag) {
+        return 1 unless $flag;
+        eval { m20_do_nonlocal_last(); };
+        return 2;
+    }
+
+    my @lw = map { m20_maybe_last(0) } (1 .. 65);
+    is($lw[-1], 1, 'non-local last target sub warmed');
+    my $exited_clean = 0;
+    M20_OUTER_BLK: {
+        m20_maybe_last(1);
+        $exited_clean = -1;
+    }
+    is($exited_clean, 0, 'non-local last LABEL exited outer block cleanly via direct-OP deopt');
+}
+
 done_testing();

@@ -301,6 +301,8 @@ Revision history for Perl::JIT
       - Soundness: verify entry->entry_op == CvSTART first op in
         jit_compile_stateful_sub_entry() (preventing mid-sub branch targets
         from compiling as top-level sub entries), reject 100%-cold-deopt
-        stubs with no native return/loop path, and set CATCH_SET(TRUE)
-        across all JMPENV_PUSH sites so eval{} inside deopted CALLRUNOPS
-        establishes a local JMPENV.
+        stubs with no native return/loop path, set CATCH_SET(TRUE) across
+        all JMPENV_PUSH sites, keep CXt_SUB live on PL_cxstack via
+        JitTopOuterCx (preserving exact caller() depth for Test2/Carp),
+        and return deopt_op directly to Perl's runloop on top-level deopt
+        (preserving non-local last/next/redo across sub boundaries).

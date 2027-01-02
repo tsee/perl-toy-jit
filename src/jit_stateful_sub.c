@@ -167,10 +167,28 @@ jit_stateful_leave_pad(pTHX_ CV *cv, PAD *old_comppad, SV **old_curpad, I32 old_
     PAD *my_pad = (pl && my_d >= 1 && my_d <= PadlistMAX(pl))
                   ? PadlistARRAY(pl)[my_d] : NULL;
     SV **callee_pad = my_pad ? PadARRAY(my_pad) : NULL;
-    if (!is_throw || CvDEPTH(cv) > old_depth) {
+    if (!is_throw) {
+        I32 cjr = callee_pad
+                  ? jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals) : 0;
+        if (UNLIKELY(cjr != 0)) {
+            if (CvDEPTH(cv) > old_depth) {
+                CvDEPTH(cv) = old_depth;
+            }
+            if (my_pad && PL_comppad == my_pad) {
+                PL_comppad = old_comppad;
+                PL_curpad  = old_curpad;
+            }
+            return cjr;
+        }
+        CvDEPTH(cv) = old_depth;
+        PL_comppad  = old_comppad;
+        PL_curpad   = old_curpad;
+        return 0;
+    }
+    if (CvDEPTH(cv) > old_depth) {
         CvDEPTH(cv) = old_depth;
     }
-    if (!is_throw || (my_pad && PL_comppad == my_pad)) {
+    if (my_pad && PL_comppad == my_pad) {
         PL_comppad = old_comppad;
         PL_curpad  = old_curpad;
     }

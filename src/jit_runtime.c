@@ -475,6 +475,22 @@ jit_sub_slot_claim_or_attach_stateful(pTHX_ JitSubSlot *slot,
     return res;
 }
 
+typedef struct JitTopOuterCx {
+    struct JitTopOuterCx *prev;
+    JitStatefulRet       *sret;
+    CV                   *cv;
+    PAD                  *cv_pad;
+    OP                   *deopt_op;
+    I32                   cxix;
+    I32                   old_depth;
+    bool                  has_locals;
+    bool                  popped;
+} JitTopOuterCx;
+
+#define JIT_SSUB_DEOPT_RESUME_OP 4
+
+static JitTopOuterCx *g_top_outer_cx = NULL;
+
 OP *
 jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
 {
@@ -487,14 +503,17 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     SSize_t actual_argc;
     U8 i;
     OP *retop;
+    PAD *cv_pad, *prev_pad;
     JitStatefulRet sret;
     SV *pinned_args[JIT_STATEFUL_MAX_ARGS];
+    JitTopOuterCx top_cx;
+    bool has_locals;
     I32 rc;
 
     if (UNLIKELY(!reg || !reg->sub_inner_fn || !reg->sub_alive
                  || g_top_ssub_bypass || g_stateful_frame != NULL
                  || g_loop_catch_throw != 0
-                 || PL_perldb || PL_sig_pending
+                 || PL_perldb || PL_sig_pending || PL_dirty
                  || jit_atomic_load_u32(&g_disabled_threads)
 #ifndef NO_TAINT_SUPPORT
                  || PL_tainting
@@ -530,7 +549,9 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     if (UNLIKELY(old_depth < 0)) {
         return reg->orig_ppaddr(aTHX);
     }
-    if (reg->num_stateful_locals > 0 || (reg->sub_flags & JIT_SUB_CLONED_OK)) {
+    has_locals = (reg->num_stateful_locals > 0 || (reg->sub_flags & JIT_SUB_CLONED_OK))
+                 ? TRUE : FALSE;
+    if (has_locals) {
         PADLIST *pl = CvPADLIST(cv);
         I32 new_d = old_depth + 1;
         if (UNLIKELY(!pl || new_d > PadlistMAX(pl) || !PadlistARRAY(pl)[new_d])) {
@@ -570,7 +591,8 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
         }
     }
 
-    /* All entry guards passed: capture pinned args, pop CXt_SUB, call stateful_fn */
+    /* Keep CXt_SUB live on PL_cxstack while stateful_fn runs so caller()
+     * in any outgoing Perl call-out sees the exact frame depth and metadata. */
     sret.sv        = NULL;
     sret.push_av   = NULL;
     sret.callee_cv = cv;
@@ -587,19 +609,54 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
 
     SvREFCNT_inc_simple_void_NN((SV *)cv);
     reg->refcnt++;
-    retop = cx->blk_sub.retop;
+    retop    = cx->blk_sub.retop;
+    cv_pad   = PL_comppad;
+    prev_pad = cx->blk_sub.prevcomppad;
 
-    rpp_popfree_to(PL_stack_base + cx->blk_oldsp);
-    if (PL_savestack_ix > cx->blk_oldsaveix) {
-        LEAVE_SCOPE(cx->blk_oldsaveix);
-        cx = &cxstack[cxix];
+    top_cx.prev       = g_top_outer_cx;
+    top_cx.sret       = &sret;
+    top_cx.cv         = cv;
+    top_cx.cv_pad     = cv_pad;
+    top_cx.deopt_op   = NULL;
+    top_cx.cxix       = cxix;
+    top_cx.old_depth  = old_depth;
+    top_cx.has_locals = has_locals;
+    top_cx.popped     = FALSE;
+    g_top_outer_cx    = &top_cx;
+
+    if (has_locals) {
+        /* stateful_fn increments CvDEPTH and switches PL_comppad on entry */
+        CvDEPTH(cv) = old_depth;
+        PL_comppad  = prev_pad;
+        PL_curpad   = prev_pad ? PadARRAY(prev_pad) : NULL;
     }
-    cx_popsub(cx);
-    cx = &cxstack[cxix];
-    cx_popblock(cx);
-    cxstack_ix--;
 
     rc = ((JitStatefulSubFn)reg->sub_inner_fn)(aTHX_ &sret);
+    g_top_outer_cx = top_cx.prev;
+
+    if (UNLIKELY(rc == JIT_SSUB_DEOPT_RESUME_OP && top_cx.deopt_op != NULL)) {
+        /* Direct-to-Perl deopt: CXt_SUB, locals, marks, and stack are already
+         * materialized on Perl's active runloop — return deopt_op directly with
+         * ZERO nested CALLRUNOPS / JMPENV (preserves non-local last/next/redo!). */
+        OP *resume_op = top_cx.deopt_op;
+        JitPpFn orig_fn = reg->orig_ppaddr;
+        OP *entry_op = reg->entry_op;
+        jit_region_release(aTHX_ reg, TRUE);
+        SvREFCNT_dec_NN((SV *)cv);
+        for (i = 0; i < (U8)actual_argc; i++) {
+            if (LIKELY(SvREFCNT(pinned_args[i]) > 1)) {
+                SvREFCNT_dec_NN(pinned_args[i]);
+            }
+            else {
+                SAVEFREESV(pinned_args[i]);
+            }
+        }
+        PL_op = resume_op;
+        if (UNLIKELY(resume_op == entry_op)) {
+            return orig_fn(aTHX);
+        }
+        return resume_op;
+    }
 
     if (LIKELY(rc > 0)) {
         SV *ret_sv = NULL;
@@ -616,6 +673,23 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
                 ret_sv = r;
                 need_slow_copy = TRUE;
             }
+        }
+        if (!top_cx.popped) {
+            if (has_locals) {
+                CvDEPTH(cv) = old_depth + 1;
+                PL_comppad  = cv_pad;
+                PL_curpad   = cv_pad ? PadARRAY(cv_pad) : NULL;
+            }
+            cx = &cxstack[cxix];
+            rpp_popfree_to(PL_stack_base + cx->blk_oldsp);
+            if (PL_savestack_ix > cx->blk_oldsaveix) {
+                LEAVE_SCOPE(cx->blk_oldsaveix);
+                cx = &cxstack[cxix];
+            }
+            cx_popsub(cx);
+            cx = &cxstack[cxix];
+            cx_popblock(cx);
+            cxstack_ix--;
         }
         jit_region_release(aTHX_ reg, TRUE);
         if (UNLIKELY(need_slow_copy)) {
@@ -655,45 +729,18 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
         JMPENV_JUMP((int)(-rc));
     }
 
-    /* Ultra-rare rc == 0 bailout after popping CXt_SUB: re-invoke via Perl call_sv */
-    {
-        SV *ret_sv = NULL;
-        I32 flags = (gimme == G_VOID) ? G_DISCARD : G_SCALAR;
-        ENTER;
-        SAVEBOOL(g_top_ssub_bypass);
-        g_top_ssub_bypass = TRUE;
-        for (i = 0; i < (U8)actual_argc; i++) {
-            SAVEFREESV(pinned_args[i]);
-        }
-        SAVEFREESV((SV *)cv);
-        jit_region_release(aTHX_ reg, TRUE);
-        {
-            dSP;
-            PUSHMARK(SP);
-            if (actual_argc > 0) {
-                EXTEND(SP, actual_argc);
-                for (i = 0; i < (U8)actual_argc; i++) {
-                    PUSHs(pinned_args[i]);
-                }
-            }
-            PUTBACK;
-            {
-                I32 cnt = call_sv((SV *)cv, flags);
-                SPAGAIN;
-                if (gimme != G_VOID) {
-                    SV *r = (cnt > 0) ? POPs : &PL_sv_undef;
-                    ret_sv = (SvTEMP(r) && SvREFCNT(r) == 1) ? r : sv_mortalcopy(r);
-                }
-                PUTBACK;
-            }
-        }
-        LEAVE;
-        if (gimme != G_VOID) {
-            rpp_extend(1);
-            rpp_push_1(ret_sv);
-        }
-        return retop;
+    /* Ultra-rare rc == 0 prologue bailout: CXt_SUB is still live on cxstack */
+    if (has_locals && !top_cx.popped) {
+        CvDEPTH(cv) = old_depth + 1;
+        PL_comppad  = cv_pad;
+        PL_curpad   = cv_pad ? PadARRAY(cv_pad) : NULL;
     }
+    jit_region_release(aTHX_ reg, TRUE);
+    SvREFCNT_dec_NN((SV *)cv);
+    for (i = 0; i < (U8)actual_argc; i++) {
+        SvREFCNT_dec_NN(pinned_args[i]);
+    }
+    return reg->orig_ppaddr(aTHX);
 }
 
 static void
@@ -3180,6 +3227,7 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
     COP * volatile saved_cop = PL_curcop;
     SSize_t volatile base_sp = PL_stack_sp - PL_stack_base;
     JitStatefulFrame f;
+    JitTopOuterCx * volatile reuse_outer = NULL;
     U8 si;
     U8 mi = 0;
 
@@ -3213,6 +3261,72 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
     f.local_padix          = locals;
     f.call_ret             = ret;
 
+    if (g_top_outer_cx && g_top_outer_cx->sret == ret
+        && g_top_outer_cx->cv == cv && !g_top_outer_cx->popped
+        && cxstack_ix == g_top_outer_cx->cxix
+        && CxTYPE(&cxstack[cxstack_ix]) == CXt_SUB
+        && cxstack[cxstack_ix].blk_sub.cv == cv) {
+        /* Direct-to-Perl deopt: reuse the already-live CXt_SUB pushed by
+         * Perl's pp_entersub (preserving original retop!), materialize locals,
+         * @_ shift, block frames, operand stack, and marks, then return
+         * JIT_SSUB_DEOPT_RESUME_OP so jit_stateful_top_dispatch hands deopt_op
+         * straight back to Perl's own CALLRUNOPS loop (no nested runloop!). */
+        U16 li;
+        U8 bi;
+        reuse_outer = g_top_outer_cx;
+        if (prologue_shifted > 0) {
+            AV *av = GvAV(PL_defgv);
+            if (av) {
+                U8 sh;
+                for (sh = 0; sh < prologue_shifted; sh++) {
+                    SV *s = av_shift(av);
+                    if (AvREAL(av) && s && s != &PL_sv_undef) {
+                        SvREFCNT_dec(s);
+                    }
+                }
+            }
+        }
+        for (li = 0; li < num_locals; li++) {
+            PADOFFSET pix = locals[li];
+            if (pix != 0 && PL_curpad[pix]) {
+                SvPADSTALE_off(PL_curpad[pix]);
+                save_clearsv(&PL_curpad[pix]);
+            }
+        }
+        for (bi = 0; bi < bdepth; bi++) {
+            (void)cx_pushblock(CXt_BLOCK, G_VOID, PL_stack_sp, PL_savestack_ix);
+        }
+        if (n_stk > 0 && stk_vals && stk_types) {
+            rpp_extend((SSize_t)n_stk);
+            for (si = 0; si < n_stk; si++) {
+                U8 st;
+                while (mi < n_marks && mark_offs && mark_offs[mi] == si) {
+                    PUSHMARK(PL_stack_sp);
+                    mi++;
+                }
+                st = stk_types[si];
+                if (st == 1) { /* JT_I64 */
+                    rpp_push_1(sv_2mortal(newSViv(stk_vals[si].iv)));
+                }
+                else if (st == 3) { /* JT_BOOL */
+                    rpp_push_1(stk_vals[si].iv ? &PL_sv_yes : &PL_sv_no);
+                }
+                else {
+                    rpp_push_1(stk_vals[si].sv ? stk_vals[si].sv : &PL_sv_undef);
+                }
+            }
+        }
+        while (mi < n_marks && mark_offs && mark_offs[mi] == n_stk) {
+            PUSHMARK(PL_stack_sp);
+            mi++;
+        }
+        if (deopt_cop) {
+            PL_curcop = deopt_cop;
+        }
+        reuse_outer->deopt_op = deopt_op;
+        reuse_outer->popped   = TRUE;
+        return JIT_SSUB_DEOPT_RESUME_OP;
+    }
     jit_stateful_push_sub_cx(aTHX_ &f, deopt_op);
     if (n_stk > 0 && stk_vals && stk_types) {
         rpp_extend((SSize_t)n_stk);
@@ -3264,17 +3378,26 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
             g_top_ssub_bypass = prev_bypass;
             JMPENV_POP;
             g_loop_catch_throw = prev_catch;
+            if (reuse_outer) {
+                reuse_outer->popped = TRUE;
+            }
             PL_op = saved_op;
             return (I32)(-jr);
         }
     }
 
-    /* leavesub restored prevcomppad (the real enclosing CXt_SUB pad); restore
-     * our zero-CXt_SUB caller's pad on normal return. */
-    PL_comppad = saved_comppad;
-    PL_curpad  = saved_curpad;
-    PL_op      = saved_op;
-    PL_curcop  = saved_cop;
+    if (reuse_outer) {
+        /* pp_leavesub already popped the reused CXt_SUB and restored prevcomppad */
+        reuse_outer->popped = TRUE;
+    }
+    else {
+        /* leavesub restored prevcomppad (the real enclosing CXt_SUB pad); restore
+         * our zero-CXt_SUB caller's pad on normal return. */
+        PL_comppad = saved_comppad;
+        PL_curpad  = saved_curpad;
+    }
+    PL_op     = saved_op;
+    PL_curcop = saved_cop;
     return jit_stateful_collect_return(aTHX_ base_sp, ret);
 }
 

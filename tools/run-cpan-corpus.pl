@@ -152,8 +152,8 @@ sub build_clean_env (%extra) {
 
 sub run_cmd_timeout ($cmd, $cwd, $env, $timeout_sec) {
     my $t0 = [gettimeofday];
-    my ($out_fh, undef) = tempfile('pj-out-XXXXXX', TMPDIR => 1, UNLINK => 1);
-    my ($err_fh, undef) = tempfile('pj-err-XXXXXX', TMPDIR => 1, UNLINK => 1);
+    my ($out_fh, undef) = tempfile("pj-out-$$-XXXXXX", TMPDIR => 1, UNLINK => 1);
+    my ($err_fh, undef) = tempfile("pj-err-$$-XXXXXX", TMPDIR => 1, UNLINK => 1);
 
     my $pid = fork();
     die "fork failed: $!" unless defined $pid;
