@@ -1741,6 +1741,77 @@ sub_emit_cmp_f64(ir_ctx *ctx, OPCODE t, ir_ref a, ir_ref b)
     }
 }
 
+static bool
+sub_var_read_in_op(pTHX_ const OP *op, PADOFFSET padix)
+{
+    switch (op->op_type) {
+    case OP_PADSV:
+    case OP_AELEMFAST_LEX:
+        return (op->op_targ == padix) ? TRUE : FALSE;
+    case OP_MULTIDEREF: {
+        JitSubMderefPlan mp;
+        U16 s;
+        if (!sub_decode_multideref(aTHX_ (OP *)op, &mp)) {
+            return TRUE;
+        }
+        for (s = 0; s < mp.num_steps; s++) {
+            if (mp.steps[s].root_padix == padix
+                || mp.steps[s].idx_padix == padix) {
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    case OP_MULTICONCAT:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static bool
+sub_var_used_after(pTHX_ const SubCtx *sc, U16 b_idx, const OP *after_op,
+                   PADOFFSET padix)
+{
+    bool vis[JIT_SUB_MAX_BLOCKS];
+    U16  q[JIT_SUB_MAX_BLOCKS];
+    U16  qh = 0, qt = 0;
+    const OP *o;
+    U8 k;
+
+    for (o = after_op ? after_op->op_next : NULL; o != NULL; o = o->op_next) {
+        if (sub_find_block(sc, o) >= 0) break;
+        if (sub_var_read_in_op(aTHX_ o, padix)) return TRUE;
+        if (o->op_type == OP_RETURN || o->op_type == OP_LEAVESUB) break;
+    }
+
+    memset(vis, 0, sizeof(vis));
+    for (k = 0; k < sc->blocks[b_idx].num_succs; k++) {
+        U16 nb = sc->blocks[b_idx].succ[k];
+        if (nb < sc->num_blocks && !vis[nb]) {
+            vis[nb] = TRUE;
+            q[qt++] = nb;
+        }
+    }
+    while (qh < qt) {
+        U16 cur = q[qh++];
+        const SubBlock *cb = &sc->blocks[cur];
+        for (o = cb->leader_op; o != NULL; o = o->op_next) {
+            if (o != cb->leader_op && sub_find_block(sc, o) >= 0) break;
+            if (sub_var_read_in_op(aTHX_ o, padix)) return TRUE;
+            if (o->op_type == OP_RETURN || o->op_type == OP_LEAVESUB) break;
+        }
+        for (k = 0; k < cb->num_succs; k++) {
+            U16 nb = cb->succ[k];
+            if (nb < sc->num_blocks && !vis[nb]) {
+                vis[nb] = TRUE;
+                q[qt++] = nb;
+            }
+        }
+    }
+    return FALSE;
+}
+
 static void *
 sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_cnt)
 {
@@ -2370,8 +2441,10 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     ir_ref rv_in, cont, ok, if_fail;
                     ir_ref rhs_r = stk[sp - 1].ref;
                     JitType rhs_t = stk[sp - 1].type;
+                    ir_ref key_ref = IR_UNUSED, hash_ref = IR_UNUSED, idx_r = IR_UNUSED;
+                    I32 rv_v = -1;
                     if (st->root_padix != 0) {
-                        I32 rv_v = sub_find_var(sc, st->root_padix);
+                        rv_v = sub_find_var(sc, st->root_padix);
                         if (rv_v < 0 || cur_vars[rv_v] == IR_UNUSED
                             || sc->vars[rv_v].type != JT_SV) {
                             ir_free(ctx);
@@ -2388,10 +2461,6 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     }
                     cont = sub_emit_rv_to_container(ctx, rv_in, is_hv);
                     if (is_hv) {
-                        void *helper = (rhs_t == JT_F64) ? (void *)jit_hv_store_nv
-                                     : ((rhs_t == JT_SV) ? (void *)jit_hv_store_sv
-                                                         : (void *)jit_hv_store_iv);
-                        ir_ref key_ref, hash_ref;
                         if (st->is_const_idx) {
                             HEK *hek = SvSHARED_HEK_FROM_PV(SvPVX_const(st->key_sv));
                             key_ref  = ir_CONST_ADDR(st->key_sv);
@@ -2407,19 +2476,8 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                             key_ref  = cur_vars[kv];
                             hash_ref = ir_CONST_U32(0);
                         }
-#ifdef MULTIPLICITY
-                        ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(helper),
-                                       thx_ref, cont, key_ref, hash_ref, rhs_r);
-#else
-                        ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(helper),
-                                       cont, key_ref, hash_ref, rhs_r);
-#endif
                     }
                     else {
-                        ir_ref idx_r;
-                        void *helper = (rhs_t == JT_F64) ? (void *)jit_av_store_nv
-                                     : ((rhs_t == JT_SV) ? (void *)jit_av_store_sv
-                                                         : (void *)jit_av_store_iv);
                         if (st->is_const_idx) {
                             idx_r = ir_CONST_I64((I64)st->av_const_idx);
                         }
@@ -2440,6 +2498,64 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                                 return NULL;
                             }
                         }
+                    }
+                    /*
+                     * Snapshot any live borrowed JT_SV lexical variable (locals
+                     * and copied params with padix != 0) that is still read
+                     * after this store. Without this, patterns like
+                     * `my $old = $self->{$k}; $self->{$k} = $v; return $old`
+                     * (e.g. HTTP::Message::_elem) alias HeVAL(he) and return
+                     * the overwritten value instead of the pre-write copy.
+                     */
+                    {
+                        U16 sv_i;
+                        for (sv_i = 0; sv_i < sc->num_vars; sv_i++) {
+                            if (sv_i >= sc->argc && sv_i < JIT_SUB_MAX_ARGS) continue;
+                            if (sc->vars[sv_i].type != JT_SV
+                                || cur_vars[sv_i] == IR_UNUSED
+                                || sc->vars[sv_i].is_outer
+                                || sc->vars[sv_i].padix == 0) {
+                                continue;
+                            }
+                            if (!sub_var_used_after(aTHX_ sc, b_idx, sa_op,
+                                                    sc->vars[sv_i].padix)) {
+                                continue;
+                            }
+                            {
+                                ir_ref snap, if_bad;
+#ifdef MULTIPLICITY
+                                snap = ir_CALL_2(IR_ADDR,
+                                                 ir_CONST_ADDR(jit_sv_mortalcopy_nomagic),
+                                                 thx_ref, cur_vars[sv_i]);
+#else
+                                snap = ir_CALL_1(IR_ADDR,
+                                                 ir_CONST_ADDR(jit_sv_mortalcopy_nomagic),
+                                                 cur_vars[sv_i]);
+#endif
+                                if_bad = ir_IF(ir_EQ(snap, ir_CONST_ADDR(NULL)));
+                                ir_IF_TRUE_cold(if_bad);
+                                ir_RETURN(ir_CONST_BOOL(0));
+                                ir_IF_FALSE(if_bad);
+                                cur_vars[sv_i] = snap;
+                            }
+                        }
+                    }
+                    if (is_hv) {
+                        void *helper = (rhs_t == JT_F64) ? (void *)jit_hv_store_nv
+                                     : ((rhs_t == JT_SV) ? (void *)jit_hv_store_sv
+                                                         : (void *)jit_hv_store_iv);
+#ifdef MULTIPLICITY
+                        ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(helper),
+                                       thx_ref, cont, key_ref, hash_ref, rhs_r);
+#else
+                        ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(helper),
+                                       cont, key_ref, hash_ref, rhs_r);
+#endif
+                    }
+                    else {
+                        void *helper = (rhs_t == JT_F64) ? (void *)jit_av_store_nv
+                                     : ((rhs_t == JT_SV) ? (void *)jit_av_store_sv
+                                                         : (void *)jit_av_store_iv);
 #ifdef MULTIPLICITY
                         ok = ir_CALL_5(IR_BOOL, ir_CONST_ADDR(helper),
                                        thx_ref, cont, idx_r, rhs_r, ir_CONST_ADDR(NULL));
@@ -2453,7 +2569,9 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     ir_RETURN(ir_CONST_BOOL(0));
                     ir_IF_FALSE(if_fail);
                     did_mem_write = TRUE;
-                    written_root_sv = is_hv ? rv_in : IR_UNUSED;
+                    written_root_sv = is_hv
+                        ? ((rv_v >= 0) ? cur_vars[rv_v] : rv_in)
+                        : IR_UNUSED;
                     if ((sa_op->op_flags & OPf_WANT) == OPf_WANT_VOID) {
                         sp--;
                     }

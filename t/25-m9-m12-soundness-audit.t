@@ -390,4 +390,50 @@ Perl::JIT::enable();
        'P2-14: unrelated PL_sub_generation bump refreshes call guard with zero bailouts');
 }
 
+# ---------------------------------------------------------------------------
+# P0: Stateless sub-JIT pre-write snapshot (HTTP::Message::_elem pattern)
+# ---------------------------------------------------------------------------
+{
+    package Audit::ElemObj {
+        sub new ($class, $v) { bless { _method => $v }, $class }
+        sub _elem {
+            my $self = shift;
+            my $elem = shift;
+            my $old  = $self->{$elem};
+            $self->{$elem} = $_[0] if @_;
+            return $old;
+        }
+        sub swap_param ($self, $old_arg, $new_val) {
+            $self->{_method} = $new_val;
+            return $old_arg;
+        }
+    }
+
+    my $obj = Audit::ElemObj->new('GET');
+    for (1 .. 60) {
+        my $g = $obj->_elem('_method');
+        die "unexpected $g" if $g ne 'GET';
+    }
+    is($obj->_elem('_method', 'DELETE'), 'GET',
+       'stateless sub-JIT _elem setter returns pre-write $old instead of overwritten value');
+    is($obj->_elem('_method'), 'DELETE',
+       'stateless sub-JIT _elem setter stored new value');
+
+    # Also test direct loop-JIT call to _elem setter and aliased param copy
+    my @seen;
+    my $obj2 = Audit::ElemObj->new('A');
+    for my $k (1 .. 60) {
+        push @seen, $obj2->_elem('_method', "V$k");
+    }
+    is($seen[0],  'A',   'direct loop call to _elem returns initial old value');
+    is($seen[-1], 'V59', 'direct loop call to _elem returns previous iteration value');
+    is($obj2->_elem('_method'), 'V60', 'final stored value exact');
+
+    my $obj3 = Audit::ElemObj->new('ORIG');
+    for (1 .. 60) { $obj3->swap_param('X', 'ORIG'); }
+    is($obj3->swap_param($obj3->{_method}, 'UPDATED'), 'ORIG',
+       'copied lexical parameter is not clobbered when aliasing mutated hash slot');
+    is($obj3->{_method}, 'UPDATED', 'hash slot updated');
+}
+
 done_testing();

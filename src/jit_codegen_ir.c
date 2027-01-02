@@ -1141,6 +1141,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 fn_use_rc_guard = TRUE;
                 if (cr && (cr->sub_flags & JIT_SUB_HAS_MEM_WRITE)) {
                     fn_has_mem_store = TRUE;
+                    fn_has_mortals   = TRUE;
                 }
             }
             if (op == JIR_CALL_PERL) {
