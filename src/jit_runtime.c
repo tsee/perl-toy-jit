@@ -657,7 +657,8 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
         return reg->orig_ppaddr(aTHX);
     }
     if ((reg->sub_flags & JIT_SUB_EXACT_ARITY)
-        && UNLIKELY(actual_argc != (SSize_t)reg->sub_argc)) {
+        && UNLIKELY(actual_argc < (SSize_t)reg->sub_min_argc
+                    || actual_argc > (SSize_t)reg->sub_argc)) {
         jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }

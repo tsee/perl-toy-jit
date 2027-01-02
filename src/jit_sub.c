@@ -331,6 +331,9 @@ sub_parse_prologue(pTHX_ SubCtx *sc, OP *entry_op, CV *cv)
             if ((op->op_flags & OPf_KIDS) || !st || st->op_type != OP_PADSV_STORE
                 || !(st->op_private & OPpLVAL_INTRO) || st->op_targ == 0
                 || cnt >= JIT_SUB_MAX_ARGS) {
+                if (cnt > 0) {
+                    break;
+                }
                 return FALSE;
             }
             sc->vars[cnt++].padix = st->op_targ;
@@ -344,8 +347,41 @@ sub_parse_prologue(pTHX_ SubCtx *sc, OP *entry_op, CV *cv)
             }
         }
         if (cnt == 0 || !op) return FALSE;
-        sc->argc        = cnt;
         sc->init_shifts = cnt;
+        /* M24: support mixed `my $self = shift; my ($a, $b) = @_;` */
+        if (op->op_type == OP_PADRANGE
+            && (op->op_private & OPpLVAL_INTRO)
+            && (op->op_flags & OPf_SPECIAL)) {
+            U8 cnt2 = (U8)(op->op_private & OPpPADRANGE_COUNTMASK);
+            OP *aassign = op->op_next;
+            PADNAMELIST *pnl = CvPADLIST(cv) ? PadlistNAMES(CvPADLIST(cv)) : NULL;
+            if (pnl && cnt2 >= 1 && (U8)(cnt + cnt2) <= JIT_SUB_MAX_ARGS
+                && op->op_targ != 0
+                && aassign && aassign->op_type == OP_AASSIGN
+                && !(aassign->op_flags & OPf_MOD)
+                && !(aassign->op_private & OPpASSIGN_COMMON_AGG)
+                && (aassign->op_flags & OPf_WANT) == OPf_WANT_VOID
+                && aassign->op_next) {
+                bool all_scalar = TRUE;
+                for (i = 0; i < cnt2; i++) {
+                    PADOFFSET pix = op->op_targ + i;
+                    PADNAME *pn = (pix <= (PADOFFSET)PadnamelistMAX(pnl))
+                                  ? PadnamelistARRAY(pnl)[pix] : NULL;
+                    if (!pn || !PadnamePV(pn) || PadnamePV(pn)[0] != '$') {
+                        all_scalar = FALSE;
+                        break;
+                    }
+                }
+                if (all_scalar) {
+                    for (i = 0; i < cnt2; i++) {
+                        sc->vars[cnt + i].padix = op->op_targ + i;
+                    }
+                    cnt = (U8)(cnt + cnt2);
+                    op  = aassign->op_next;
+                }
+            }
+        }
+        sc->argc        = cnt;
         sc->min_argc    = 0;
         sc->is_variadic = TRUE;
         sc->body_start  = op;

@@ -370,3 +370,18 @@ Revision history for Perl::JIT
         non-cold return/loop terminators are reachable from entry.
       - Eliminates >99.9% of CPAN mid-deopt storms (131k -> 64 across the
         5 new CPAN workloads); add t/38-m23-adaptive-circuit-breakers.t.
+    - M24: classic Perl 5 method prologs, default assignments, and optional
+      signatures:
+      - Support mixed `my $self = shift; my ($a, $b) = @_;` prologs and
+        break cleanly on non-plain subsequent `shift` (e.g. `my $x = shift
+        // 10`) in both stateless jit_sub.c and stateful jit_stateful_sub.c.
+      - Add in-body OP_SHIFT with per-block `cur_shifts` tracking (adjusting
+        scalar(@_), $_[k], cold-deopt @_ shifting, and loop sites) to
+        jit_stateful_sub.c.
+      - Add OP_DORASSIGN (`//=`) and OP_ORASSIGN (`||=`) plus backwards
+        OP_SASSIGN (`OPpASSIGN_BACKWARDS`) in void and scalar contexts to
+        jit_stateful_sub.c.
+      - Support Perl 5.44 OP_MULTIPARAM optional signature defaults (`=`,
+        `//=`, `||=`) via OP_PARAMTEST / OP_PARAMSTORE / OP_LINESEQ and
+        `sub_min_argc..sub_argc` arity range guards.
+      - Add t/39-m24-classic-prologs-and-defaults.t (34 tests).
