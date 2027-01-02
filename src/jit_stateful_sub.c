@@ -1042,6 +1042,16 @@ ssub_discover_from(pTHX_ SsubCtx *sc, OP *op, COP *cur_cop, U16 depth,
             if ((op->op_private & OPpTARGET_MY) || (op->op_flags & OPf_MOD)) return FALSE;
             if ((op->op_flags & OPf_STACKED) && t != OP_ADD) return FALSE;
             break;
+        case OP_BIT_AND:
+        case OP_BIT_OR:
+        case OP_BIT_XOR:
+        case OP_NBIT_AND:
+        case OP_NBIT_OR:
+        case OP_NBIT_XOR:
+            if ((op->op_private & OPpTARGET_MY) || (op->op_flags & (OPf_MOD | OPf_STACKED))) {
+                return FALSE;
+            }
+            break;
         case OP_SUBSTR: {
             int argc = 0;
             OP *k;
@@ -4005,6 +4015,120 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
                 }
                 else {
                     sp--;
+                }
+                op = op->op_next;
+                break;
+            }
+
+            case OP_BIT_AND:
+            case OP_BIT_OR:
+            case OP_BIT_XOR:
+            case OP_NBIT_AND:
+            case OP_NBIT_OR:
+            case OP_NBIT_XOR: {
+                bool legacy_str_chk = (t == OP_BIT_AND || t == OP_BIT_OR || t == OP_BIT_XOR)
+                                    ? TRUE : FALSE;
+                ir_ref lv, rv, if_neg, res;
+                if (sp < 2) goto compile_fail;
+                if (stk[sp - 2].type == JT_I64) {
+                    lv = stk[sp - 2].ref;
+                }
+                else if (stk[sp - 2].type == JT_SV) {
+                    ir_ref ok, if_fail;
+                    if (legacy_str_chk) {
+                        ir_ref lf = ir_LOAD_U32(ir_ADD_OFFSET(stk[sp - 2].ref,
+                                                (intptr_t)JIT_OFF_SV_FLAGS));
+                        ir_ref if_pok = ir_IF(ir_NE(ir_AND_U32(lf, ir_CONST_U32(SVf_POK)),
+                                                    ir_CONST_U32(0)));
+                        ir_IF_TRUE_cold(if_pok);
+                        ssub_emit_cold_deopt(ctx, thx_ref, cv_ref, op, cur_cop,
+                                             has_locals, old_comppad_slot, old_curpad_slot,
+                                             old_depth_slot, bdepth, cur_shifts, reg,
+                                             deopt_val_buf, deopt_type_buf, deopt_mark_buf,
+                                             stk, sp, mark_base, mark_sp, out_ret_ref);
+                        ir_IF_FALSE(if_pok);
+                    }
+#ifdef MULTIPLICITY
+                    ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_unbox_iv_opt),
+                                   thx_ref, stk[sp - 2].ref, tmp_iv_slot);
+#else
+                    ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_unbox_iv_opt),
+                                   stk[sp - 2].ref, tmp_iv_slot);
+#endif
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
+                    ssub_emit_cold_deopt(ctx, thx_ref, cv_ref, op, cur_cop,
+                                         has_locals, old_comppad_slot, old_curpad_slot,
+                                         old_depth_slot, bdepth, cur_shifts, reg,
+                                         deopt_val_buf, deopt_type_buf, deopt_mark_buf,
+                                         stk, sp, mark_base, mark_sp, out_ret_ref);
+                    ir_IF_FALSE(if_fail);
+                    lv = ir_LOAD_I64(tmp_iv_slot);
+                }
+                else {
+                    goto compile_fail;
+                }
+                if (stk[sp - 1].type == JT_I64) {
+                    rv = stk[sp - 1].ref;
+                }
+                else if (stk[sp - 1].type == JT_SV) {
+                    ir_ref ok, if_fail;
+                    if (legacy_str_chk) {
+                        ir_ref rf = ir_LOAD_U32(ir_ADD_OFFSET(stk[sp - 1].ref,
+                                                (intptr_t)JIT_OFF_SV_FLAGS));
+                        ir_ref if_pok = ir_IF(ir_NE(ir_AND_U32(rf, ir_CONST_U32(SVf_POK)),
+                                                    ir_CONST_U32(0)));
+                        ir_IF_TRUE_cold(if_pok);
+                        ssub_emit_cold_deopt(ctx, thx_ref, cv_ref, op, cur_cop,
+                                             has_locals, old_comppad_slot, old_curpad_slot,
+                                             old_depth_slot, bdepth, cur_shifts, reg,
+                                             deopt_val_buf, deopt_type_buf, deopt_mark_buf,
+                                             stk, sp, mark_base, mark_sp, out_ret_ref);
+                        ir_IF_FALSE(if_pok);
+                    }
+#ifdef MULTIPLICITY
+                    ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_unbox_iv_opt),
+                                   thx_ref, stk[sp - 1].ref, tmp_iv_slot);
+#else
+                    ok = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_sv_unbox_iv_opt),
+                                   stk[sp - 1].ref, tmp_iv_slot);
+#endif
+                    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_fail);
+                    ssub_emit_cold_deopt(ctx, thx_ref, cv_ref, op, cur_cop,
+                                         has_locals, old_comppad_slot, old_curpad_slot,
+                                         old_depth_slot, bdepth, cur_shifts, reg,
+                                         deopt_val_buf, deopt_type_buf, deopt_mark_buf,
+                                         stk, sp, mark_base, mark_sp, out_ret_ref);
+                    ir_IF_FALSE(if_fail);
+                    rv = ir_LOAD_I64(tmp_iv_slot);
+                }
+                else {
+                    goto compile_fail;
+                }
+                /* Guard non-negative operands for exact Perl unsigned bitwise semantics */
+                if_neg = ir_IF(ir_LT(ir_OR_I64(lv, rv), ir_CONST_I64(0)));
+                ir_IF_TRUE_cold(if_neg);
+                ssub_emit_cold_deopt(ctx, thx_ref, cv_ref, op, cur_cop,
+                                     has_locals, old_comppad_slot, old_curpad_slot,
+                                     old_depth_slot, bdepth, cur_shifts, reg,
+                                     deopt_val_buf, deopt_type_buf, deopt_mark_buf,
+                                     stk, sp, mark_base, mark_sp, out_ret_ref);
+                ir_IF_FALSE(if_neg);
+                res = (t == OP_BIT_AND || t == OP_NBIT_AND) ? ir_AND_I64(lv, rv)
+                    : (t == OP_BIT_OR  || t == OP_NBIT_OR)  ? ir_OR_I64(lv, rv)
+                    : ir_XOR_I64(lv, rv);
+                sp -= 2;
+                if ((op->op_flags & OPf_WANT) != OPf_WANT_VOID) {
+                    stk[sp].ref        = res;
+                    stk[sp].type       = JT_I64;
+                    stk[sp].is_lval    = FALSE;
+                    stk[sp].is_outer   = FALSE;
+                    stk[sp].is_scratch = FALSE;
+                    stk[sp].is_const   = FALSE;
+                    stk[sp].padix      = 0;
+                    stk[sp].outer_sv   = NULL;
+                    sp++;
                 }
                 op = op->op_next;
                 break;

@@ -737,6 +737,7 @@ mg_discover_from(pTHX_ MgCtx *mc, OP *op, COP *cur_cop, U16 depth, bool seen_cal
 
         switch (t) {
         case OP_PUSHMARK:
+        case OP_LIST:
             mc->ops[mc->num_ops++] = op;
             op = op->op_next;
             continue;
@@ -1536,6 +1537,14 @@ jit_compile_mapgrep_entry(pTHX_ JitEntry *entry)
                 case OP_PUSHMARK:
                     if (mark_sp >= 4) goto compile_fail;
                     mark_base[mark_sp++] = sp;
+                    op = op->op_next;
+                    break;
+                case OP_LIST:
+                    if (!mc.is_map || mark_sp < 1
+                        || (op->op_flags & OPf_WANT) != OPf_WANT_LIST) {
+                        goto compile_fail;
+                    }
+                    mark_sp--;
                     op = op->op_next;
                     break;
 
@@ -2350,64 +2359,71 @@ jit_compile_mapgrep_entry(pTHX_ JitEntry *entry)
                 }
             }
 
-            /* Normal block exit reaching while_op with 1 body result on stack */
+            /* Normal block exit reaching while_op with body result(s) on stack */
             if (!terminated && op == mc.while_op) {
-                MgVal res_v;
                 ir_ref new_cnt = cnt_phi;
-                if (sp != 1 || mark_sp != 0 || n_iter_done >= MG_MAX_BLOCKS * 2) goto compile_fail;
-                res_v = stk[0];
+                if (mark_sp != 0 || n_iter_done >= MG_MAX_BLOCKS * 2) goto compile_fail;
                 if (mc.is_map) {
+                    int k;
+                    if (sp < 1 || sp > 4) goto compile_fail;
                     if (mc.want == OPf_WANT_SCALAR) {
-                        new_cnt = ir_ADD_I64(cnt_phi, ir_CONST_I64(1));
+                        new_cnt = ir_ADD_I64(cnt_phi, ir_CONST_I64((I64)sp));
                     }
                     else if (mc.want == OPf_WANT_LIST) {
-                        if (res_v.type == JT_I64) {
+                        for (k = 0; k < sp; k++) {
+                            MgVal res_v = stk[k];
+                            if (res_v.type == JT_I64) {
 #ifdef MULTIPLICITY
-                            ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_mg_push_iv),
-                                      thx_ref, out_av_ref, res_v.ref);
+                                ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_mg_push_iv),
+                                          thx_ref, out_av_ref, res_v.ref);
 #else
-                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_mg_push_iv),
-                                      out_av_ref, res_v.ref);
+                                ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_mg_push_iv),
+                                          out_av_ref, res_v.ref);
 #endif
-                        }
-                        else if (res_v.type == JT_F64) {
+                            }
+                            else if (res_v.type == JT_F64) {
 #ifdef MULTIPLICITY
-                            ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_mg_push_nv),
-                                      thx_ref, out_av_ref, res_v.ref);
+                                ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_mg_push_nv),
+                                          thx_ref, out_av_ref, res_v.ref);
 #else
-                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_mg_push_nv),
-                                      out_av_ref, res_v.ref);
+                                ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_mg_push_nv),
+                                          out_av_ref, res_v.ref);
 #endif
-                        }
-                        else if (res_v.type == JT_BOOL) {
+                            }
+                            else if (res_v.type == JT_BOOL) {
 #ifdef MULTIPLICITY
-                            ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_mg_push_bool),
-                                      thx_ref, out_av_ref, res_v.ref);
+                                ir_CALL_3(IR_VOID, ir_CONST_ADDR(jit_mg_push_bool),
+                                          thx_ref, out_av_ref, res_v.ref);
 #else
-                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_mg_push_bool),
-                                      out_av_ref, res_v.ref);
+                                ir_CALL_2(IR_VOID, ir_CONST_ADDR(jit_mg_push_bool),
+                                          out_av_ref, res_v.ref);
 #endif
-                        }
-                        else {
-                            void *pfn = res_v.is_alias_sv
-                                      ? (void *)jit_mg_push_sv_alias
-                                      : (void *)jit_mg_push_sv_callout;
+                            }
+                            else {
+                                void *pfn = res_v.is_alias_sv
+                                          ? (void *)jit_mg_push_sv_alias
+                                          : (void *)jit_mg_push_sv_callout;
 #ifdef MULTIPLICITY
-                            ir_CALL_3(IR_VOID, ir_CONST_ADDR(pfn),
-                                      thx_ref, out_av_ref, res_v.ref);
+                                ir_CALL_3(IR_VOID, ir_CONST_ADDR(pfn),
+                                          thx_ref, out_av_ref, res_v.ref);
 #else
-                            ir_CALL_2(IR_VOID, ir_CONST_ADDR(pfn),
-                                      out_av_ref, res_v.ref);
+                                ir_CALL_2(IR_VOID, ir_CONST_ADDR(pfn),
+                                          out_av_ref, res_v.ref);
 #endif
+                            }
                         }
                     }
                 }
                 else {
                     /* grep: keep elem_sv iff body result is truthy */
-                    ir_ref keep = (!is_pure && res_v.type == JT_SV && !res_v.is_alias_sv)
-                                ? mg_eval_truthy_postcall(ctx, thx_ref, res_v,
-                                                          throw_jr_slot, &throw_list)
-                                : mg_eval_truthy(&se, res_v);
+                    MgVal res_v;
+                    ir_ref keep;
+                    if (sp != 1) goto compile_fail;
+                    res_v = stk[0];
+                    keep = (!is_pure && res_v.type == JT_SV && !res_v.is_alias_sv)
+                         ? mg_eval_truthy_postcall(ctx, thx_ref, res_v,
+                                                   throw_jr_slot, &throw_list)
+                         : mg_eval_truthy(&se, res_v);
                     if (mc.want == OPf_WANT_SCALAR) {
                         new_cnt = ir_ADD_I64(cnt_phi, ir_ZEXT_I64(keep));
                     }

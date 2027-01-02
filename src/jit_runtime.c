@@ -1349,6 +1349,12 @@ jit_rpeep_cb(pTHX_ OP *o)
                          && PL_curpad && cGVOPx_gv(cur) == PL_defgv) {
                     jit_table_register_candidate(aTHX_ cur);
                 }
+                else if (cur->op_type == OP_PUSHMARK
+                         && cur->op_next
+                         && (cur->op_next->op_type == OP_MULTIDEREF
+                             || cur->op_next->op_type == OP_AELEMFAST)) {
+                    jit_table_register_candidate(aTHX_ cur);
+                }
             }
         }
     }
@@ -1372,7 +1378,7 @@ jit_opfree_cb(pTHX_ OP *o)
             || o->op_type == OP_SHIFT || o->op_type == OP_MULTIDEREF
             || o->op_type == OP_GV || o->op_type == OP_AELEMFAST
             || o->op_type == OP_AELEMFAST_LEX || o->op_type == OP_PADAV
-            || o->op_type == OP_NULL) {
+            || o->op_type == OP_PUSHMARK || o->op_type == OP_NULL) {
             jit_table_evict_op(aTHX_ o);
         }
         else if (jit_atomic_load_u32(&g_num_slots) > 0) {

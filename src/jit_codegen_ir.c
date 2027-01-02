@@ -284,6 +284,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         || entry->entry_op->op_type == OP_GREPSTART) {
         return jit_compile_mapgrep_entry(aTHX_ entry);
     }
+    if (entry->entry_op->op_type == OP_PUSHMARK) {
+        return jit_compile_stateful_sub_entry(aTHX_ entry);
+    }
     if (entry->entry_op->op_type == OP_MULTIPARAM
         || entry->entry_op->op_type == OP_PADRANGE
         || entry->entry_op->op_type == OP_SHIFT

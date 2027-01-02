@@ -435,3 +435,16 @@ Revision history for Perl::JIT
         negative/NaN bailout guard) to jit_mapgrep.c (compiling
         Statistics::Descriptive/Full.pm's `map { $_**2 } @$aref`).
       - Add t/41-m26-tok-rx-sprintf-math.t (22 tests).
+    - M27: multi-item pure map, OO forwarding methods, and stateful sub
+      bitwise ops:
+      - Support 1..4-item pure map bodies (`map { $_ => 1 }`, `map { $_ =>
+        expr }`, `map { ($_, $_ + 1, ...) }`) and OP_LIST in jit_mapgrep.c,
+        compiling `%set = map { $_ => 1 } @list` patterns (eliminating
+        ~2,700 mg_lower rejections across Mojolicious/YAML::PP/CPAN).
+      - Register OP_PUSHMARK -> OP_MULTIDEREF/OP_AELEMFAST sub-entry
+        forwarding methods (e.g. `sub directed { !$_[0]->[1]->_is_UNORD }`
+        in Graph.pm) in jit_rpeep_cb/jit_opfree_cb/jit_compile_entry.
+      - Support OP_BIT_AND/OR/XOR and OP_NBIT_AND/OR/XOR in
+        jit_stateful_sub.c with non-negative unsigned-bitwise guards and
+        legacy SVf_POK string-bitwise guards.
+      - Add t/42-m27-multi-map-forwarding-bitwise.t (22 tests).
