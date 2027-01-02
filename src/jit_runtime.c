@@ -2342,22 +2342,16 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
     if (snap->has_saved_curpm) {
         PL_curpm = inner_curpm;
     }
-    if (snap->block_depth > 0) {
-        U8 bd;
-        for (bd = 0; bd < snap->block_depth; bd++) {
-            PERL_CONTEXT *bcx = cx_pushblock(CXt_BLOCK, G_VOID, PL_stack_sp, PL_savestack_ix);
-            if (snap->has_saved_curpm) {
-                bcx->blk_oldpm = (PMOP *)live_vals[snap->saved_curpm_val_idx + 1 + bd].sv;
-            }
-        }
-    }
 
     /* 2. Restore active loop-body COP */
     if (snap->resume_cop) {
         PL_curcop = snap->resume_cop;
     }
 
-    /* 3. Materialize dirty pad lexicals & object fields */
+    /* 3. Materialize dirty pad lexicals & object fields BEFORE pushing inner
+     *    CXt_BLOCK frames, so save_clearsv() for loop-body `my` locals belongs
+     *    to the CXt_LOOP_* savestack scope rather than an inner if/elsif block
+     *    whose OP_LEAVE would prematurely wipe them out mid-iteration. */
     for (i = 0; i < snap->num_slots; i++) {
         const DeoptSlot *s = &snap->slots[i];
         switch (s->kind) {
@@ -2403,6 +2397,16 @@ jit_deopt_materialize(pTHX_ const DeoptSnapshot *snap, const JitValue *live_vals
         case DEOPT_DEST_STACK_SV:
             n_stack++;
             break;
+        }
+    }
+
+    if (snap->block_depth > 0) {
+        U8 bd;
+        for (bd = 0; bd < snap->block_depth; bd++) {
+            PERL_CONTEXT *bcx = cx_pushblock(CXt_BLOCK, G_VOID, PL_stack_sp, PL_savestack_ix);
+            if (snap->has_saved_curpm) {
+                bcx->blk_oldpm = (PMOP *)live_vals[snap->saved_curpm_val_idx + 1 + bd].sv;
+            }
         }
     }
 

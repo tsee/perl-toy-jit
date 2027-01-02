@@ -437,4 +437,49 @@ package M21::OverStr {
     is($jit_pos, $ref_pos, 'read-only pos($s) = 1 matches Perl pos value');
 }
 
+# 10. Regression test (YAML::PP::Render): deopt inside inner if/elsif block
+#     (block_depth >= 1) MUST NOT wipe out depth-0 loop-body `my` locals on OP_LEAVE!
+{
+    my $render_like = sub ($lines, $sep_ref) {
+        my $out  = "";
+        my $prev = "START";
+        for my $i (0 .. $#$lines) {
+            my $line = $lines->[$i];
+            my $type = $line eq ""
+                ? "EMPTY"
+                : $line =~ /\A[ \t]/
+                    ? "MORE"
+                    : "CONTENT";
+            if ($prev eq "CONTENT") {
+                if ($type eq "CONTENT") {
+                    # Force a mid-deopt on UTF-8 / magic inside block_depth >= 1
+                    $out .= $$sep_ref;
+                }
+                else {
+                    $out .= "\n";
+                }
+            }
+            $out .= $line;
+            $prev = $type;
+        }
+        return $out;
+    };
+
+    my $sp = " ";
+    for (1 .. 120) {
+        $render_like->(["aa", "bb", " cc"], \$sp);
+    }
+    my $utf_sep = chr(0x00B7);
+    my @warns;
+    my $res;
+    {
+        local $SIG{__WARN__} = sub { push @warns, $_[0] };
+        $res = $render_like->(["aa", "bb", "cc", " dd"], \$utf_sep);
+    }
+    is($res, "aa" . $utf_sep . "bb" . $utf_sep . "cc\n dd",
+       'deopt inside inner block preserves depth-0 loop-local $line and $type');
+    is(scalar(@warns), 0,
+       'zero uninitialized warnings after inner-block deopt');
+}
+
 done_testing();

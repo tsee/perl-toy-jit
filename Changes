@@ -319,5 +319,9 @@ Revision history for Perl::JIT
         expansion and format/warning safety guards.
       - Allow non-GMG regex_global magic on read-only JT_SV variables and
         clean regex_global/utf8 cache magic in jit_sv_clear_padlocal().
-      - Add t/36-m21-regex-loops-and-builtins.t (52 tests) and Tier D
+      - Soundness: materialize loop-local pad slots and save_clearsv() in
+        jit_deopt_materialize() before pushing inner CXt_BLOCK frames so
+        exiting an inner if/elsif block after mid-deopt does not wipe out
+        depth-0 loop-body `my` locals (found by YAML::PP::Render).
+      - Add t/36-m21-regex-loops-and-builtins.t (54 tests) and Tier D
         benchmark bench/macro/d_lexer_tokenizer.pl.
