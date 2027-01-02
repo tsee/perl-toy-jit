@@ -154,6 +154,44 @@ typedef struct JitStatefulFrame {
     SV                      *ret_sv;
 } JitStatefulFrame;
 
+typedef struct JitStatefulDeoptArgs {
+    CV              *cv;
+    OP              *deopt_op;
+    COP             *deopt_cop;
+    PAD             *saved_comppad;
+    SV             **saved_curpad;
+    const PADOFFSET *locals;
+    const JitValue  *stk_vals;
+    const U8        *stk_types;
+    const U8        *mark_offs;
+    JitStatefulRet  *ret;
+    I32              saved_depth;
+    U16              num_locals;
+    U8               bdepth;
+    U8               prologue_shifted;
+    U8               n_stk;
+    U8               n_marks;
+    U8               has_locals;
+} JitStatefulDeoptArgs;
+
+typedef struct JitLoopWrapperFinishArgs {
+    JitSubSlot       *slot;
+    JitRegion        *lreg;
+    CV               *cv;
+    OP               *next_op;
+    PAD              *saved_comppad;
+    SV              **saved_curpad;
+    OP               *saved_op;
+    COP              *saved_cop;
+    SSize_t           saved_sp;
+    JitStatefulFrame *saved_sf;
+} JitLoopWrapperFinishArgs;
+
+typedef union JitSlotScratch {
+    JitStatefulRet           sret;
+    JitLoopWrapperFinishArgs lw_finish;
+} JitSlotScratch;
+
 struct JitSubSlot {
     OP               *first_op;
     CV               *callee_cv;
@@ -516,6 +554,7 @@ I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   const JitValue *stk_vals, const U8 *stk_types, U8 n_stk,
                                   const U8 *mark_offs, U8 n_marks,
                                   JitStatefulRet *ret);
+I32        jit_stateful_sub_deopt_args(pTHX_ const JitStatefulDeoptArgs *a);
 I32        jit_call_slot_0arg(pTHX_ JitPerlCallRuntime *site, SV **out_sv);
 I32        jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRet *ret);
 I32        jit_call_slot_narg(pTHX_ JitPerlCallRuntime *site,
@@ -528,12 +567,7 @@ SV        *jit_sv_newmortal_iv(pTHX_ IV val);
 bool       jit_sv_isa_check(pTHX_ SV *sv, SV *class_sv, IV *out_bool);
 SV        *jit_sv_blessed_str(pTHX_ SV *sv, SV *targ);
 SV        *jit_sv_reftype_str(pTHX_ SV *rv, SV *targ);
-I32        jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
-                                             CV *cv, OP *next_op,
-                                             PAD *saved_comppad, SV **saved_curpad,
-                                             OP *saved_op, COP *saved_cop,
-                                             SSize_t saved_sp,
-                                             JitStatefulFrame *saved_sf);
+I32        jit_slot_loop_wrapper_finish_cold(pTHX_ const JitLoopWrapperFinishArgs *a);
 void       jit_sv_refcnt_dec_slow(pTHX_ SV *sv);
 I32        jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                                  PAD *saved_comppad, SV **saved_curpad,

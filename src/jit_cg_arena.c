@@ -876,7 +876,8 @@ jit_emit_slot_fast(struct _ir_ctx *ctx, int32_t thx_ref,
         }
 
         ir_IF_FALSE(if_ssub);
-        if (!is_tail && rt->want_val == 0 && rt->argc == 0 && !slot->is_cloned) {
+        if (!is_tail && rt->want_val == 0 && rt->argc == 0 && !slot->is_cloned
+            && sret_slot != IR_UNUSED) {
             ir_ref if_lw = ir_IF(ir_EQ(kind_u8, ir_CONST_U8(JIT_SLOT_LOOP_WRAPPER)));
             ir_IF_FALSE_cold(if_lw);
             slow_ends[n_slow++] = ir_END();
@@ -991,23 +992,34 @@ jit_emit_slot_fast(struct _ir_ctx *ctx, int32_t thx_ref,
                     ir_ref saved_sp_idx = ir_SAR_I64(ir_SUB_I64(ir_BITCAST_I64(saved_sp_p),
                                                                 ir_BITCAST_I64(saved_sb_p)),
                                                      ir_CONST_I64(3));
-                    ir_ref fa[11];
-                    U32 nf = 0;
                     ir_ref fjr;
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, slot)),
+                             slot_ref);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, lreg)),
+                             reg_ref);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, cv)),
+                             cv_ref);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, next_op)),
+                             next_op);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, saved_comppad)),
+                             saved_cpad);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, saved_curpad)),
+                             saved_curp);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, saved_op)),
+                             saved_op);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, saved_cop)),
+                             saved_cop);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, saved_sp)),
+                             saved_sp_idx);
+                    ir_STORE(ir_ADD_OFFSET(sret_slot, (intptr_t)offsetof(JitLoopWrapperFinishArgs, saved_sf)),
+                             saved_sf_ref);
 #ifdef MULTIPLICITY
-                    fa[nf++] = thx_ref;
+                    fjr = ir_CALL_2(IR_I32, ir_CONST_ADDR(jit_slot_loop_wrapper_finish_cold),
+                                    thx_ref, sret_slot);
+#else
+                    fjr = ir_CALL_1(IR_I32, ir_CONST_ADDR(jit_slot_loop_wrapper_finish_cold),
+                                    sret_slot);
 #endif
-                    fa[nf++] = slot_ref;
-                    fa[nf++] = reg_ref;
-                    fa[nf++] = cv_ref;
-                    fa[nf++] = next_op;
-                    fa[nf++] = saved_cpad;
-                    fa[nf++] = saved_curp;
-                    fa[nf++] = saved_op;
-                    fa[nf++] = saved_cop;
-                    fa[nf++] = saved_sp_idx;
-                    fa[nf++] = saved_sf_ref;
-                    fjr = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_slot_loop_wrapper_finish_cold), nf, fa);
                     done_vals[n_done] = fjr;
                     done_ends[n_done] = ir_END();
                     n_done++;

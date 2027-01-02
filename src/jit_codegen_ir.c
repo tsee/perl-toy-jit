@@ -832,7 +832,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     }
     if (fn.num_perl_call_sites > 0) {
         pc_val_buf    = ir_ALLOCA(ir_CONST_I32((int32_t)(JIT_PERL_CALL_MAX_ARGS * sizeof(JitValue))));
-        sret_slot     = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(JitStatefulRet)));
+        sret_slot     = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(JitSlotScratch)));
         mut_iter_slot = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
     }
     if (fn.num_anon_sites > 0) {

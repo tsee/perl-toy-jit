@@ -4912,7 +4912,7 @@ static void ir_emit_return_int(ir_ctx *ctx, ir_ref ref, ir_insn *insn)
 
 	if (op2_reg != ret_reg) {
 		if (op2_reg != IR_REG_NONE && !IR_REG_SPILLED(op2_reg)) {
-			if (data->ra_data.cc->ext_ret_to_32bit && type != IR_BOOL && ir_type_size[type] < 4
+			if (data->ra_data.cc->ext_ret_to_32bit && ir_type_size[type] < 4
 			 && !IR_IS_CONST_REF(insn->op2)
 			 && ctx->ir_base[insn->op2].op != (IR_IS_TYPE_SIGNED(type) ? IR_SEXT : IR_ZEXT)) {
 				/* Darwin callers expect narrow integer results extended to 32 bits. */
@@ -4923,7 +4923,7 @@ static void ir_emit_return_int(ir_ctx *ctx, ir_ref ref, ir_insn *insn)
 		} else {
 			ir_emit_load(ctx, type, ret_reg, insn->op2);
 		}
-	} else if (data->ra_data.cc->ext_ret_to_32bit && type != IR_BOOL && ir_type_size[type] < 4
+	} else if (data->ra_data.cc->ext_ret_to_32bit && ir_type_size[type] < 4
 	 && !IR_IS_CONST_REF(insn->op2)
 	 && ctx->ir_base[insn->op2].op != (IR_IS_TYPE_SIGNED(type) ? IR_SEXT : IR_ZEXT)) {
 		/* Darwin callers expect narrow integer results extended to 32 bits. */
@@ -6566,16 +6566,27 @@ static int32_t ir_call_used_stack(ir_ctx *ctx, ir_insn *insn, const ir_call_conv
 			type = IR_ADDR;
 		}
 		if (j > last_named_input) {
+			used_stack = IR_ALIGNED_SIZE(used_stack, sizeof(void*));
 			used_stack += IR_MAX(sizeof(void*), ir_type_size[type]);
 		} else if (IR_IS_TYPE_INT(type)) {
 			if (int_param >= cc->int_param_regs_count) {
-				used_stack += IR_MAX(sizeof(void*), ir_type_size[type]);
+				if (!cc->sysv_varargs) {
+					size_t sz = ir_type_size[type];
+					used_stack = IR_ALIGNED_SIZE(used_stack, sz) + sz;
+				} else {
+					used_stack += IR_MAX(sizeof(void*), ir_type_size[type]);
+				}
 			}
 			int_param++;
 		} else {
 			IR_ASSERT(IR_IS_TYPE_FP(type) || IR_IS_TYPE_VECTOR(type));
 			if (fp_param >= cc->fp_param_regs_count) {
-				used_stack += IR_MAX(sizeof(void*), ir_type_size[type]);
+				if (!cc->sysv_varargs) {
+					size_t sz = ir_type_size[type];
+					used_stack = IR_ALIGNED_SIZE(used_stack, sz) + sz;
+				} else {
+					used_stack += IR_MAX(sizeof(void*), ir_type_size[type]);
+				}
 			}
 			fp_param++;
 		}
@@ -6743,31 +6754,49 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 					copies[count].from = src_reg;
 					copies[count].to = dst_reg;
 					count++;
-				} else if (cc->ext_arg_to_32bit && IR_IS_TYPE_INT(type) && ir_type_size[type] < 4 && type != IR_BOOL) {
+				} else if (cc->ext_arg_to_32bit && IR_IS_TYPE_INT(type) && ir_type_size[type] < 4) {
 					ir_emit_fix_type(ctx, type, src_reg, src_reg);
 				}
 			}
 		} else {
 			/* Pass register arguments to stack (REG->MEM moves) */
+			size_t sz = ir_type_size[type];
+			if (!cc->sysv_varargs && j <= last_named_input) {
+				stack_offset = IR_ALIGNED_SIZE(stack_offset, sz);
+			} else {
+				stack_offset = IR_ALIGNED_SIZE(stack_offset, sizeof(void*));
+			}
 			if (!IR_IS_CONST_REF(arg) && src_reg != IR_REG_NONE) {
 				if (IR_REG_SPILLED(src_reg)) {
 					src_reg = IR_REG_NUM(src_reg);
 					ir_emit_load(ctx, type, src_reg, arg);
 				}
-				if (cc->ext_arg_to_32bit && IR_IS_TYPE_INT(type) && ir_type_size[type] < 4 && type != IR_BOOL) {
+				if (cc->ext_arg_to_32bit && IR_IS_TYPE_INT(type) && ir_type_size[type] < 4) {
 					ir_emit_fix_type(ctx, type, src_reg, src_reg);
 				}
 				ir_emit_store_mem(ctx, type, IR_MEM_BO(IR_REG_STACK_POINTER, stack_offset), src_reg);
 			} else {
 				do_pass3 = 1;
 			}
-			stack_offset += IR_MAX(sizeof(void*), ir_type_size[type]);
+			if (!cc->sysv_varargs && j <= last_named_input) {
+				stack_offset += sz;
+			} else {
+				stack_offset += IR_MAX(sizeof(void*), sz);
+			}
 		}
 	}
 
 	/* 2. move all arguments that should be passed from one register to another (REG->REG movs) */
 	if (count) {
 		ir_parallel_copy(ctx, copies, count, tmp_reg, tmp_fp_reg);
+		if (cc->ext_arg_to_32bit) {
+			int i;
+			for (i = 0; i < count; i++) {
+				if (IR_IS_TYPE_INT(copies[i].type) && ir_type_size[copies[i].type] < 4) {
+					ir_emit_fix_type(ctx, copies[i].type, copies[i].to, copies[i].to);
+				}
+			}
+		}
 	}
 	ir_mem_free(copies);
 
@@ -6790,12 +6819,15 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 				align = IR_MAX((int)sizeof(void*), align);
 				copy_stack_offset = IR_ALIGNED_SIZE(copy_stack_offset, align);
 				if (j > last_named_input) {
+					stack_offset = IR_ALIGNED_SIZE(stack_offset, sizeof(void*));
 					|	add Rx(tmp_reg), sp, #(used_stack - copy_stack_offset)
 					ir_emit_store_mem_int(ctx, IR_ADDR, IR_MEM_BO(IR_REG_STACK_POINTER, stack_offset), tmp_reg);
+					stack_offset += sizeof(void*);
 				} else if (int_param < cc->int_param_regs_count) {
 					dst_reg = cc->int_param_regs[int_param];
 					|	add Rx(dst_reg), sp, #(used_stack - copy_stack_offset)
 				} else {
+					stack_offset = IR_ALIGNED_SIZE(stack_offset, sizeof(void*));
 					|	add Rx(tmp_reg), sp, #(used_stack - copy_stack_offset)
 					ir_emit_store_mem_int(ctx, IR_ADDR, IR_MEM_BO(IR_REG_STACK_POINTER, stack_offset), tmp_reg);
 					stack_offset += sizeof(void*);
@@ -6835,11 +6867,17 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 					ir_emit_load(ctx, type, dst_reg, arg);
 				}
 			} else {
+				size_t sz = ir_type_size[type];
+				if (!cc->sysv_varargs && j <= last_named_input) {
+					stack_offset = IR_ALIGNED_SIZE(stack_offset, sz);
+				} else {
+					stack_offset = IR_ALIGNED_SIZE(stack_offset, sizeof(void*));
+				}
 				if (IR_IS_TYPE_INT(type)) {
 					if (src_reg == IR_REG_NONE) {
 						IR_ASSERT(tmp_reg != IR_REG_NONE);
 						ir_emit_load(ctx, type, tmp_reg, arg);
-						if (IR_IS_CONST_REF(arg)) {
+						if (IR_IS_CONST_REF(arg) && (cc->sysv_varargs || j > last_named_input)) {
 							type = IR_ADDR; //TODO: ???
 						}
 						ir_emit_store_mem_int(ctx, type, IR_MEM_BO(IR_REG_STACK_POINTER, stack_offset), tmp_reg);
@@ -6851,7 +6889,11 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 						ir_emit_store_mem_fp(ctx, type, IR_MEM_BO(IR_REG_STACK_POINTER, stack_offset), tmp_fp_reg);
 					}
 				}
-				stack_offset += IR_MAX(sizeof(void*), ir_type_size[type]);
+				if (!cc->sysv_varargs && j <= last_named_input) {
+					stack_offset += sz;
+				} else {
+					stack_offset += IR_MAX(sizeof(void*), sz);
+				}
 			}
 		}
 	}
@@ -9635,6 +9677,9 @@ static void ir_emit_load_params(ir_ctx *ctx)
 				}
 				fp_param_num++;
 			}
+			if (src_reg == IR_REG_NONE && !cc->sysv_varargs) {
+				stack_offset = IR_ALIGNED_SIZE(stack_offset, ir_type_size[insn->type]);
+			}
 			if (ctx->vregs[use] > 0) {
 				dst_reg = IR_REG_NUM(ctx->regs[use][0]);
 				IR_ASSERT(src_reg != IR_REG_NONE || dst_reg != IR_REG_NONE ||
@@ -9647,7 +9692,9 @@ static void ir_emit_load_params(ir_ctx *ctx)
 				}
 			}
 			if (src_reg == IR_REG_NONE) {
-				if (sizeof(void*) == 8) {
+				if (!cc->sysv_varargs) {
+					stack_offset += ir_type_size[insn->type];
+				} else if (sizeof(void*) == 8) {
 					stack_offset += sizeof(void*);
 				} else {
 					stack_offset += IR_MAX(sizeof(void*), ir_type_size[insn->type]);
@@ -9691,6 +9738,9 @@ static void ir_fix_param_spills(ir_ctx *ctx)
 				fp_param_num++;
 			}
 			if (src_reg == IR_REG_NONE) {
+				if (!cc->sysv_varargs) {
+					stack_offset = IR_ALIGNED_SIZE(stack_offset, ir_type_size[insn->type]);
+				}
 				if (ctx->vregs[use] > 0) {
 					ir_live_interval *ival = ctx->live_intervals[ctx->vregs[use]];
 					if (ival->flags & IR_LIVE_INTERVAL_MEM_PARAM) {
@@ -9702,7 +9752,9 @@ static void ir_fix_param_spills(ir_ctx *ctx)
 						ir_remap_param_spill_slot(ctx, use, stack_start + stack_offset);
 					}
 				}
-				if (sizeof(void*) == 8) {
+				if (!cc->sysv_varargs) {
+					stack_offset += ir_type_size[insn->type];
+				} else if (sizeof(void*) == 8) {
 					stack_offset += sizeof(void*);
 				} else {
 					stack_offset += IR_MAX(sizeof(void*), ir_type_size[insn->type]);

@@ -3450,6 +3450,25 @@ jit_stateful_run_loop_resume(pTHX_ JitStatefulFrame *frame, OP *next_op,
 }
 
 I32
+jit_stateful_sub_deopt_args(pTHX_ const JitStatefulDeoptArgs *a)
+{
+    if (a->has_locals) {
+        return jit_stateful_sub_deopt(aTHX_ a->cv, a->deopt_op, a->deopt_cop,
+                                      a->saved_comppad, a->saved_curpad,
+                                      a->saved_depth, a->bdepth, a->prologue_shifted,
+                                      a->locals, a->num_locals,
+                                      a->stk_vals, a->stk_types, a->n_stk,
+                                      a->mark_offs, a->n_marks, a->ret);
+    }
+    return jit_stateful_sub_deopt(aTHX_ a->cv, a->deopt_op, a->deopt_cop,
+                                  PL_comppad, PL_curpad, CvDEPTH(a->cv),
+                                  a->bdepth, a->prologue_shifted,
+                                  NULL, 0,
+                                  a->stk_vals, a->stk_types, a->n_stk,
+                                  a->mark_offs, a->n_marks, a->ret);
+}
+
+I32
 jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
                       PAD *saved_comppad, SV **saved_curpad,
                       I32 saved_depth, JitStatefulRet *ret)
@@ -3849,13 +3868,18 @@ jit_sv_refcnt_dec_slow(pTHX_ SV *sv)
 }
 
 I32
-jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
-                                  CV *cv, OP *next_op,
-                                  PAD *saved_comppad, SV **saved_curpad,
-                                  OP *saved_op, COP *saved_cop,
-                                  SSize_t saved_sp,
-                                  JitStatefulFrame *saved_sf)
+jit_slot_loop_wrapper_finish_cold(pTHX_ const JitLoopWrapperFinishArgs *a)
 {
+    JitSubSlot       *slot          = a->slot;
+    JitRegion        *lreg          = a->lreg;
+    CV               *cv            = a->cv;
+    OP               *next_op       = a->next_op;
+    PAD              *saved_comppad = a->saved_comppad;
+    SV              **saved_curpad  = a->saved_curpad;
+    OP               *saved_op      = a->saved_op;
+    COP              *saved_cop     = a->saved_cop;
+    SSize_t           saved_sp      = a->saved_sp;
+    JitStatefulFrame *saved_sf      = a->saved_sf;
     if (next_op == JIT_LOOP_THROW_SENTINEL) {
         I32 jr            = g_pending_jmp_ret;
         PADLIST *pl       = CvPADLIST(cv);

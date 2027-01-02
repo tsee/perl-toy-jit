@@ -196,21 +196,6 @@ jit_stateful_leave_pad(pTHX_ CV *cv, PAD *old_comppad, SV **old_curpad, I32 old_
 }
 
 static I32
-jit_stateful_sub_deopt_nolocals(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
-                                U8 bdepth, U8 prologue_shifted,
-                                const JitValue *stk_vals,
-                                const U8 *stk_types, U8 n_stk,
-                                const U8 *mark_offs, U8 n_marks,
-                                JitStatefulRet *ret)
-{
-    return jit_stateful_sub_deopt(aTHX_ cv, deopt_op, deopt_cop,
-                                  PL_comppad, PL_curpad, CvDEPTH(cv),
-                                  bdepth, prologue_shifted,
-                                  NULL, 0, stk_vals, stk_types, n_stk,
-                                  mark_offs, n_marks, ret);
-}
-
-static I32
 jit_stateful_run_loop_nolocals(pTHX_ JitStatefulLoopSite *site, JitStatefulRet *ret)
 {
     CV *cv = (ret && ret->callee_cv) ? ret->callee_cv : site->cv;
@@ -1202,6 +1187,11 @@ ssub_emit_pad_sv(ir_ctx *ctx, const SsubCtx *sc, bool is_cloned,
     return ir_LOAD_A(ir_ADD_OFFSET(curpad_ref, (intptr_t)(padix * sizeof(SV *))));
 }
 
+typedef struct JitStatefulDeoptBuf {
+    JitStatefulDeoptArgs args;
+    JitValue             stk_vals[SSUB_MAX_STACK];
+} JitStatefulDeoptBuf;
+
 static void
 ssub_emit_cold_deopt(ir_ctx *ctx, ir_ref thx_ref, ir_ref cv_ref, OP *deopt_op, COP *deopt_cop,
                      bool has_locals, ir_ref old_comppad_slot, ir_ref old_curpad_slot,
@@ -1213,11 +1203,13 @@ ssub_emit_cold_deopt(ir_ctx *ctx, ir_ref thx_ref, ir_ref cv_ref, OP *deopt_op, C
                      ir_ref out_ret_ref)
 {
     ir_ref rc;
+    ir_ref stk_vals_ref = ir_ADD_OFFSET(deopt_val_buf,
+                              (intptr_t)offsetof(JitStatefulDeoptBuf, stk_vals));
     U8 n_stk = (sp > 0 && sp <= SSUB_MAX_STACK) ? (U8)sp : 0;
     U8 n_marks = (mark_sp > 0 && mark_sp <= 4 && mark_base) ? (U8)mark_sp : 0;
     U8 si, mi;
     for (si = 0; si < n_stk; si++) {
-        ir_ref vslot = ir_ADD_OFFSET(deopt_val_buf, (intptr_t)(si * sizeof(JitValue)));
+        ir_ref vslot = ir_ADD_OFFSET(stk_vals_ref, (intptr_t)(si * sizeof(JitValue)));
         ir_ref tslot = ir_ADD_OFFSET(deopt_type_buf, (intptr_t)si);
         ir_ref vv    = stk[si].ref;
         if (stk[si].type == JT_BOOL) {
@@ -1230,56 +1222,51 @@ ssub_emit_cold_deopt(ir_ctx *ctx, ir_ref thx_ref, ir_ref cv_ref, OP *deopt_op, C
         ir_ref mslot = ir_ADD_OFFSET(deopt_mark_buf, (intptr_t)mi);
         ir_STORE(mslot, ir_CONST_U8((U8)mark_base[mi]));
     }
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, cv)),
+             cv_ref);
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, deopt_op)),
+             ir_CONST_ADDR(deopt_op));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, deopt_cop)),
+             ir_CONST_ADDR(deopt_cop));
     if (has_locals) {
-        ir_ref args[17];
         ir_ref oc = ir_LOAD_A(old_comppad_slot);
         ir_ref op = ir_LOAD_A(old_curpad_slot);
         ir_ref od = ir_LOAD_I32(old_depth_slot);
-        U32 n = 0;
-#ifdef MULTIPLICITY
-        args[n++] = thx_ref;
-#else
-        (void)thx_ref;
-#endif
-        args[n++] = cv_ref;
-        args[n++] = ir_CONST_ADDR(deopt_op);
-        args[n++] = ir_CONST_ADDR(deopt_cop);
-        args[n++] = oc;
-        args[n++] = op;
-        args[n++] = od;
-        args[n++] = ir_CONST_U8(bdepth);
-        args[n++] = ir_CONST_U8(prologue_shifted);
-        args[n++] = ir_CONST_ADDR(reg->stateful_locals);
-        args[n++] = ir_CONST_U16(reg->num_stateful_locals);
-        args[n++] = n_stk ? deopt_val_buf : ir_CONST_ADDR(NULL);
-        args[n++] = n_stk ? deopt_type_buf : ir_CONST_ADDR(NULL);
-        args[n++] = ir_CONST_U8(n_stk);
-        args[n++] = n_marks ? deopt_mark_buf : ir_CONST_ADDR(NULL);
-        args[n++] = ir_CONST_U8(n_marks);
-        args[n++] = out_ret_ref;
-        rc = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_sub_deopt), n, args);
+        ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, saved_comppad)),
+                 oc);
+        ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, saved_curpad)),
+                 op);
+        ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, saved_depth)),
+                 od);
+        ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, locals)),
+                 ir_CONST_ADDR(reg->stateful_locals));
+        ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, num_locals)),
+                 ir_CONST_U16(reg->num_stateful_locals));
     }
-    else {
-        ir_ref args[12];
-        U32 n = 0;
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, stk_vals)),
+             n_stk ? stk_vals_ref : ir_CONST_ADDR(NULL));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, stk_types)),
+             n_stk ? deopt_type_buf : ir_CONST_ADDR(NULL));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, mark_offs)),
+             n_marks ? deopt_mark_buf : ir_CONST_ADDR(NULL));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, ret)),
+             out_ret_ref);
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, bdepth)),
+             ir_CONST_U8(bdepth));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, prologue_shifted)),
+             ir_CONST_U8(prologue_shifted));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, n_stk)),
+             ir_CONST_U8(n_stk));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, n_marks)),
+             ir_CONST_U8(n_marks));
+    ir_STORE(ir_ADD_OFFSET(deopt_val_buf, (intptr_t)offsetof(JitStatefulDeoptArgs, has_locals)),
+             ir_CONST_U8(has_locals ? 1 : 0));
 #ifdef MULTIPLICITY
-        args[n++] = thx_ref;
+    rc = ir_CALL_2(IR_I32, ir_CONST_ADDR(jit_stateful_sub_deopt_args), thx_ref, deopt_val_buf);
 #else
-        (void)thx_ref;
+    (void)thx_ref;
+    rc = ir_CALL_1(IR_I32, ir_CONST_ADDR(jit_stateful_sub_deopt_args), deopt_val_buf);
 #endif
-        args[n++] = cv_ref;
-        args[n++] = ir_CONST_ADDR(deopt_op);
-        args[n++] = ir_CONST_ADDR(deopt_cop);
-        args[n++] = ir_CONST_U8(bdepth);
-        args[n++] = ir_CONST_U8(prologue_shifted);
-        args[n++] = n_stk ? deopt_val_buf : ir_CONST_ADDR(NULL);
-        args[n++] = n_stk ? deopt_type_buf : ir_CONST_ADDR(NULL);
-        args[n++] = ir_CONST_U8(n_stk);
-        args[n++] = n_marks ? deopt_mark_buf : ir_CONST_ADDR(NULL);
-        args[n++] = ir_CONST_U8(n_marks);
-        args[n++] = out_ret_ref;
-        rc = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_sub_deopt_nolocals), n, args);
-    }
     ir_RETURN(rc);
 }
 
@@ -1724,9 +1711,9 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
     tmp_iv_slot    = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(IV)));
     tmp_sv_slot    = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
     if (sc.num_calls > 0) {
-        sret_slot  = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(JitStatefulRet)));
+        sret_slot  = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(JitSlotScratch)));
     }
-    deopt_val_buf  = ir_ALLOCA(ir_CONST_I32((int32_t)(SSUB_MAX_STACK * sizeof(JitValue))));
+    deopt_val_buf  = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(JitStatefulDeoptBuf)));
     deopt_type_buf = ir_ALLOCA(ir_CONST_I32((int32_t)SSUB_MAX_STACK));
     deopt_mark_buf = ir_ALLOCA(ir_CONST_I32(4));
     has_match      = (sc.num_cclasses > 0) ? TRUE : FALSE;
