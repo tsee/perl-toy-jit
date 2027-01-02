@@ -857,9 +857,25 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
                                                          ir_BITCAST_I64(sb_p)),
                                               ir_CONST_I64(3));
                 }
-                saved_sf_ref = save_sf ? ir_LOAD_A(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()))
-                                       : ir_CONST_ADDR(NULL);
+                saved_sf_ref = ir_LOAD_A(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()));
                 saved_catch  = ir_LOAD_U8(ir_CONST_ADDR(jit_runtime_loop_catch_throw_addr()));
+
+                {
+                    ir_ref lwf = ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, lw_frame));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, prev)), saved_sf_ref);
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, cv)), cv_ref);
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, saved_comppad)), saved_cpad);
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, saved_curpad)), saved_curp);
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, saved_depth)), ir_CONST_I32(0));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, prologue_block_depth)), ir_CONST_U8(0));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, has_ret)), ir_CONST_U8(0));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, pushed_sub_cx)), ir_CONST_U8(0));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, want)), ir_CONST_U8(0));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, num_locals)), ir_CONST_U16(0));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, local_padix)), ir_CONST_ADDR(NULL));
+                    ir_STORE(ir_ADD_OFFSET(lwf, (intptr_t)offsetof(JitStatefulFrame, ret_sv)), ir_CONST_ADDR(NULL));
+                    ir_STORE(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()), lwf);
+                }
 
                 ir_STORE(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, in_call)),
                          ir_CONST_U8(1));
@@ -869,9 +885,6 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
                 ir_STORE(JIT_PL_ADDR(thx_ref, curpad), pad1_arr);
                 ir_STORE(JIT_PL_ADDR(thx_ref, op),
                          ir_LOAD_A(ir_ADD_OFFSET(reg_ref, (intptr_t)offsetof(JitRegion, entry_op))));
-                if (save_sf) {
-                    ir_STORE(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()), ir_CONST_ADDR(NULL));
-                }
                 ir_STORE(ir_CONST_ADDR(jit_runtime_loop_catch_throw_addr()), ir_CONST_U8(1));
 
 #ifdef MULTIPLICITY
@@ -884,12 +897,16 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
                 {
                     ir_ref sp_now = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_sp));
                     ir_ref sb_now = ir_LOAD_A(JIT_PL_ADDR(thx_ref, stack_base));
+                    ir_ref pushed_cx = ir_LOAD_U8(ir_ADD_OFFSET(
+                        slot_ref, (intptr_t)(offsetof(JitSubSlot, lw_frame)
+                                             + offsetof(JitStatefulFrame, pushed_sub_cx))));
                     cur_sp_off = ir_SAR_I64(ir_SUB_I64(ir_BITCAST_I64(sp_now),
                                                        ir_BITCAST_I64(sb_now)),
                                             ir_CONST_I64(3));
+                    if_ex = ir_IF(ir_AND_B(
+                        ir_AND_B(ir_EQ(next_op, ex_op), ir_LE(cur_sp_off, saved_sp_idx)),
+                        ir_EQ(pushed_cx, ir_CONST_U8(0))));
                 }
-                if_ex = ir_IF(ir_AND_B(ir_EQ(next_op, ex_op),
-                                       ir_LE(cur_sp_off, saved_sp_idx)));
                 ir_IF_TRUE(if_ex);
                 ir_STORE(ir_ADD_OFFSET(cv_any, (intptr_t)JIT_OFF_XPVCV_DEPTH), ir_CONST_I32(0));
                 ir_STORE(ir_ADD_OFFSET(slot_ref, (intptr_t)offsetof(JitSubSlot, in_call)),
@@ -898,9 +915,7 @@ jit_emit_slot_0arg_fast(struct _ir_ctx *ctx, int32_t thx_ref,
                 ir_STORE(JIT_PL_ADDR(thx_ref, curpad), saved_curp);
                 ir_STORE(JIT_PL_ADDR(thx_ref, op), saved_op);
                 ir_STORE(JIT_PL_ADDR(thx_ref, curcop), saved_cop);
-                if (save_sf) {
-                    ir_STORE(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()), saved_sf_ref);
-                }
+                ir_STORE(ir_CONST_ADDR(jit_runtime_stateful_frame_addr()), saved_sf_ref);
                 jit_emit_unpin_reg(ctx, thx_ref, reg_ref);
                 jit_emit_unpin_sv(ctx, thx_ref, cv_ref);
                 done_vals[n_done] = ir_CONST_I32(0);

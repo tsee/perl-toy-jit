@@ -2,6 +2,7 @@ use v5.44;
 use strict;
 use warnings;
 use Test::More;
+use B ();
 use Perl::JIT;
 
 # =========================================================================
@@ -95,6 +96,10 @@ use Perl::JIT;
     my ($err, $pad_sum) = m16_large_pad_catcher();
     is($err, "m16_bad_char\n", 'M16a-1 exception caught across outer CXt_SUB');
     is($pad_sum, 101, 'M16a-1 caller PL_curpad preserved intact after unwind');
+    is(B::svref_2object(\&m16_unwind_value)->DEPTH, 0,
+       'M16a-1 recursive stateful sub CvDEPTH restored to 0 after unwind');
+    is(B::svref_2object(\&m16_unwind_parse_str)->DEPTH, 0,
+       'M16a-1 inner stateful sub CvDEPTH restored to 0 after unwind');
 }
 
 # =========================================================================

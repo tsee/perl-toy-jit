@@ -110,6 +110,21 @@ typedef enum {
     JIT_SLOT_STATEFUL_SUB = 2
 } JitSubSlotKind;
 
+typedef struct JitStatefulFrame {
+    struct JitStatefulFrame *prev;
+    CV                      *cv;
+    PAD                     *saved_comppad;
+    SV                     **saved_curpad;
+    I32                      saved_depth;
+    U8                       prologue_block_depth;
+    U8                       has_ret;
+    U8                       pushed_sub_cx;
+    U8                       want;
+    U16                      num_locals;
+    const PADOFFSET         *local_padix;
+    SV                      *ret_sv;
+} JitStatefulFrame;
+
 struct JitSubSlot {
     OP               *first_op;
     CV               *callee_cv;
@@ -125,6 +140,7 @@ struct JitSubSlot {
     U8                _pad[3];
     JitRegion        *region;      /* non-owning unless owns_region == 1 */
     JitStatefulSubFn  stateful_fn;
+    JitStatefulFrame  lw_frame;    /* exclusive to non-reentrant JIT_SLOT_LOOP_WRAPPER */
     JitSubSlot       *next;
 };
 
@@ -137,21 +153,6 @@ typedef struct {
     U8               bdepth;
     JitRegion       *cached_reg;
 } JitStatefulLoopSite;
-
-typedef struct JitStatefulFrame {
-    struct JitStatefulFrame *prev;
-    CV                      *cv;
-    PAD                     *saved_comppad;
-    SV                     **saved_curpad;
-    I32                      saved_depth;
-    U8                       prologue_block_depth;
-    U8                       has_ret;
-    U8                       pushed_sub_cx;
-    U8                       want;
-    U16                      num_locals;
-    const PADOFFSET         *local_padix;
-    SV                      *ret_sv;
-} JitStatefulFrame;
 
 #define JIT_STATEFUL_RET_SENTINEL ((OP *)(uintptr_t)1)
 #define JIT_LOOP_THROW_SENTINEL   ((OP *)(uintptr_t)3)

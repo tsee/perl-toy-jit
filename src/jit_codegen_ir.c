@@ -1921,7 +1921,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         reg->sub_alive       = 1;
         reg->has_perl_calls  = has_perl_calls ? 1 : 0;
         reg->no_direct_croak = no_direct_croak ? 1 : 0;
-        if (loop_sub_ok) {
+        if (loop_sub_ok && no_direct_croak) {
             reg->loop_sub_eligible = 1;
             reg->exit_op           = loop_exit;
         }

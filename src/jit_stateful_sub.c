@@ -238,7 +238,9 @@ jit_stateful_leave_pad(pTHX_ CV *cv, PAD *old_comppad, SV **old_curpad, I32 old_
     PAD *my_pad = (pl && my_d >= 1 && my_d <= PadlistMAX(pl))
                   ? PadlistARRAY(pl)[my_d] : NULL;
     SV **callee_pad = my_pad ? PadARRAY(my_pad) : NULL;
-    CvDEPTH(cv) = old_depth;
+    if (!is_throw || CvDEPTH(cv) > old_depth) {
+        CvDEPTH(cv) = old_depth;
+    }
     if (!is_throw || (my_pad && PL_comppad == my_pad)) {
         PL_comppad = old_comppad;
         PL_curpad  = old_curpad;
