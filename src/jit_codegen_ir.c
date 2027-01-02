@@ -1602,8 +1602,9 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         te[nt] = ir_END(); tv[nt] = ir_CONST_U8(2); nt++;
                     }
                     ir_IF_FALSE(if_pok);
-                    if_null = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVTYPEMASK | SVs_GMG)),
-                                          ir_CONST_U32(SVt_NULL)));
+                    if_null = ir_IF(ir_AND_B(
+                        ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_OK | SVs_GMG)), ir_CONST_U32(0)),
+                        ir_ULE(ir_AND_U32(f, ir_CONST_U32(SVTYPEMASK)), ir_CONST_U32(SVt_PVMG))));
                     ir_IF_TRUE(if_null);
                     te[nt] = ir_END(); tv[nt] = ir_CONST_U8(1); nt++;
                     ir_IF_FALSE(if_null);

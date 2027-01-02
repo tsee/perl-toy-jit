@@ -1778,8 +1778,9 @@ sub_emit_sv_truthy(ir_ctx *ctx, ir_ref thx_ref, ir_ref sv)
     ok_vals[5] = ir_CONST_BOOL(1);
     ir_IF_FALSE(if_pok);
 
-    if_null = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVTYPEMASK | SVs_GMG)),
-                          ir_CONST_U32(SVt_NULL)));
+    if_null = ir_IF(ir_AND_B(
+        ir_EQ(ir_AND_U32(f, ir_CONST_U32(SVf_OK | SVs_GMG)), ir_CONST_U32(0)),
+        ir_ULE(ir_AND_U32(f, ir_CONST_U32(SVTYPEMASK)), ir_CONST_U32(SVt_PVMG))));
     ir_IF_TRUE(if_null);
     ok_ends[6] = ir_END();
     ok_vals[6] = ir_CONST_BOOL(0);
