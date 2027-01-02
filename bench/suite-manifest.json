@@ -119,6 +119,13 @@
     "script": "bench/macro/d_tree_walk.pl"
   },
   {
+    "id": "d_oo_poly_dispatch",
+    "tier": "D",
+    "milestone": "M18",
+    "kind": "steady",
+    "script": "bench/macro/d_oo_poly_dispatch.pl"
+  },
+  {
     "id": "e_cold_startup",
     "tier": "E",
     "milestone": "M0",

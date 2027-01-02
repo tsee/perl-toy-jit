@@ -255,3 +255,18 @@ Revision history for Perl::JIT
       (OP_MULTIDEREF reads/exists/writes, OP_RV2AV/OP_AV2ARYLEN/OP_RV2HV/
       OP_HELEM/OP_AELEM, OP_REF, OP_MULTIPLY, N-arg direct and method calls,
       and I64/BOOL returns), and add t/32-m17-narg-stateful-subs.t.
+    - M18: polymorphic OO dispatch, closure specialization, and Perl 5.44
+      intrinsics:
+      - M18a: 2-entry inline Method PIC (JitMethodPicEntry +
+        jit_emit_method_pic_fast guarded by HvARRAY, HvMROMETA pkg_gen and
+        cache_gen, and CvROOT) plus Pattern B 8-element polymorphism
+        sampling.
+      - M18b: CvCLONED closure compilation in stateful sub-JIT (shared native
+        code keyed by CvROOT, live callee_cv via JitStatefulRet, dynamic
+        curpad loads for captured PadnameOUTER lexicals).
+      - M18c: Perl 5.44 OP_ISA, OP_BLESSED (builtin::blessed and
+        Scalar::Util::blessed), and OP_REFTYPE (builtin::reftype and
+        Scalar::Util::reftype) via shared jit_ir_sv.[ch] across loop JIT,
+        stateless sub-JIT, and stateful sub-JIT.
+      - M18d: Tier D polymorphic OO benchmark (bench/macro/d_oo_poly_dispatch.pl)
+        and t/33-m18-oo-pic-closures-intrinsics.t.
