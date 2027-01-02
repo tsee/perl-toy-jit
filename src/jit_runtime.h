@@ -433,6 +433,7 @@ bool jit_sv_index(pTHX_ SV *big, SV *little, IV offset, bool has_offset, IV *out
 bool jit_sv_store_sv_safe(pTHX_ SV *dst, SV *src);
 bool jit_sv_set_undef_safe(pTHX_ SV *dst);
 void jit_sv_clear_padlocal(pTHX_ SV *sv);
+bool jit_sv_clear_padlocal_nothrow(pTHX_ SV *sv);
 SSize_t jit_get_tmps_ix(pTHX);
 void jit_unwind_tmps_above(pTHX_ SSize_t saved_ix, bool allow_destroy);
 bool jit_analyze_cclass_rx(pTHX_ REGEXP *rx, U64 *out_lo, U64 *out_hi, U8 *out_flags);
@@ -478,6 +479,8 @@ I32        jit_call_slot_0arg_tail(pTHX_ JitPerlCallRuntime *site, JitStatefulRe
 I32        jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
                                              CV *cv, OP *next_op,
                                              PAD *saved_comppad, SV **saved_curpad,
+                                             OP *saved_op, COP *saved_cop,
+                                             SSize_t saved_sp,
                                              JitStatefulFrame *saved_sf);
 void       jit_sv_refcnt_dec_slow(pTHX_ SV *sv);
 I32        jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,

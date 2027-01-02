@@ -476,12 +476,13 @@ jit_sv_can_store_sv(pTHX_ SV *dst)
     return TRUE;
 }
 
-void
-jit_sv_clear_padlocal(pTHX_ SV *sv)
+bool
+jit_sv_clear_padlocal_nothrow(pTHX_ SV *sv)
 {
     U32 fl;
+    PERL_UNUSED_CONTEXT;
     if (!sv || SvREFCNT(sv) > 1) {
-        return;
+        return FALSE;
     }
     fl = SvFLAGS(sv);
     if (LIKELY((fl & (SVf_ROK | SVs_GMG | SVs_SMG | SVs_RMG | SVs_OBJECT
@@ -489,13 +490,27 @@ jit_sv_clear_padlocal(pTHX_ SV *sv)
                && (fl & SVTYPEMASK) <= SVt_PVMG)) {
         if ((fl & (SVf_IOK | SVf_NOK | SVf_POK | SVp_IOK | SVp_NOK | SVp_POK)) == 0) {
             SvPADSTALE_on(sv);
-            return;
+            return TRUE;
         }
         if ((fl & SVTYPEMASK) < SVt_PV || SvPVX(sv) == NULL || SvLEN(sv) <= 4096) {
             SvOK_off(sv);
             SvPADSTALE_on(sv);
-            return;
+            return TRUE;
         }
+    }
+    /* Anything that could invoke DESTROY, magic, readonly croak, or free a large
+     * buffer falls back to Perl so no unguarded croak can escape a stateful sub. */
+    return FALSE;
+}
+
+void
+jit_sv_clear_padlocal(pTHX_ SV *sv)
+{
+    if (!sv || SvREFCNT(sv) > 1) {
+        return;
+    }
+    if (LIKELY(jit_sv_clear_padlocal_nothrow(aTHX_ sv))) {
+        return;
     }
     if (SvOK(sv) || SvROK(sv)) {
         sv_set_undef(sv);

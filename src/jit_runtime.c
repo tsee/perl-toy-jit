@@ -184,7 +184,9 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
         U16 i;
         for (i = 0; i < reg->num_call_guards; i++) {
             if (reg->call_guards[i].cv) {
-                SvREFCNT_dec((SV *)reg->call_guards[i].cv);
+                SV *gsv = (SV *)reg->call_guards[i].cv;
+                if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(gsv);
+                else SvREFCNT_dec_NN(gsv);
             }
         }
     }
@@ -192,10 +194,14 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
         U16 i;
         for (i = 0; i < reg->num_cclass_specs; i++) {
             if (reg->cclass_specs[i].expected_rx) {
-                ReREFCNT_dec(reg->cclass_specs[i].expected_rx);
+                SV *rsv = (SV *)reg->cclass_specs[i].expected_rx;
+                if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(rsv);
+                else ReREFCNT_dec(reg->cclass_specs[i].expected_rx);
             }
             if (reg->cclass_specs[i].priv_rx) {
-                ReREFCNT_dec(reg->cclass_specs[i].priv_rx);
+                SV *rsv = (SV *)reg->cclass_specs[i].priv_rx;
+                if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(rsv);
+                else ReREFCNT_dec(reg->cclass_specs[i].priv_rx);
             }
         }
     }
@@ -203,7 +209,8 @@ jit_region_release(pTHX_ JitRegion *reg, bool release_svs)
         U16 i;
         for (i = 0; i < reg->num_pinned_svs; i++) {
             if (reg->pinned_svs[i]) {
-                SvREFCNT_dec(reg->pinned_svs[i]);
+                if (UNLIKELY(g_loop_catch_throw)) sv_2mortal(reg->pinned_svs[i]);
+                else SvREFCNT_dec_NN(reg->pinned_svs[i]);
             }
         }
     }
@@ -1486,15 +1493,8 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
                 SvPADSTALE_on(sv);
             }
             else {
-                sv_set_undef(sv);
-                SvPADSTALE_on(sv);
+                any_slow = TRUE;
             }
-        }
-        else if (SvREFCNT(sv) == 1 && !SvROK(sv) && !SvMAGICAL(sv)) {
-            if (SvOK(sv)) {
-                sv_set_undef(sv);
-            }
-            SvPADSTALE_on(sv);
         }
         else {
             any_slow = TRUE;
@@ -2982,6 +2982,12 @@ void
 jit_sv_refcnt_dec_slow(pTHX_ SV *sv)
 {
     if (sv) {
+        if (UNLIKELY(g_loop_catch_throw)) {
+            /* Defer last-ref destruction to the enclosing FREETMPS so DESTROY
+             * cannot longjmp past a zero-JMPENV no_direct_croak wrapper. */
+            sv_2mortal(sv);
+            return;
+        }
         SvREFCNT_dec_NN(sv);
     }
 }
@@ -2990,6 +2996,8 @@ I32
 jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
                                   CV *cv, OP *next_op,
                                   PAD *saved_comppad, SV **saved_curpad,
+                                  OP *saved_op, COP *saved_cop,
+                                  SSize_t saved_sp,
                                   JitStatefulFrame *saved_sf)
 {
     if (next_op == JIT_LOOP_THROW_SENTINEL) {
@@ -2999,16 +3007,31 @@ jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
         slot->in_call     = 0;
         PL_comppad        = saved_comppad;
         PL_curpad         = saved_curpad;
+        PL_op             = saved_op;
         g_stateful_frame  = saved_sf;
         jit_region_release_fast(aTHX_ lreg, TRUE);
-        SvREFCNT_dec_NN((SV *)cv);
+        jit_sv_refcnt_dec_slow(aTHX_ (SV *)cv);
         return jr;
+    }
+    if (next_op == lreg->exit_op) {
+        CvDEPTH(cv)      = 0;
+        slot->in_call    = 0;
+        if (PL_stack_sp > PL_stack_base + saved_sp) {
+            rpp_popfree_to(PL_stack_base + saved_sp);
+        }
+        PL_comppad       = saved_comppad;
+        PL_curpad        = saved_curpad;
+        PL_op            = saved_op;
+        PL_curcop        = saved_cop;
+        g_stateful_frame = saved_sf;
+        jit_region_release_fast(aTHX_ lreg, TRUE);
+        jit_sv_refcnt_dec_slow(aTHX_ (SV *)cv);
+        return 0;
     }
     return jit_slot_call_loop_wrapper_slow(aTHX_ slot, lreg, cv,
                                            next_op, lreg->exit_op, FALSE,
                                            saved_comppad, saved_curpad,
-                                           PL_op, PL_curcop,
-                                           PL_stack_sp - PL_stack_base,
+                                           saved_op, saved_cop, saved_sp,
                                            saved_sf);
 }
 

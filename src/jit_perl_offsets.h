@@ -92,6 +92,7 @@ STATIC_ASSERT_DECL(sizeof(((PADLIST *)0)->xpadl_max) == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(comppad) == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curpad)  == 8);
 STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(curcop)  == 8);
+STATIC_ASSERT_DECL(JIT_PL_FIELD_SIZE(op)      == 8);
 
 /* Verified SvFLAGS read & write bitmasks */
 #define JIT_SV_READ_IV_MASK   (SVf_IOK | SVf_IVisUV | SVf_ROK | SVs_GMG)
@@ -335,20 +336,30 @@ jit_verify_perl_abi(pTHX_ const char **err_out)
     }
 #endif
 
-    /* 8b. GV / GP / CV offsets */
+    /* 8b. GV / GP / CV / PADLIST offsets */
     cv_chk = (CV *)newSV_type(SVt_PVCV);
     if (!PL_defgv || !isGV_with_GP(PL_defgv) || !GvGP(PL_defgv)
         || (const void *)((const char *)PL_defgv + JIT_OFF_GV_GP) != (const void *)&PL_defgv->sv_u.svu_gp
         || (const void *)((const char *)GvGP(PL_defgv) + JIT_OFF_GP_CV) != (const void *)&GvGP(PL_defgv)->gp_cv
         || (const void *)((const char *)GvGP(PL_defgv) + JIT_OFF_GP_CVGEN) != (const void *)&GvGP(PL_defgv)->gp_cvgen
-        || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_ROOT) != (const void *)&CvROOT(cv_chk)) {
-        err = "GV / GP / XPVCV layout mismatch";
+        || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_ROOT) != (const void *)&CvROOT(cv_chk)
+        || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_DEPTH) != (const void *)&CvDEPTH(cv_chk)
+        || (const void *)((const char *)SvANY(cv_chk) + JIT_OFF_XPVCV_PADLIST) != (const void *)&CvPADLIST(cv_chk)
+        || (PL_main_cv && CvPADLIST(PL_main_cv)
+            && ((const void *)((const char *)CvPADLIST(PL_main_cv) + JIT_OFF_PADLIST_MAX)
+                != (const void *)&PadlistMAX(CvPADLIST(PL_main_cv))
+                || (const void *)((const char *)CvPADLIST(PL_main_cv) + JIT_OFF_PADLIST_ARR)
+                != (const void *)&PadlistARRAY(CvPADLIST(PL_main_cv))))) {
+        err = "GV / GP / XPVCV / PADLIST layout mismatch";
         ok = FALSE;
         goto cleanup;
     }
 
     /* 9. Interpreter field addresses */
     if (JIT_C_PL_FIELD_PTR(curpad) != (const void *)&PL_curpad
+        || JIT_C_PL_FIELD_PTR(comppad) != (const void *)&PL_comppad
+        || JIT_C_PL_FIELD_PTR(curcop) != (const void *)&PL_curcop
+        || JIT_C_PL_FIELD_PTR(op) != (const void *)&PL_op
         || JIT_C_PL_FIELD_PTR(sig_pending) != (const void *)&PL_sig_pending
         || JIT_C_PL_FIELD_PTR(sub_generation) != (const void *)&PL_sub_generation
         || JIT_C_PL_FIELD_PTR(perldb) != (const void *)&PL_perldb
@@ -415,6 +426,9 @@ jit_verify_perl_abi_fast(pTHX_ const char **err_out)
     bool ok = TRUE;
 
     if (JIT_C_PL_FIELD_PTR(curpad) != (const void *)&PL_curpad
+        || JIT_C_PL_FIELD_PTR(comppad) != (const void *)&PL_comppad
+        || JIT_C_PL_FIELD_PTR(curcop) != (const void *)&PL_curcop
+        || JIT_C_PL_FIELD_PTR(op) != (const void *)&PL_op
         || JIT_C_PL_FIELD_PTR(sig_pending) != (const void *)&PL_sig_pending
         || JIT_C_PL_FIELD_PTR(sub_generation) != (const void *)&PL_sub_generation
         || JIT_C_PL_FIELD_PTR(perldb) != (const void *)&PL_perldb
