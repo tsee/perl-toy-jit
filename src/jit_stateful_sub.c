@@ -2594,13 +2594,16 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
             case OP_CONST: {
                 SV *csv = cSVOPx_sv(op);
                 if (!csv || sp >= SSUB_MAX_STACK) goto compile_fail;
-                if ((SvFLAGS(csv) & JIT_SV_READ_BOUND_IV_MASK) == JIT_SV_READ_BOUND_IV_EXPECT
-                    && !(SvFLAGS(csv) & SVf_NOK)
+                if (!SvIsBOOL(csv)
+                    && (SvFLAGS(csv) & JIT_SV_READ_BOUND_IV_MASK) == JIT_SV_READ_BOUND_IV_EXPECT
+                    && !(SvFLAGS(csv) & (SVf_NOK | SVf_POK))
                     && !(op->op_private & OPpCONST_BARE)) {
                     stk[sp].ref  = ir_CONST_I64((int64_t)SvIVX(csv));
                     stk[sp].type = JT_I64;
                 }
-                else if ((SvFLAGS(csv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT
+                else if (!SvIsBOOL(csv)
+                         && (SvFLAGS(csv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT
+                         && !(SvFLAGS(csv) & SVf_POK)
                          && !(op->op_private & OPpCONST_BARE)) {
                     stk[sp].ref  = ir_CONST_DOUBLE((double)SvNVX(csv));
                     stk[sp].type = JT_F64;

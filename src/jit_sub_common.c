@@ -52,13 +52,18 @@ jit_sub_const_info(pTHX_ const OP *op, JitType *out_t,
         return FALSE;
     }
     if (out_sv) *out_sv = sv;
+    if (SvIsBOOL(sv)) {
+        if (out_t) *out_t = JT_SV;
+        return TRUE;
+    }
     if ((SvFLAGS(sv) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT
-        && !(SvFLAGS(sv) & SVf_NOK)) {
+        && !(SvFLAGS(sv) & (SVf_NOK | SVf_POK))) {
         if (out_t) *out_t = JT_I64;
         if (out_i) *out_i = (I64)SvIVX(sv);
         return TRUE;
     }
-    if ((SvFLAGS(sv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
+    if ((SvFLAGS(sv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT
+        && !(SvFLAGS(sv) & SVf_POK)) {
         if (out_t) *out_t = JT_F64;
         if (out_f) *out_f = (double)SvNVX(sv);
         return TRUE;

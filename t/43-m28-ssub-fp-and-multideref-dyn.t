@@ -267,4 +267,27 @@ sub fp_truth {
     is($d->first(), 999, 'after dynamic @{} overload: invokes new handler');
 }
 
+# --- 4. Perl 5.44 core booleans (!!1 / !!0) must NOT be unboxed to NV/IV ---
+{
+    package M28::CoreBools;
+    sub set_bools {
+        my $self = shift;
+        $self->{t} = !!1;
+        $self->{f} = !!0;
+        return $self;
+    }
+}
+
+{
+    no warnings 'experimental::builtin';
+    my $obj = bless {}, 'M28::CoreBools';
+    for (1 .. 70) {
+        $obj->set_bools();
+    }
+    ok(builtin::is_bool($obj->{t}), 'stateful sub preserves SvIsBOOL on !!1');
+    ok(builtin::is_bool($obj->{f}), 'stateful sub preserves SvIsBOOL on !!0');
+    is("$obj->{t}", '1', '!!1 stringifies to "1"');
+    is("$obj->{f}", '',  '!!0 stringifies to "" (not "0")');
+}
+
 done_testing();

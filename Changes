@@ -497,3 +497,7 @@ Revision history for Perl::JIT
         src/jit_codegen_ir.c, and src/jit_runtime.[ch] with inline `expected_rx`
         guards and private `priv_rx` copies for zero-mutation capture updates.
       - Add t/45-m30-tok-rx-extended-qr.t.
+    - Fix: preserve Perl 5.44 core booleans (SvIsBOOL, !!1/!!0) and SVf_POK
+      dualvar constants as JT_SV instead of unboxing to JT_F64/JT_I64 across
+      OP_CONST classifiers (src/jit_stateful_sub.c, src/jit_sub_common.c,
+      src/jit_fe_cfg.c), fixing JSON-PP t/core_bools.t.

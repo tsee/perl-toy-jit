@@ -199,13 +199,18 @@ fe_const_type(pTHX_ const OP *op, JitType *out_type, I64 *out_iv, double *out_nv
     if (!sv) {
         return FALSE;
     }
+    if (SvIsBOOL(sv)) {
+        if (out_type) *out_type = JT_SV;
+        return TRUE;
+    }
     if ((SvFLAGS(sv) & JIT_SV_READ_IV_MASK) == JIT_SV_READ_IV_EXPECT
-        && !(SvFLAGS(sv) & SVf_NOK)) {
+        && !(SvFLAGS(sv) & (SVf_NOK | SVf_POK))) {
         if (out_type) *out_type = JT_I64;
         if (out_iv)   *out_iv   = (I64)SvIVX(sv);
         return TRUE;
     }
-    if ((SvFLAGS(sv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT) {
+    if ((SvFLAGS(sv) & JIT_SV_READ_NV_MASK) == JIT_SV_READ_NV_EXPECT
+        && !(SvFLAGS(sv) & SVf_POK)) {
         if (out_type) *out_type = JT_F64;
         if (out_nv)   *out_nv   = (double)SvNVX(sv);
         return TRUE;
