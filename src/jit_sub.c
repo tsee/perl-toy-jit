@@ -846,7 +846,7 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
                 sc->uses_defav = TRUE;
                 break;
             }
-            if (GvCV(gv) != sc->cv
+            if (!isGV_with_GP(gv) || !GvGP(gv) || GvCV(gv) != sc->cv
                 || !op->op_next || op->op_next->op_type != OP_ENTERSUB) {
                 return FALSE;
             }
