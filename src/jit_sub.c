@@ -1478,8 +1478,13 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                 case OP_COMPLEMENT:
                 case OP_NCOMPLEMENT:
                     if (tsp >= 1) {
-                        tstk[tsp - 1] = JT_I64;
-                        lval_v[tsp - 1] = -1;
+                        if ((op->op_flags & OPf_WANT) == OPf_WANT_VOID) {
+                            tsp--;
+                        }
+                        else {
+                            tstk[tsp - 1] = JT_I64;
+                            lval_v[tsp - 1] = -1;
+                        }
                     }
                     break;
                 case OP_NEGATE:
@@ -1619,6 +1624,9 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
         }
     }
 
+    if (changed) {
+        return FALSE;
+    }
     if (sc->ret_type != JT_I64 && sc->ret_type != JT_F64
         && sc->ret_type != JT_SV && sc->ret_type != JT_BOOL) {
         return FALSE;
@@ -3318,10 +3326,15 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     vt  = JT_I64;
                 }
                 if (vt != JT_I64) { ir_free(ctx); return NULL; }
-                stk[sp - 1].ref      = ir_XOR_I64(v_r, ir_CONST_I64(-1));
-                stk[sp - 1].type     = JT_I64;
-                stk[sp - 1].is_lval  = FALSE;
-                stk[sp - 1].lval_var = -1;
+                if ((op->op_flags & OPf_WANT) == OPf_WANT_VOID) {
+                    sp--;
+                }
+                else {
+                    stk[sp - 1].ref      = ir_XOR_I64(v_r, ir_CONST_I64(-1));
+                    stk[sp - 1].type     = JT_I64;
+                    stk[sp - 1].is_lval  = FALSE;
+                    stk[sp - 1].lval_var = -1;
+                }
                 break;
             }
 

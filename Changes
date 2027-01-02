@@ -213,4 +213,9 @@ Revision history for Perl::JIT
       and loop JIT (JIR_BIT_{AND,OR,XOR,NOT}_I64, JIR_SHL_I64, JIR_SHR_I64);
       fix 4-arg mutating OP_SUBSTR_LEFT (OPpARG4_MASK == 4) miscompilation and
       indirect coderef OP_ENTERSUB rejection in sub-JIT (caught by Mojolicious
-      corpus); add t/30-m15-dispatch-and-bitwise.t.
+      corpus); add M15 soundness audit hardening (declarative
+      jit_ir_op_effects() table driving no_direct_croak, kb_sv_slot, and
+      need_ro_cache/ro_clean_slot; zero-JMPENV DESTROY/sv_set_undef safety;
+      JIT_SLOT_LOOP_WRAPPER PL_op/PL_curcop/saved_sp preservation; XPVCV/
+      PADLIST ABI verification; void-context ~ and sub_infer convergence);
+      add t/30-m15-dispatch-and-bitwise.t.

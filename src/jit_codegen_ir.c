@@ -238,6 +238,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     ir_ref ro_byte_ok[JIT_MAX_VARS];
     ir_ref ro_byte_vals[JIT_MAX_VARS];
     ir_ref ro_qr_ok[JIT_MAX_CCLASS_SPECS];
+    U16    ro_qr_var[JIT_MAX_CCLASS_SPECS];
     bool   has_len1_substr = FALSE;
     bool   need_ro_cache = FALSE;
     U8     need_ro_truthy[JIT_MAX_VARS];
@@ -637,6 +638,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     memset(ro_byte_ok, 0, sizeof(ro_byte_ok));
     memset(ro_byte_vals, 0, sizeof(ro_byte_vals));
     memset(ro_qr_ok, 0, sizeof(ro_qr_ok));
+    memset(ro_qr_var, 0xFF, sizeof(ro_qr_var));
     memset(need_ro_truthy, 0, sizeof(need_ro_truthy));
     memset(need_ro_byte, 0, sizeof(need_ro_byte));
     memset(need_ro_qr, 0, sizeof(need_ro_qr));
@@ -644,8 +646,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
     /* Pre-scan for M15a-3 single-byte PV tracking and RO entry_var SV caching */
     {
         I32 si_k;
+        bool ro_disallowed = (fn.kind == JIT_LOOP_PATTERN_B
+                              || fn.kind == JIT_LOOP_PATTERN_LIST) ? TRUE : FALSE;
         for (si_k = 0; si_k < (I32)fn.num_insns; si_k++) {
             const JitIns *ik = &fn.insns[si_k];
+            U8 eff = jit_ir_op_effects(ik->op);
             if (ik->op == JIR_SV_SUBSTR
                 && ik->op3 != JIT_VAL_NONE
                 && fn.insns[ik->op3].op == JIR_CONST_I64
@@ -657,6 +662,86 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 else if (fn.insns[seed_kb_ins].imm_ptr != ik->imm_ptr
                          || fn.insns[seed_kb_ins].imm_u32 != ik->imm_u32) {
                     seed_kb_multi = TRUE;
+                }
+            }
+            if (ro_disallowed) {
+                continue;
+            }
+            if (eff & JIT_EFF_MAY_MUTATE_CONT) {
+                ro_disallowed = TRUE;
+                continue;
+            }
+            if ((eff & JIT_EFF_MAY_MUTATE_SV) && !(eff & JIT_EFF_MAY_REENTER)) {
+                I32 tgt = JIT_VAL_NONE;
+                bool tgt_safe = FALSE;
+                if (ik->op == JIR_SV_UC || ik->op == JIR_SV_LC || ik->op == JIR_SV_REF_STR) {
+                    tgt_safe = TRUE; /* writes private PADTMP */
+                }
+                else if (ik->op == JIR_SV_SUBSTR) {
+                    if (ik->imm_u8 != 2) {
+                        tgt_safe = TRUE; /* writes private PADTMP */
+                    }
+                    else {
+                        /* Fused substr->store targets var_svs[imm_u32] (JIT_VAR_WRITTEN). */
+                        tgt_safe = (ik->imm_u32 < fn.num_vars
+                                    && (fn.vars[ik->imm_u32].flags & JIT_VAR_WRITTEN)
+                                    && !(fn.vars[ik->imm_u32].flags & JIT_VAR_LOOP_ITER))
+                                   ? TRUE : FALSE;
+                    }
+                }
+                else if (ik->op == JIR_SV_MULTICONCAT) {
+                    if (ik->op1 < 0) tgt_safe = TRUE;
+                    else tgt = ik->op1;
+                }
+                else if (ik->op == JIR_SV_TRANS) {
+                    if (ik->imm_u32 < reg->num_trans_specs
+                        && (reg->trans_specs[ik->imm_u32].flags & JIT_TRANS_IS_R)) {
+                        tgt_safe = TRUE;
+                    }
+                    else {
+                        tgt = ik->op1;
+                    }
+                }
+                else if (ik->op == JIR_SV_SUBST) {
+                    if (ik->imm_u32 < reg->num_subst_specs
+                        && (reg->subst_specs[ik->imm_u32].flags & JIT_SUBST_NONDESTRUCT)) {
+                        tgt_safe = TRUE;
+                    }
+                    else {
+                        tgt = ik->op1;
+                    }
+                }
+                else {
+                    tgt = ik->op1;
+                }
+                if (!tgt_safe && tgt >= 0 && (U32)tgt < fn.num_insns) {
+                    const JitIns *ti = &fn.insns[tgt];
+                    if (ti->op == JIR_ENTRY_VAR
+                        && (U16)ti->imm_i64 < fn.num_vars
+                        && (fn.vars[ti->imm_i64].flags & JIT_VAR_WRITTEN)
+                        && !(fn.vars[ti->imm_i64].flags & JIT_VAR_LOOP_ITER)) {
+                        tgt_safe = TRUE;
+                    }
+                    else if (ti->op == JIR_PHI && ti->phi_count > 0) {
+                        U16 pi;
+                        tgt_safe = TRUE;
+                        for (pi = 0; pi < ti->phi_count; pi++) {
+                            I32 pv = fn.phi_args[ti->phi_start + pi].val_id;
+                            if (pv == tgt) continue;
+                            if (pv < 0 || (U32)pv >= fn.num_insns
+                                || fn.insns[pv].op != JIR_ENTRY_VAR
+                                || (U16)fn.insns[pv].imm_i64 >= fn.num_vars
+                                || !(fn.vars[fn.insns[pv].imm_i64].flags & JIT_VAR_WRITTEN)
+                                || (fn.vars[fn.insns[pv].imm_i64].flags & JIT_VAR_LOOP_ITER)) {
+                                tgt_safe = FALSE;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!tgt_safe) {
+                    ro_disallowed = TRUE;
+                    continue;
                 }
             }
             if (ik->op == JIR_SV_TRUTHY && ik->op1 >= 0
@@ -698,19 +783,12 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                     need_ro_cache = TRUE;
                 }
             }
-            else if (ik->op == JIR_AV_STORE_IV || ik->op == JIR_AV_STORE_NV
-                     || ik->op == JIR_AV_STORE_SV || ik->op == JIR_HV_STORE_CONST_IV
-                     || ik->op == JIR_HV_STORE_CONST_NV || ik->op == JIR_HV_STORE_CONST_SV
-                     || ik->op == JIR_HV_STORE_DYN_IV || ik->op == JIR_HV_STORE_DYN_NV
-                     || ik->op == JIR_HV_STORE_DYN_SV || ik->op == JIR_HV_DELETE_CONST
-                     || ik->op == JIR_HV_DELETE_DYN || ik->op == JIR_AV_POP
-                     || ik->op == JIR_AV_SHIFT) {
-                need_ro_cache = FALSE;
-                memset(need_ro_truthy, 0, sizeof(need_ro_truthy));
-                memset(need_ro_byte, 0, sizeof(need_ro_byte));
-                memset(need_ro_qr, 0, sizeof(need_ro_qr));
-                break;
-            }
+        }
+        if (ro_disallowed) {
+            need_ro_cache = FALSE;
+            memset(need_ro_truthy, 0, sizeof(need_ro_truthy));
+            memset(need_ro_byte, 0, sizeof(need_ro_byte));
+            memset(need_ro_qr, 0, sizeof(need_ro_qr));
         }
     }
 
@@ -747,7 +825,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         kb_sv_slot   = ir_ALLOCA(ir_CONST_I32((int32_t)sizeof(SV *)));
         kb_byte_slot = ir_ALLOCA(ir_CONST_I32(1));
     }
-    if (need_ro_cache && fn.num_perl_call_sites > 0) {
+    if (need_ro_cache && (fn.num_perl_call_sites > 0 || fn.num_sub_call_sites > 0)) {
         ro_clean_slot = ir_ALLOCA(ir_CONST_I32(1));
     }
 
@@ -1486,7 +1564,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                         ir_IF_FALSE(if_y);
                     }
                     f = ir_LOAD_U32(ir_ADD_OFFSET(sv_r, (intptr_t)JIT_OFF_SV_FLAGS));
-                    if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK)),
+                    if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK | SVf_NOK)),
                                         ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
                     ir_IF_TRUE(if_iv);
                     {
@@ -1634,7 +1712,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 qe[1]   = ir_END();
                 qv_r[1] = ir_CONST_BOOL(0);
                 ir_MERGE_2(qe[0], qe[1]);
-                ro_qr_ok[ci_q] = ir_PHI_2(IR_BOOL, qv_r[0], qv_r[1]);
+                ro_qr_ok[ci_q]  = ir_PHI_2(IR_BOOL, qv_r[0], qv_r[1]);
+                ro_qr_var[ci_q] = qv;
             }
         }
     }
@@ -1717,6 +1796,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 cg.ro_byte_ok        = ro_byte_ok;
                 cg.ro_byte_vals      = ro_byte_vals;
                 cg.ro_qr_ok          = ro_qr_ok;
+                cg.ro_qr_var         = ro_qr_var;
                 cg.curpad            = curpad;
                 cg.lo_ref            = lo_ref;
                 cg.hi_ref            = hi_ref;
@@ -1807,13 +1887,7 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 }
             }
             for (ii_c = 0; no_direct_croak && ii_c < fn.num_insns; ii_c++) {
-                JitIrOp opc = fn.insns[ii_c].op;
-                if (opc == JIR_DIV_I64_GUARDED || opc == JIR_MOD_I64_GUARDED
-                    || opc == JIR_DIV_F64_GUARDED || opc == JIR_BLESS
-                    || opc == JIR_ANONHASH || opc == JIR_ANONLIST
-                    || opc == JIR_HV_DELETE_CONST || opc == JIR_HV_DELETE_DYN
-                    || opc == JIR_AV_POP || opc == JIR_AV_SHIFT
-                    || opc == JIR_SV_SUBST || opc == JIR_SV_TRANS) {
+                if (jit_ir_op_effects(fn.insns[ii_c].op) & JIT_EFF_MAY_CROAK) {
                     no_direct_croak = FALSE;
                     break;
                 }

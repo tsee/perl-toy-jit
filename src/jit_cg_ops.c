@@ -17,9 +17,10 @@ cg_emit_deopt_if(JitCgCtx *cg, ir_ref cond, U16 snap_id)
         if (!ctx->ir_base[cond].val.b) {
             return;
         }
-        /* Always true: keep a live non-const branch so subsequent insns in
-         * this block stay well-formed for ir_check() while always deopting. */
-        cond = ir_NE(cg->live_buf, ir_CONST_ADDR(NULL));
+        /* Always true: emit a runtime-loaded always-true condition that ir_fold
+         * cannot fold away, keeping subsequent insns well-formed for ir_check(). */
+        cond = ir_NE(ir_LOAD_U32(ir_CONST_ADDR(jit_runtime_disabled_threads_addr())),
+                     ir_CONST_U32(0xFFFFFFFFU));
     }
     if_bad = ir_IF(cond);
     ir_IF_TRUE_cold(if_bad);
@@ -802,8 +803,8 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 ir_IF_FALSE(if_yes);
 
                 f = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
-                /* Check SVf_POK-free IV first, then SVf_POK-free NV (dualvars use PV). */
-                if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK)),
+                /* Check SVf_POK/SVf_NOK-free IV first, then SVf_POK-free NV (dualvars use PV). */
+                if_iv = ir_IF(ir_EQ(ir_AND_U32(f, ir_CONST_U32(JIT_SV_READ_IV_MASK | SVf_POK | SVf_NOK)),
                                     ir_CONST_U32(JIT_SV_READ_IV_EXPECT)));
                 ir_IF_TRUE(if_iv);
                 {
@@ -1724,7 +1725,10 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 
                 if (spec->flags & JIT_CCLASS_IS_DYN_QR) {
                     bool has_ro_qr = (ins->imm_u32 < reg->num_cclass_specs
-                                      && cg->ro_qr_ok[ins->imm_u32] != IR_UNUSED);
+                                      && cg->ro_qr_ok[ins->imm_u32] != IR_UNUSED
+                                      && ins->op2 >= 0
+                                      && cg->fn->insns[ins->op2].op == JIR_ENTRY_VAR
+                                      && (U16)cg->fn->insns[ins->op2].imm_i64 == cg->ro_qr_var[ins->imm_u32]);
                     ir_ref qr_e0 = IR_UNUSED, qr_e1 = IR_UNUSED;
                     if (has_ro_qr) {
                         ir_ref q_ok = cg->ro_qr_ok[ins->imm_u32];
@@ -3317,6 +3321,12 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
 
             default:
                 break;
+            }
+            if (cg->kb_sv_slot != IR_UNUSED
+                && ins->op != JIR_SV_SUBSTR
+                && (jit_ir_op_effects(ins->op)
+                    & (JIT_EFF_MAY_MUTATE_SV | JIT_EFF_MAY_MUTATE_CONT | JIT_EFF_MAY_REENTER)) != 0) {
+                ir_STORE(cg->kb_sv_slot, ir_CONST_ADDR(NULL));
             }
             if (!fn_use_rc_guard
                 && (ins->op == JIR_HV_FETCH_CONST || ins->op == JIR_HV_FETCH_DYN

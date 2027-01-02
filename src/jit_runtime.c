@@ -1518,7 +1518,7 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
                 if (!sv) {
                     continue;
                 }
-                if (SvREFCNT(sv) > 1) {
+                if (SvREFCNT(sv) > 1 || SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)) {
                     SV *fresh = newSV(0);
                     SvPADMY_on(fresh);
                     SvPADSTALE_on(fresh);

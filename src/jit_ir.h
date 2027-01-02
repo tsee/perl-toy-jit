@@ -388,6 +388,15 @@ typedef struct {
 
 #define JIT_DYN_KEY_RUNTIME ((U32)0xFFFFFFFFu)
 
+#define JIT_EFF_NONE             0x00u
+#define JIT_EFF_MAY_CROAK        0x01u
+#define JIT_EFF_MAY_MUTATE_SV    0x02u
+#define JIT_EFF_MAY_MUTATE_CONT  0x04u
+#define JIT_EFF_MAY_REENTER      0x08u
+#define JIT_EFF_PRODUCE_ALIAS_SV 0x10u
+
+U8   jit_ir_op_effects(JitIrOp op);
+
 void jit_ir_init(JitFunc *fn);
 void jit_ir_free(JitFunc *fn);
 

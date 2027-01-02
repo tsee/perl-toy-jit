@@ -1094,11 +1094,16 @@ fe_lower_block(pTHX_ FeCtx *fe, U16 bb_id, OP *start_op)
             res_id = jit_ir_emit(fe->fn, bb_id, JIR_BIT_NOT_I64, JT_I64,
                                  x.val_id, JIT_VAL_NONE);
             if (res_id < 0) return FALSE;
-            stk[sp - 1].val_id      = res_id;
-            stk[sp - 1].type        = JT_I64;
-            stk[sp - 1].is_pad_lval = FALSE;
-            stk[sp - 1].is_sv_lval  = FALSE;
-            stk[sp - 1].padix       = 0;
+            if ((op->op_flags & OPf_WANT) == OPf_WANT_VOID) {
+                sp--;
+            }
+            else {
+                stk[sp - 1].val_id      = res_id;
+                stk[sp - 1].type        = JT_I64;
+                stk[sp - 1].is_pad_lval = FALSE;
+                stk[sp - 1].is_sv_lval  = FALSE;
+                stk[sp - 1].padix       = 0;
+            }
             op = op->op_next;
             break;
         }

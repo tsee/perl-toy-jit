@@ -2727,8 +2727,13 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
                     if (tstk[tsp - 1] == JT_F64) {
                         return FALSE;
                     }
-                    tstk[tsp - 1] = JT_I64;
-                    lval_pad[tsp - 1] = 0;
+                    if ((op->op_flags & OPf_WANT) == OPf_WANT_VOID) {
+                        tsp--;
+                    }
+                    else {
+                        tstk[tsp - 1] = JT_I64;
+                        lval_pad[tsp - 1] = 0;
+                    }
                 }
                 break;
 

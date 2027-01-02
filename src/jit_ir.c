@@ -986,6 +986,70 @@ jit_ir_verify(const JitFunc *fn)
     return TRUE;
 }
 
+U8
+jit_ir_op_effects(JitIrOp op)
+{
+    switch (op) {
+    case JIR_DIV_I64_GUARDED:
+    case JIR_MOD_I64_GUARDED:
+    case JIR_DIV_F64_GUARDED:
+    case JIR_ANONHASH:
+    case JIR_ANONLIST:
+        return JIT_EFF_MAY_CROAK;
+
+    case JIR_BLESS:
+        return JIT_EFF_MAY_CROAK | JIT_EFF_MAY_MUTATE_SV | JIT_EFF_MAY_MUTATE_CONT;
+
+    case JIR_SV_STORE_IV:
+    case JIR_SV_STORE_NV:
+    case JIR_SV_STORE_SV:
+    case JIR_SV_SET_UNDEF:
+    case JIR_SV_APPEND_SV:
+    case JIR_SV_MULTICONCAT:
+    case JIR_SV_UC:
+    case JIR_SV_LC:
+    case JIR_SV_SUBSTR:
+    case JIR_SV_REF_STR:
+        return JIT_EFF_MAY_MUTATE_SV;
+
+    case JIR_SV_TRANS:
+    case JIR_SV_SUBST:
+        return JIT_EFF_MAY_CROAK | JIT_EFF_MAY_MUTATE_SV;
+
+    case JIR_AV_STORE_IV:
+    case JIR_AV_STORE_NV:
+    case JIR_AV_STORE_SV:
+    case JIR_HV_STORE_CONST_IV:
+    case JIR_HV_STORE_CONST_NV:
+    case JIR_HV_STORE_CONST_SV:
+    case JIR_HV_STORE_DYN_IV:
+    case JIR_HV_STORE_DYN_NV:
+    case JIR_HV_STORE_DYN_SV:
+        return JIT_EFF_MAY_MUTATE_SV | JIT_EFF_MAY_MUTATE_CONT;
+
+    case JIR_HV_DELETE_CONST:
+    case JIR_HV_DELETE_DYN:
+    case JIR_AV_POP:
+    case JIR_AV_SHIFT:
+        return JIT_EFF_MAY_CROAK | JIT_EFF_MAY_MUTATE_SV | JIT_EFF_MAY_MUTATE_CONT;
+
+    case JIR_CALL_PERL:
+    case JIR_CALL_SUB_JIT:
+        return JIT_EFF_MAY_REENTER;
+
+    case JIR_LOAD_ITER_ELEM:
+    case JIR_LOAD_LIST_ELEM:
+    case JIR_HV_FETCH_CONST:
+    case JIR_HV_FETCH_DYN:
+    case JIR_AV_FETCH:
+    case JIR_OBJ_FIELD:
+        return JIT_EFF_PRODUCE_ALIAS_SV;
+
+    default:
+        return JIT_EFF_NONE;
+    }
+}
+
 static const char *
 jit_ir_op_name(JitIrOp op)
 {

@@ -644,4 +644,174 @@ use Perl::JIT;
        'M15 CPAN reg: indirect coderef call $cb->($_[0]) rejected cleanly by sub-JIT');
 }
 
+# =========================================================================
+# Part 7: M15 Soundness Audit Regression Tests (P0-1 through P0-5)
+# =========================================================================
+
+{
+    # P0-1: Throwing/readonly local inside a stateful sub called from a
+    # no_direct_croak loop must NOT leak g_loop_catch_throw.
+    package M15::BoomObj {
+        sub new     { bless { arm => $_[1] }, $_[0] }
+        sub DESTROY { die "m15_destroy_boom\n" if $_[0]->{arm} }
+    }
+    my $arm_boom = 0;
+    my $make_ro  = 0;
+    sub m15_p01_callee {
+        my $x;
+        if ($arm_boom) {
+            $x = M15::BoomObj->new(1);
+        }
+        elsif ($make_ro) {
+            $x = "locked";
+            Internals::SvREADONLY($x, 1);
+        }
+        else {
+            $x = "ok";
+        }
+        return $x;
+    }
+    sub m15_p01_loop ($n) {
+        my $cnt = 0;
+        for my $i (1 .. $n) {
+            my $r = m15_p01_callee();
+            $cnt++;
+        }
+        return $cnt;
+    }
+    for (1 .. 70) {
+        die "p01" unless m15_p01_loop(2) == 2;
+    }
+    {
+        my @warns;
+        local $SIG{__WARN__} = sub { push @warns, $_[0] };
+        $arm_boom = 1;
+        m15_p01_loop(2);
+        $arm_boom = 0;
+        ok(scalar(grep { /m15_destroy_boom/ } @warns) >= 1,
+           'P0-1: DESTROY inside stateful sub runs cleanly without corrupting unwind state');
+    }
+    $make_ro = 1;
+    my $ok = eval { m15_p01_loop(2); 1 };
+    ok($ok && !$@,
+       'P0-1: readonly pad-local clear replaces slot cleanly like stock Perl save_clearsv');
+    $make_ro = 0;
+    # Verify g_loop_catch_throw did NOT leak: a subsequent direct loop throwing via Perl call
+    # must throw cleanly instead of returning JIT_LOOP_THROW_SENTINEL to runops!
+    sub m15_p01_plain_die { die "m15_after_boom\n" }
+    sub m15_p01_direct_loop ($do_die) {
+        my $s = 0;
+        for my $i (1 .. 5) {
+            m15_p01_plain_die() if $do_die && $i == 3;
+            $s += $i;
+        }
+        return $s;
+    }
+    for (1 .. 70) { m15_p01_direct_loop(0); }
+    $ok = eval { m15_p01_direct_loop(1); 1 };
+    is($@, "m15_after_boom\n", 'P0-1: g_loop_catch_throw cleanly restored after readonly croak');
+
+    # P0-2: kb_sv_slot must be invalidated by container writes aliasing the substr target
+    use feature 'refaliasing';
+    no warnings 'experimental::refaliasing';
+    sub m15_p02_kb_alias ($text) {
+        my @a = ("z");
+        \my $ch = \$a[0];
+        my $hits = 0;
+        for my $i (0 .. length($text) - 1) {
+            $ch = substr($text, $i, 1);
+            $a[0] = "b";
+            $hits++ if $ch eq "a";
+        }
+        return $hits;
+    }
+    my $p02_r = -1;
+    for (1 .. 70) { $p02_r = m15_p02_kb_alias("aaaa"); }
+    is($p02_r, 0, 'P0-2: kb_sv_slot invalidated by container write aliasing substr target');
+
+    # P0-3: ro_* cache must NOT go stale when Pattern B iter aliases a read-only lexical
+    sub m15_p03_ro_iter_alias {
+        my $ro = "a";
+        my @arr;
+        \$arr[0] = \$ro;
+        my $text = "aa";
+        my $hits = 0;
+        for my $el (@arr) {
+            $el =~ tr/a/b/;
+            my $c = substr($text, 0, 1);
+            $hits++ if $c eq $ro;
+        }
+        return $hits;
+    }
+    my $p03_r = -1;
+    for (1 .. 70) { $p03_r = m15_p03_ro_iter_alias(); }
+    is($p03_r, 0, 'P0-3: ro_byte cache disabled when Pattern B iter mutates aliased outer lexical');
+
+    # P0-4: ro_clean_slot must be allocated and invalidated by mutating JIR_CALL_SUB_JIT
+    sub m15_p04_mutate_hr { $_[0]->{k} = "b"; return 1; }
+    sub m15_p04_ro_subjit ($text) {
+        my %h = (k => "a");
+        \my $ro = \$h{k};
+        my $hits = 0;
+        my $ch = "";
+        for my $i (0 .. length($text) - 1) {
+            $ch = substr($text, $i, 1);
+            m15_p04_mutate_hr(\%h) if $i == 1;
+            $hits++ if $ch eq $ro;
+        }
+        return $hits;
+    }
+    my $p04_r = -1;
+    for (1 .. 70) { $p04_r = m15_p04_ro_subjit("aaa"); }
+    # i=0: $ro="a", $ch="a" -> hit (1)
+    # i=1: mutates $h{k}="b" (aliases $ro), $ch="a" ne "b" -> miss
+    # i=2: $ro="b", $ch="a" ne "b" -> miss
+    is($p04_r, 1, 'P0-4: ro_clean_slot allocated and invalidated by mutating JIR_CALL_SUB_JIT');
+
+    # P0-5: JIT_SLOT_LOOP_WRAPPER inline fast path must preserve caller PL_curcop/PL_op
+    # across a mid-loop deopt inside the loop wrapper.
+    my $lw_arr = [ 1, 2, 3 ];
+    my $lw_sum = 0;
+    sub m15_p05_lw {
+        my $i = 0;
+        my $n = scalar(@$lw_arr);
+        while ($i < $n) {
+            $lw_sum += $lw_arr->[$i];
+            $i++;
+        }
+    }
+    sub m15_p05_caller ($times) {
+        my $i = 0;
+        while ($i < $times) {
+            m15_p05_lw();
+            $i++;
+        }
+        return $lw_sum;
+    }
+    for (1 .. 70) {
+        $lw_sum = 0;
+        $lw_arr = [ 1, 2, 3 ];
+        m15_p05_caller(2);
+    }
+    # Now trigger a mid-loop deopt inside m15_p05_lw (overflow/NV element)
+    $lw_sum = 0;
+    $lw_arr = [ 1, 2.5, 3 ];
+    is(m15_p05_caller(2), 13, 'P0-5: JIT_SLOT_LOOP_WRAPPER mid-loop deopt preserves caller state');
+
+    # P1-6: void-context ~ under use integer
+    sub m15_p16_void_comp ($n) {
+        use integer;
+        no warnings 'void';
+        my $s = 0;
+        for my $i (0 .. $n) {
+            ~$i;
+            $s += $i;
+        }
+        return $s;
+    }
+    my $p16 = 0;
+    for (1 .. 70) { $p16 = m15_p16_void_comp(10); }
+    is($p16, 55, 'P1-6: void-context ~ under use integer works cleanly');
+}
+
 done_testing();

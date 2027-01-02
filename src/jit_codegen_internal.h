@@ -50,6 +50,7 @@ typedef struct {
     const ir_ref  *ro_byte_ok;
     const ir_ref  *ro_byte_vals;
     const ir_ref  *ro_qr_ok;
+    const U16     *ro_qr_var;
     ir_ref         curpad;
     ir_ref         lo_ref;
     ir_ref         hi_ref;
