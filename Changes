@@ -219,3 +219,14 @@ Revision history for Perl::JIT
       JIT_SLOT_LOOP_WRAPPER PL_op/PL_curcop/saved_sp preservation; XPVCV/
       PADLIST ABI verification; void-context ~ and sub_infer convergence);
       add t/30-m15-dispatch-and-bitwise.t.
+    - M16: general real-world coverage and unwind hardening: fix exception-
+      unwind PL_comppad/PL_curpad clobber across outer CXt_SUB frames
+      (guarding throw-path restore on PL_comppad == my_pad); handle cleared
+      non-SVt_NULL undef scalars in JIR_SV_TRUTHY / sub_emit_sv_truthy /
+      ro_truthy_vals (eliminating 65k mid-deopts on real-world UTF-8 json_pp);
+      add loop-JIT pop/shift/$# on @$aref and non-modifying computed-index/
+      computed-key aelem/helem/exists (reusing existing IR opcodes); add
+      sub-JIT outer @ARRAY (OP_AELEMFAST_LEX, OP_PADAV), $#$ref/$#OUTER
+      (OP_AV2ARYLEN), scalar(@$ref) (OP_RV2AV), and OP_RV2HV/OP_AELEM/
+      OP_HELEM (unlocking patterns like YAML::PP::Parser::level); add
+      t/31-m16-general-coverage.t.
