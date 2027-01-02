@@ -72,7 +72,8 @@ jit_sub_const_info(pTHX_ const OP *op, JitType *out_t,
 
 bool
 jit_sub_decode_multideref(pTHX_ const OP *op, JitSubMderefPlan *plan,
-                          IV max_defgv_idx, bool require_void_sassign)
+                          IV max_defgv_idx, bool require_void_sassign,
+                          bool allow_index_none)
 {
     UNOP_AUX_item *items;
     UV actions;
@@ -201,6 +202,14 @@ jit_sub_decode_multideref(pTHX_ const OP *op, JitSubMderefPlan *plan,
             if (st->idx_padix == 0) {
                 return FALSE;
             }
+            break;
+        case MDEREF_INDEX_none:
+            if (!allow_index_none || !(actions & MDEREF_FLAG_last)
+                || plan->is_mod || plan->is_exists || plan->is_defer
+                || st->root_is_defgv) {
+                return FALSE;
+            }
+            plan->end_container_kind = is_hv ? 1 : 2;
             break;
         default:
             return FALSE;

@@ -233,9 +233,38 @@ jit_sv_emit_rv_to_container(const JitSvEmit *e, ir_ref sv,
             ir_ref stf = ir_LOAD_U32(ir_ADD_OFFSET(stash, (intptr_t)JIT_OFF_SV_FLAGS));
             ir_ref if_amg = ir_IF(ir_NE(ir_AND_U32(stf, ir_CONST_U32(SVf_AMAGIC)),
                                         ir_CONST_U32(0)));
+            ir_ref end_amg_ok, end_no_amg;
             ir_IF_TRUE_cold(if_amg);
-            e->emit_fail(ctx, e->fail_ctx);
+            {
+#ifdef MULTIPLICITY
+                if (e->thx_ref != IR_UNUSED) {
+                    ir_ref ok_deref = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_stash_allows_direct_deref),
+                                                e->thx_ref, stash, ir_CONST_BOOL(is_hv ? 1 : 0));
+                    ir_ref if_ovl = ir_IF(ir_EQ(ok_deref, ir_CONST_BOOL(0)));
+                    ir_IF_TRUE_cold(if_ovl);
+                    e->emit_fail(ctx, e->fail_ctx);
+                    ir_IF_FALSE(if_ovl);
+                    end_amg_ok = ir_END();
+                }
+                else {
+                    e->emit_fail(ctx, e->fail_ctx);
+                    end_amg_ok = IR_UNUSED;
+                }
+#else
+                ir_ref ok_deref = ir_CALL_2(IR_BOOL, ir_CONST_ADDR(jit_stash_allows_direct_deref),
+                                            stash, ir_CONST_BOOL(is_hv ? 1 : 0));
+                ir_ref if_ovl = ir_IF(ir_EQ(ok_deref, ir_CONST_BOOL(0)));
+                ir_IF_TRUE_cold(if_ovl);
+                e->emit_fail(ctx, e->fail_ctx);
+                ir_IF_FALSE(if_ovl);
+                end_amg_ok = ir_END();
+#endif
+            }
             ir_IF_FALSE(if_amg);
+            if (end_amg_ok != IR_UNUSED) {
+                end_no_amg = ir_END();
+                ir_MERGE_2(end_amg_ok, end_no_amg);
+            }
             end_st_ok = ir_END();
         }
         ir_IF_FALSE(if_st);

@@ -3426,6 +3426,9 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                 if (st == 1) { /* JT_I64 */
                     rpp_push_1(sv_2mortal(newSViv(stk_vals[si].iv)));
                 }
+                else if (st == 2) { /* JT_F64 */
+                    rpp_push_1(sv_2mortal(newSVnv(stk_vals[si].nv)));
+                }
                 else if (st == 3) { /* JT_BOOL */
                     rpp_push_1(stk_vals[si].iv ? &PL_sv_yes : &PL_sv_no);
                 }
@@ -3457,6 +3460,9 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
             st = stk_types[si];
             if (st == 1) { /* JT_I64 */
                 rpp_push_1(sv_2mortal(newSViv(stk_vals[si].iv)));
+            }
+            else if (st == 2) { /* JT_F64 */
+                rpp_push_1(sv_2mortal(newSVnv(stk_vals[si].nv)));
             }
             else if (st == 3) { /* JT_BOOL */
                 rpp_push_1(stk_vals[si].iv ? &PL_sv_yes : &PL_sv_no);

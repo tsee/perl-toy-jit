@@ -646,6 +646,7 @@ bool       jit_sv_inc_dec_iv(pTHX_ SV *sv, IV delta, bool is_post, IV *out_val);
 bool       jit_sv_add_iv_inplace(pTHX_ SV *sv, IV delta);
 bool       jit_sv_cmp_iv(pTHX_ SV *a, SV *b, IV *out_cmp);
 bool       jit_sv_unbox_iv_opt(pTHX_ SV *sv, IV *out_iv);
+bool       jit_stash_allows_direct_deref(pTHX_ HV *stash, bool is_hv);
 I32        jit_sv_is_defined(pTHX_ SV *sv);
 I32        jit_sv_is_truthy(pTHX_ SV *sv);
 SV        *jit_gv_sv_fetch(pTHX_ GV *gv);

@@ -1344,15 +1344,34 @@ jit_sv_add_iv_inplace(pTHX_ SV *sv, IV delta)
 bool
 jit_sv_unbox_iv_opt(pTHX_ SV *sv, IV *out_iv)
 {
+    U32 f;
     PERL_UNUSED_CONTEXT;
     if (!sv || !out_iv) {
         return FALSE;
     }
-    if ((SvFLAGS(sv) & JIT_SV_READ_BOUND_IV_MASK) != JIT_SV_READ_BOUND_IV_EXPECT) {
-        return FALSE;
+    f = SvFLAGS(sv);
+    if ((f & JIT_SV_READ_BOUND_IV_MASK) == JIT_SV_READ_BOUND_IV_EXPECT) {
+        *out_iv = SvIVX(sv);
+        return TRUE;
     }
-    *out_iv = SvIVX(sv);
-    return TRUE;
+    if ((f & (SVf_IOK | SVf_NOK | SVf_IVisUV | SVf_ROK | SVs_GMG | SVs_RMG))
+        == (SVf_IOK | SVf_NOK)) {
+        IV iv = SvIVX(sv);
+        if (iv >= -((IV)1 << 53) && iv <= ((IV)1 << 53) && (NV)iv == SvNVX(sv)) {
+            *out_iv = iv;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+bool
+jit_stash_allows_direct_deref(pTHX_ HV *stash, bool is_hv)
+{
+    if (!stash) {
+        return TRUE;
+    }
+    return gv_handler(stash, is_hv ? to_hv_amg : to_av_amg) == NULL;
 }
 
 bool

@@ -36,6 +36,7 @@ typedef struct {
     bool         is_defer;
     bool         is_mod;
     bool         is_exists;
+    U8           end_container_kind; /* 0=elem, 1=HV (JT_HV), 2=AV (JT_AV) */
     U8           num_steps;
     JitSubMdStep steps[JIT_SUB_MDEREF_MAX_STEPS];
 } JitSubMderefPlan;
@@ -50,7 +51,8 @@ bool jit_sub_const_info(pTHX_ const OP *op, JitType *out_t,
 
 /* Decode OP_MULTIDEREF (reads, exists, and OPf_MOD writes paired with OP_SASSIGN). */
 bool jit_sub_decode_multideref(pTHX_ const OP *op, JitSubMderefPlan *plan,
-                               IV max_defgv_idx, bool require_void_sassign);
+                               IV max_defgv_idx, bool require_void_sassign,
+                               bool allow_index_none);
 
 /* Verify a 2-successor CFG rooted at block 0 is a strict DAG and optionally
  * compute reverse-RPO order and reachability flags. */

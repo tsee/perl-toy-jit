@@ -452,3 +452,22 @@ Revision history for Perl::JIT
       (all four compilation tiers), supported constructs, API reference
       (including stats() and rejections() keys), environment variables, and
       caveats.
+    - M28: stateful sub FP math, dynamic multideref/exists, and overload-aware
+      container derefs:
+      - Add JT_F64 support, OP_DIVIDE, OP_POW (with x**2 -> mul fast path),
+        OP_SQRT (with <0/NaN guard), OP_NEGATE, F64 comparisons/fallback on
+        SVf_NOK, and F64 pad/container stores and returns in
+        src/jit_stateful_sub.c + src/jit_runtime.c (unlocking
+        Statistics::Descriptive::Sparse::variance and standard_deviation).
+      - Accept exact SVf_IOK|SVf_NOK integers (|iv| <= 2^53) in
+        jit_sv_unbox_iv_opt() to eliminate deopts on integer scalars reused
+        in FP expressions.
+      - Support MDEREF_INDEX_none trailing container derefs in
+        src/jit_sub_common.[ch] and OP_EXISTS (hash) in src/jit_stateful_sub.c
+        (unlocking Graph::has_vertex's `exists $V->[4]->{$_[1]}`), and fix
+        missing iter_av=NULL argument in jit_av_store_iv/sv calls.
+      - Replace blanket SVf_AMAGIC bailout in jit_sv_emit_rv_to_container()
+        with jit_stash_allows_direct_deref() (via gv_handler for to_av_amg /
+        to_hv_amg), unlocking zero-deopt derefs on classes with stringification
+        overloading (Graph, URI, Path::Tiny, etc.).
+      - Add t/43-m28-ssub-fp-and-multideref-dyn.t.

@@ -247,7 +247,7 @@ sub_const_info(pTHX_ const OP *op, JitType *out_t, I64 *out_i, double *out_f, SV
 static bool
 sub_decode_multideref(pTHX_ const OP *op, JitSubMderefPlan *plan)
 {
-    return jit_sub_decode_multideref(aTHX_ op, plan, JIT_SUB_MAX_ARGS, FALSE);
+    return jit_sub_decode_multideref(aTHX_ op, plan, JIT_SUB_MAX_ARGS, FALSE, FALSE);
 }
 
 static bool
@@ -1721,9 +1721,9 @@ sub_emit_sv_truthy(ir_ctx *ctx, ir_ref thx_ref, ir_ref sv)
 }
 
 static ir_ref
-sub_emit_rv_to_container(ir_ctx *ctx, ir_ref sv, bool is_hv)
+sub_emit_rv_to_container(ir_ctx *ctx, ir_ref thx_ref, ir_ref sv, bool is_hv)
 {
-    JitSvEmit e = sub_sv_emitter(ctx, IR_UNUSED);
+    JitSvEmit e = sub_sv_emitter(ctx, thx_ref);
     return jit_sv_emit_rv_to_container(&e, sv, is_hv, FALSE);
 }
 
@@ -2361,7 +2361,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                         if (cont == IR_UNUSED) {
                             cont = is_pad_cont
                                 ? sub_emit_pad_container(ctx, rv_in, is_hv)
-                                : sub_emit_rv_to_container(ctx, rv_in, is_hv);
+                                : sub_emit_rv_to_container(ctx, thx_ref, rv_in, is_hv);
                             if (n_rcache < 32) {
                                 rcache[n_rcache].bb_id  = b_idx;
                                 rcache[n_rcache].kind   = ck;
@@ -2495,7 +2495,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                         ir_free(ctx);
                         return NULL;
                     }
-                    cont = sub_emit_rv_to_container(ctx, rv_in, is_hv);
+                    cont = sub_emit_rv_to_container(ctx, thx_ref, rv_in, is_hv);
                     if (is_hv) {
                         if (st->is_const_idx) {
                             HEK *hek = SvSHARED_HEK_FROM_PV(SvPVX_const(st->key_sv));
@@ -2752,7 +2752,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     return NULL;
                 }
                 {
-                    ir_ref av = sub_emit_rv_to_container(ctx, stk[sp - 1].ref, FALSE);
+                    ir_ref av = sub_emit_rv_to_container(ctx, thx_ref, stk[sp - 1].ref, FALSE);
                     if (op->op_flags & OPf_REF) {
                         stk[sp - 1].ref  = av;
                         stk[sp - 1].type = JT_AV;
@@ -2782,7 +2782,7 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                     ir_free(ctx);
                     return NULL;
                 }
-                hv = sub_emit_rv_to_container(ctx, stk[sp - 1].ref, TRUE);
+                hv = sub_emit_rv_to_container(ctx, thx_ref, stk[sp - 1].ref, TRUE);
                 stk[sp - 1].ref      = hv;
                 stk[sp - 1].type     = JT_HV;
                 stk[sp - 1].is_lval  = FALSE;
