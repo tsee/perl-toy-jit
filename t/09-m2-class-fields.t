@@ -82,14 +82,23 @@ package TrackDestroy {
     is(Perl::JIT::stats()->{entry_bailouts}, $bail_rw0,
        'feature class read-write loop had zero entry_bailouts');
 
-    my $sig_n = $ENV{PERL_VALGRIND} ? 4_000_000 : 20_000_000;
+    # Warm up bump_with_signal before arming ualarm so JIT compilation time
+    # (especially under ASan + DEBUGGING) cannot consume the alarm window.
+    for (1 .. 60) {
+        PointObj->new(count => 0)->bump_with_signal(2);
+    }
+
+    my $sig_n = $ENV{PERL_VALGRIND} ? 4_000_000 : 40_000_000;
     my $p_sig = PointObj->new(count => 0);
     my $seen_in_sig = -1;
+    my $rearms = 0;
+    my $alarm_us = $ENV{PERL_VALGRIND} ? 5_000 : 10_000;
     my $d_sig0 = Perl::JIT::stats()->{mid_deopts};
     local $SIG{ALRM} = sub {
         $seen_in_sig = $p_sig->check_count();
+        ualarm($alarm_us) if $seen_in_sig == 0 && ++$rearms <= 5;
     };
-    ualarm($ENV{PERL_VALGRIND} ? 5_000 : 2_000);
+    ualarm($alarm_us);
     my $fin = $p_sig->bump_with_signal($sig_n);
     ualarm(0);
     is($fin, $sig_n, 'feature class signal deopt completed exact count');
