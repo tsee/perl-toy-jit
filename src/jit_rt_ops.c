@@ -1299,6 +1299,98 @@ jit_new_empty_hv_mortal(pTHX)
 }
 
 SV *
+jit_new_rv_inc_mortal(pTHX_ SV *referent)
+{
+    if (!referent) {
+        return NULL;
+    }
+    return sv_2mortal(newRV_inc(referent));
+}
+
+SV *
+jit_ssub_new_anonhash(pTHX_ const JitValue *vals, const U8 *types, U8 nitems)
+{
+    HV *hv;
+    U8 npairs, p;
+
+    if ((nitems & 1) != 0) {
+        return NULL;
+    }
+    npairs = (U8)(nitems / 2);
+    for (p = 0; p < npairs; p++) {
+        U8 kt = types[p * 2];
+        U8 vt = types[p * 2 + 1];
+        if (kt == 4) {
+            SV *ksv = vals[p * 2].sv;
+            if (!ksv || !SvOK(ksv) || SvROK(ksv) || SvGMAGICAL(ksv) || SvAMAGIC(ksv)) {
+                return NULL;
+            }
+        }
+        else if (kt != 1 && kt != 2 && kt != 3) {
+            return NULL;
+        }
+        if (vt == 4) {
+            SV *vsv = vals[p * 2 + 1].sv;
+            if (vsv && SvGMAGICAL(vsv)) {
+                return NULL;
+            }
+        }
+        else if (vt != 1 && vt != 2 && vt != 3) {
+            return NULL;
+        }
+    }
+    hv = newHV();
+    if (npairs > 0) {
+        hv_ksplit(hv, (IV)npairs);
+    }
+    for (p = 0; p < npairs; p++) {
+        U8 kt = types[p * 2];
+        SV *ksv;
+        SV *vsv = jit_anon_make_sv(aTHX_ types[p * 2 + 1], &vals[p * 2 + 1]);
+        if (kt == 4) {
+            ksv = vals[p * 2].sv;
+        }
+        else {
+            ksv = sv_2mortal(jit_anon_make_sv(aTHX_ kt, &vals[p * 2]));
+        }
+        if (!hv_store_ent(hv, ksv, vsv, 0)) {
+            SvREFCNT_dec(vsv);
+        }
+    }
+    return sv_2mortal(newRV_noinc((SV *)hv));
+}
+
+SV *
+jit_ssub_new_anonlist(pTHX_ const JitValue *vals, const U8 *types, U8 nitems)
+{
+    AV *av;
+    U8 i;
+    for (i = 0; i < nitems; i++) {
+        U8 vt = types[i];
+        if (vt == 4) {
+            SV *vsv = vals[i].sv;
+            if (vsv && SvGMAGICAL(vsv)) {
+                return NULL;
+            }
+        }
+        else if (vt != 1 && vt != 2 && vt != 3) {
+            return NULL;
+        }
+    }
+    av = newAV();
+    if (nitems > 0) {
+        av_extend(av, (SSize_t)nitems - 1);
+        for (i = 0; i < nitems; i++) {
+            SV *vsv = jit_anon_make_sv(aTHX_ types[i], &vals[i]);
+            if (!av_store(av, (SSize_t)i, vsv)) {
+                SvREFCNT_dec(vsv);
+            }
+        }
+    }
+    return sv_2mortal(newRV_noinc((SV *)av));
+}
+
+SV *
 jit_new_empty_av_mortal(pTHX)
 {
     AV *av = newAV();

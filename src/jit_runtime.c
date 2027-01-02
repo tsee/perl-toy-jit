@@ -484,6 +484,8 @@ typedef struct JitTopOuterCx {
     CV                   *cv;
     PAD                  *cv_pad;
     OP                   *deopt_op;
+    SV                  **extra_argv;
+    SSize_t               extra_argc;
     I32                   cxix;
     I32                   old_depth;
     bool                  has_locals;
@@ -578,6 +580,121 @@ jit_ssub_record_bailout(pTHX_ JitRegion *reg)
     }
 }
 
+bool
+jit_ssub_slurp_hv(pTHX_ SV *hv_sv, const JitStatefulRet *ret, U8 first_idx)
+{
+    HV *hv;
+    bool from_extra;
+    SSize_t n, k;
+
+    if (!hv_sv || !ret || SvTYPE(hv_sv) != SVt_PVHV
+        || SvMAGICAL(hv_sv) || SvREADONLY(hv_sv)) {
+        return FALSE;
+    }
+    hv = (HV *)hv_sv;
+    from_extra = (g_top_outer_cx && g_top_outer_cx->sret == ret
+                  && g_top_outer_cx->extra_argv != NULL) ? TRUE : FALSE;
+    if (from_extra) {
+        n = g_top_outer_cx->extra_argc;
+    }
+    else {
+        n = (ret->argc > first_idx) ? (SSize_t)(ret->argc - first_idx) : 0;
+    }
+    if (n < 0 || (n & 1) != 0) {
+        return FALSE;
+    }
+    /* Validate all keys and values before mutating hv so bailout is atomic */
+    if (from_extra) {
+        SV **argv = g_top_outer_cx->extra_argv;
+        for (k = 0; k < n; k += 2) {
+            SV *ksv = argv[k];
+            SV *vsv = argv[k + 1];
+            if (!ksv || !SvOK(ksv) || SvROK(ksv) || SvGMAGICAL(ksv) || SvAMAGIC(ksv)) {
+                return FALSE;
+            }
+            if (vsv && SvGMAGICAL(vsv)) {
+                return FALSE;
+            }
+        }
+        hv_clear(hv);
+        if (n > 8) {
+            hv_ksplit(hv, (IV)(n / 2));
+        }
+        for (k = 0; k < n; k += 2) {
+            SV *ksv = argv[k];
+            SV *vsv = argv[k + 1];
+            SV *vcopy = vsv ? newSVsv(vsv) : newSV(0);
+            if (!hv_store_ent(hv, ksv, vcopy, 0)) {
+                SvREFCNT_dec(vcopy);
+            }
+        }
+    }
+    else {
+        for (k = 0; k < n; k += 2) {
+            U8 ki = (U8)(first_idx + k);
+            U8 vi = (U8)(first_idx + k + 1);
+            U8 kt = ret->arg_types[ki];
+            U8 vt = ret->arg_types[vi];
+            if (kt == 4) {
+                SV *ksv = ret->args[ki].sv;
+                if (!ksv || !SvOK(ksv) || SvROK(ksv) || SvGMAGICAL(ksv) || SvAMAGIC(ksv)) {
+                    return FALSE;
+                }
+            }
+            else if (kt != 1 && kt != 2 && kt != 3) {
+                return FALSE;
+            }
+            if (vt == 4) {
+                SV *vsv = ret->args[vi].sv;
+                if (vsv && SvGMAGICAL(vsv)) {
+                    return FALSE;
+                }
+            }
+            else if (vt != 1 && vt != 2 && vt != 3) {
+                return FALSE;
+            }
+        }
+        hv_clear(hv);
+        for (k = 0; k < n; k += 2) {
+            U8 ki = (U8)(first_idx + k);
+            U8 vi = (U8)(first_idx + k + 1);
+            U8 kt = ret->arg_types[ki];
+            U8 vt = ret->arg_types[vi];
+            SV *ksv;
+            SV *vcopy;
+            if (kt == 4) {
+                ksv = ret->args[ki].sv;
+            }
+            else if (kt == 1) {
+                ksv = sv_2mortal(newSViv(ret->args[ki].iv));
+            }
+            else if (kt == 2) {
+                ksv = sv_2mortal(newSVnv(ret->args[ki].nv));
+            }
+            else {
+                ksv = ret->args[ki].iv ? &PL_sv_yes : &PL_sv_no;
+            }
+            if (vt == 4) {
+                SV *vsv = ret->args[vi].sv;
+                vcopy = vsv ? newSVsv(vsv) : newSV(0);
+            }
+            else if (vt == 1) {
+                vcopy = newSViv(ret->args[vi].iv);
+            }
+            else if (vt == 2) {
+                vcopy = newSVnv(ret->args[vi].nv);
+            }
+            else {
+                vcopy = newSVsv(ret->args[vi].iv ? &PL_sv_yes : &PL_sv_no);
+            }
+            if (!hv_store_ent(hv, ksv, vcopy, 0)) {
+                SvREFCNT_dec(vcopy);
+            }
+        }
+    }
+    return TRUE;
+}
+
 OP *
 jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
 {
@@ -588,13 +705,15 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     U8 gimme;
     I32 old_depth;
     SSize_t actual_argc;
-    U8 i;
+    SSize_t ai;
+    U8 i, n_pinned;
     OP *retop;
     PAD *cv_pad, *prev_pad;
     JitStatefulRet sret;
     SV *pinned_args[JIT_STATEFUL_MAX_ARGS];
     JitTopOuterCx top_cx;
     bool has_locals;
+    bool is_slurp_hv;
     I32 rc;
 
     if (UNLIKELY(!reg || !reg->sub_inner_fn || !reg->sub_alive
@@ -666,7 +785,15 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     }
     actual_argc = AvFILLp(av) + 1;
     if (actual_argc < 0) actual_argc = 0;
-    if (UNLIKELY(actual_argc > JIT_STATEFUL_MAX_ARGS)) {
+    is_slurp_hv = (reg->sub_flags & JIT_SUB_SLURP_HV) ? TRUE : FALSE;
+    if (is_slurp_hv) {
+        if (actual_argc > (SSize_t)reg->sub_argc
+            && UNLIKELY(((actual_argc - (SSize_t)reg->sub_argc) & 1) != 0)) {
+            jit_ssub_record_bailout(aTHX_ reg);
+            return reg->orig_ppaddr(aTHX);
+        }
+    }
+    else if (UNLIKELY(actual_argc > JIT_STATEFUL_MAX_ARGS)) {
         jit_ssub_record_bailout(aTHX_ reg);
         return reg->orig_ppaddr(aTHX);
     }
@@ -679,13 +806,17 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     if (actual_argc > 0 && UNLIKELY(!AvARRAY(av))) {
         return reg->orig_ppaddr(aTHX);
     }
-    for (i = 0; i < (U8)actual_argc; i++) {
-        SV *arg = AvARRAY(av)[i];
+    for (ai = 0; ai < actual_argc; ai++) {
+        SV *arg = AvARRAY(av)[ai];
         if (arg && UNLIKELY(SvGMAGICAL(arg))) {
             jit_ssub_record_bailout(aTHX_ reg);
             return reg->orig_ppaddr(aTHX);
         }
     }
+
+    n_pinned = is_slurp_hv
+        ? (U8)((actual_argc < (SSize_t)reg->sub_argc) ? actual_argc : (SSize_t)reg->sub_argc)
+        : (U8)actual_argc;
 
     /* Keep CXt_SUB live on PL_cxstack while stateful_fn runs so caller()
      * in any outgoing Perl call-out sees the exact frame depth and metadata. */
@@ -693,9 +824,9 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     sret.push_av   = NULL;
     sret.callee_cv = cv;
     sret.want      = (gimme == G_VOID) ? 0 : ((gimme == G_LIST) ? 2 : 1);
-    sret.argc      = (U8)actual_argc;
+    sret.argc      = n_pinned;
     sret.did_deopt = 0;
-    for (i = 0; i < (U8)actual_argc; i++) {
+    for (i = 0; i < n_pinned; i++) {
         SV *arg = AvARRAY(av)[i];
         if (!arg) arg = &PL_sv_undef;
         SvREFCNT_inc_simple_void_NN(arg);
@@ -715,6 +846,10 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     top_cx.cv         = cv;
     top_cx.cv_pad     = cv_pad;
     top_cx.deopt_op   = NULL;
+    top_cx.extra_argv = (is_slurp_hv && actual_argc > (SSize_t)reg->sub_argc)
+                        ? (AvARRAY(av) + reg->sub_argc) : NULL;
+    top_cx.extra_argc = (is_slurp_hv && actual_argc > (SSize_t)reg->sub_argc)
+                        ? (actual_argc - (SSize_t)reg->sub_argc) : 0;
     top_cx.cxix       = cxix;
     top_cx.old_depth  = old_depth;
     top_cx.has_locals = has_locals;
@@ -741,7 +876,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
         jit_ssub_record_outcome(aTHX_ reg, TRUE);
         jit_region_release(aTHX_ reg, TRUE);
         SvREFCNT_dec_NN((SV *)cv);
-        for (i = 0; i < (U8)actual_argc; i++) {
+        for (i = 0; i < n_pinned; i++) {
             if (LIKELY(SvREFCNT(pinned_args[i]) > 1)) {
                 SvREFCNT_dec_NN(pinned_args[i]);
             }
@@ -793,7 +928,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
         }
         jit_region_release(aTHX_ reg, TRUE);
         if (UNLIKELY(need_slow_copy)) {
-            for (i = 0; i < (U8)actual_argc; i++) {
+            for (i = 0; i < n_pinned; i++) {
                 SAVEFREESV(pinned_args[i]);
             }
             SAVEFREESV((SV *)cv);
@@ -801,7 +936,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
         }
         else {
             SvREFCNT_dec_NN((SV *)cv);
-            for (i = 0; i < (U8)actual_argc; i++) {
+            for (i = 0; i < n_pinned; i++) {
                 if (LIKELY(SvREFCNT(pinned_args[i]) > 1)) {
                     SvREFCNT_dec_NN(pinned_args[i]);
                 }
@@ -821,7 +956,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     if (rc < 0) {
         jit_region_release(aTHX_ reg, TRUE);
         ENTER;
-        for (i = 0; i < (U8)actual_argc; i++) {
+        for (i = 0; i < n_pinned; i++) {
             SAVEFREESV(pinned_args[i]);
         }
         SAVEFREESV((SV *)cv);
@@ -837,7 +972,7 @@ jit_stateful_top_dispatch(pTHX_ JitRegion *reg)
     }
     jit_region_release(aTHX_ reg, TRUE);
     SvREFCNT_dec_NN((SV *)cv);
-    for (i = 0; i < (U8)actual_argc; i++) {
+    for (i = 0; i < n_pinned; i++) {
         SvREFCNT_dec_NN(pinned_args[i]);
     }
     return reg->orig_ppaddr(aTHX);
@@ -2073,7 +2208,9 @@ jit_stateful_push_sub_cx(pTHX_ JitStatefulFrame *f, OP *cur_op)
     for (i = 0; i < f->num_locals; i++) {
         PADOFFSET pix = f->local_padix[i];
         if (pix != 0 && PL_curpad[pix]) {
-            SvPADSTALE_off(PL_curpad[pix]);
+            if (SvTYPE(PL_curpad[pix]) != SVt_PVHV && SvTYPE(PL_curpad[pix]) != SVt_PVAV) {
+                SvPADSTALE_off(PL_curpad[pix]);
+            }
             save_clearsv(&PL_curpad[pix]);
         }
     }
@@ -2153,6 +2290,18 @@ jit_stateful_clear_locals(pTHX_ SV **pad, const PADOFFSET *locals, U16 num_local
                 PADOFFSET pix = v_locals[k];
                 SV *sv = (pix != 0) ? v_pad[pix] : NULL;
                 if (!sv) {
+                    continue;
+                }
+                if (SvTYPE(sv) == SVt_PVHV) {
+                    if (SvREFCNT(sv) > 1 || SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)) {
+                        SV *fresh = (SV *)newHV();
+                        SvPADMY_on(fresh);
+                        v_pad[pix] = fresh;
+                        SvREFCNT_dec(sv);
+                    }
+                    else {
+                        hv_clear((HV *)sv);
+                    }
                     continue;
                 }
                 if (SvREFCNT(sv) > 1 || SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)) {
@@ -3407,7 +3556,9 @@ jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
         for (li = 0; li < num_locals; li++) {
             PADOFFSET pix = locals[li];
             if (pix != 0 && PL_curpad[pix]) {
-                SvPADSTALE_off(PL_curpad[pix]);
+                if (SvTYPE(PL_curpad[pix]) != SVt_PVHV && SvTYPE(PL_curpad[pix]) != SVt_PVAV) {
+                    SvPADSTALE_off(PL_curpad[pix]);
+                }
                 save_clearsv(&PL_curpad[pix]);
             }
         }

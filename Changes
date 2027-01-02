@@ -471,3 +471,17 @@ Revision history for Perl::JIT
         to_hv_amg), unlocking zero-deopt derefs on classes with stringification
         overloading (Graph, URI, Path::Tiny, etc.).
       - Add t/43-m28-ssub-fp-and-multideref-dyn.t.
+    - M29: hash-slurping constructor prologs and constructor body ops in
+      stateful sub-JIT:
+      - Support `my ($class, %args) = @_;`, `my %args = @_;`, and
+        `my $class = shift; my %args = @_;` prologs in src/jit_stateful_sub.c
+        (with JIT_SUB_SLURP_HV in jit_stateful_top_dispatch for arbitrary
+        even-length argument lists and atomic odd-arg/undef-key bailout via
+        jit_ssub_slurp_hv in src/jit_runtime.c).
+      - Support local SVt_PVHV cleanup/replacement on escape in
+        jit_stateful_clear_locals() and skip SvPADSTALE_off on HV/AV locals.
+      - Support OP_PADHV (\%args), OP_SREFGEN, OP_ANONHASH, OP_ANONLIST,
+        OP_BLESS (2-arg), OP_LENGTH, and local PADHV multideref reads in
+        src/jit_stateful_sub.c + jit_rt_ops.c (compiling
+        TOML::Tiny::Tokenizer::new and standard Perl OO constructors natively).
+      - Add t/44-m29-hash-slurp-constructors.t.

@@ -426,6 +426,7 @@ struct JitRegion {
 #define JIT_SUB_HAS_LOOP       0x40
 #define JIT_SUB_IS_STATEFUL    0x80
 #define JIT_SUB_HAS_TAIL_RET   0x0100
+#define JIT_SUB_SLURP_HV       0x0200
 
 typedef enum {
     JIT_STATE_PROFILING = 0,
@@ -593,6 +594,10 @@ bool jit_av_push_nv(pTHX_ AV *av, NV val, AV *iter_av);
 bool jit_av_push_sv(pTHX_ AV *av, SV *val, AV *iter_av);
 SV  *jit_new_anonhash(pTHX_ const JitAnonRuntime *site, const JitValue *vals);
 SV  *jit_new_anonlist(pTHX_ const JitAnonRuntime *site, const JitValue *vals);
+SV  *jit_ssub_new_anonhash(pTHX_ const JitValue *vals, const U8 *types, U8 nitems);
+SV  *jit_ssub_new_anonlist(pTHX_ const JitValue *vals, const U8 *types, U8 nitems);
+SV  *jit_new_rv_inc_mortal(pTHX_ SV *referent);
+bool jit_ssub_slurp_hv(pTHX_ SV *hv_sv, const JitStatefulRet *ret, U8 first_idx);
 bool jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash);
 bool jit_sub_entry_check(pTHX_ const JitRegion *reg, JitValue *out_args,
                          IV *out_depth_rem, IV *out_argc);
