@@ -90,6 +90,7 @@ typedef struct {
 typedef struct {
     U8   is_hash;
     U8   nitems;
+    U8   stash_needs_recheck;
     U8   item_types[JIT_ANON_MAX_ITEMS];
     SV  *const_keys[JIT_ANON_MAX_ITEMS / 2];
     U32  key_hashes[JIT_ANON_MAX_ITEMS / 2];

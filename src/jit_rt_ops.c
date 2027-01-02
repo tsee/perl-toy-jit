@@ -936,13 +936,15 @@ jit_new_anonhash(pTHX_ const JitAnonRuntime *site, const JitValue *vals)
     }
     rv = sv_2mortal(newRV_noinc((SV *)hv));
     if (site->bless_stash) {
-        const char *hname = HvNAME(site->bless_stash);
-        STRLEN hlen = hname ? HvNAMELEN(site->bless_stash) : 0;
-        HV *live = hname
-            ? gv_stashpvn(hname, hlen, HvNAMEUTF8(site->bless_stash) ? SVf_UTF8 : 0)
-            : NULL;
-        if (UNLIKELY(live != site->bless_stash)) {
-            return NULL;
+        if (UNLIKELY(site->stash_needs_recheck)) {
+            const char *hname = HvNAME(site->bless_stash);
+            STRLEN hlen = hname ? HvNAMELEN(site->bless_stash) : 0;
+            HV *live = hname
+                ? gv_stashpvn(hname, hlen, HvNAMEUTF8(site->bless_stash) ? SVf_UTF8 : 0)
+                : NULL;
+            if (UNLIKELY(live != site->bless_stash)) {
+                return NULL;
+            }
         }
         sv_bless(rv, site->bless_stash);
     }

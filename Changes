@@ -237,3 +237,9 @@ Revision history for Perl::JIT
       g_owner_thx opfree guard, non-outer PadnameOUTER rpeep filter, nothrow
       jit_sv_clear_padlocal, and fused-substr ro_disallowed lookup fix); add
       t/31-m16-general-coverage.t.
+    - Refactor: extract shared dstogov/ir SV primitive emitters into
+      src/jit_ir_sv.[ch] (unboxing, truthiness, container deref/guards, array
+      fetch/len/fill, shared-HEK hash fetch/exists, and fast inline IV/SV pad
+      stores) shared across loop JIT, sub-JIT, and stateful sub-JIT; gate the
+      live stash recheck in jit_new_anonhash() on num_perl_call_sites > 0 to
+      recover d_hash_oo_pipeline performance.

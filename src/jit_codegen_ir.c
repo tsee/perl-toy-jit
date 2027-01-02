@@ -424,9 +424,10 @@ jit_compile_entry(pTHX_ JitEntry *entry)
             const JitAnonSite *src_as = &fn.anon_sites[as_i];
             JitAnonRuntime    *dst_as = &reg->anon_sites[as_i];
             U8 p;
-            dst_as->is_hash     = src_as->is_hash;
-            dst_as->nitems      = src_as->nitems;
-            dst_as->bless_stash = src_as->bless_stash;
+            dst_as->is_hash             = src_as->is_hash;
+            dst_as->nitems              = src_as->nitems;
+            dst_as->stash_needs_recheck = (fn.num_perl_call_sites > 0) ? 1 : 0;
+            dst_as->bless_stash         = src_as->bless_stash;
             memcpy(dst_as->item_types, src_as->item_types, sizeof(dst_as->item_types));
             for (p = 0; p < (U8)(src_as->nitems / 2); p++) {
                 SV *ksv = src_as->const_keys[p];
