@@ -1426,8 +1426,9 @@ ssub_propagate_marks(SsubBlock *tbb, const int *mark_base, int mark_sp)
     return TRUE;
 }
 
-JitRegion *
-jit_compile_stateful_sub(pTHX_ JitSubSlot *slot, CV *sample_cv)
+static JitRegion *
+jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
+                            bool allow_enterloop, bool *out_rejected_for_loop)
 {
     SsubCtx sc;
     OP *cold_targets[SSUB_MAX_BLOCKS];
@@ -1513,6 +1514,15 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot, CV *sample_cv)
         PL_curpad = saved_curpad;
         return NULL;
     }
+    /* Top-level entersub dispatch skips loop-containing subs: interpreted callers
+     * already enter the compiled inner loop directly without CXt_SUB round-trips. */
+    if (!allow_enterloop && sc.has_enterloop) {
+        if (out_rejected_for_loop) {
+            *out_rejected_for_loop = TRUE;
+        }
+        PL_curpad = saved_curpad;
+        return NULL;
+    }
     /* Require at least 2 ops for 0-arg subs (N-arg subs wrapping a loop may have 1 body op) */
     if ((sc.num_ops < 2 && sc.num_params == 0)
         || sc.num_ops == 0
@@ -1547,7 +1557,14 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot, CV *sample_cv)
     }
     reg->entry_op          = sc.first_op;
     reg->sub_cv            = is_cloned ? NULL : cv;
+    reg->sub_cv_root       = CvROOT(cv);
     reg->sub_gen           = PL_sub_generation;
+    reg->sub_argc          = sc.num_params;
+    reg->sub_flags         = (U8)(JIT_SUB_IS_STATEFUL
+                                  | (is_cloned ? JIT_SUB_CLONED_OK : 0)
+                                  | (sc.is_exact_arity ? JIT_SUB_EXACT_ARITY : 0)
+                                  | (sc.has_enterloop ? JIT_SUB_HAS_LOOP : 0));
+    reg->sub_alive         = 1;
     reg->refcnt            = 1;
     reg->ssub_no_arg_alias = (num_cold == 0 && !sc.uses_raw_defav && !sc.has_enterloop) ? 1 : 0;
 
@@ -4188,4 +4205,136 @@ compile_fail:
     ir_free(ctx);
     jit_region_release(aTHX_ reg, TRUE);
     return NULL;
+}
+
+JitRegion *
+jit_compile_stateful_sub(pTHX_ JitSubSlot *slot, CV *sample_cv)
+{
+    return jit_compile_stateful_sub_ex(aTHX_ slot, sample_cv, TRUE, NULL);
+}
+
+static JitPpFn
+ssub_compile_top_wrapper(pTHX_ JitRegion *reg, CV *cv)
+{
+    ir_ctx ctx_s;
+    ir_ctx *ctx = &ctx_s;
+    ir_ref ret_op;
+    void *fn;
+    char lbl[224];
+    GV *cgv = (cv && !CvNAMED(cv)) ? CvGV(cv) : NULL;
+    const char *sname = (cgv && isGV_with_GP(cgv)) ? GvNAME(cgv) : "__ANON__";
+    HV *gst = (cgv && isGV_with_GP(cgv)) ? GvSTASH(cgv) : NULL;
+    const char *pname = (gst && HvNAME_HEK(gst)) ? HvNAME_get(gst) : "";
+
+    ir_init(ctx, SSUB_IR_FLAGS, 16, 64);
+    ctx->mflags   = jit_codegen_cpu_mflags();
+    ctx->ret_type = IR_ADDR;
+    ir_START();
+#ifdef MULTIPLICITY
+    {
+        ir_ref thx_ref = ir_PARAM(IR_ADDR, "my_perl", 1);
+        ret_op = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_stateful_top_dispatch),
+                           thx_ref, ir_CONST_ADDR(reg));
+    }
+#else
+    ret_op = ir_CALL_1(IR_ADDR, ir_CONST_ADDR(jit_stateful_top_dispatch),
+                       ir_CONST_ADDR(reg));
+#endif
+    ir_RETURN(ret_op);
+
+    snprintf(lbl, sizeof(lbl), "ssub_top:%s%s%s@%s:%ld",
+             pname, *pname ? "::" : "", sname ? sname : "__ANON__",
+             jit_cop_file(PL_curcop),
+             PL_curcop ? (long)CopLINE(PL_curcop) : 0L);
+    fn = jit_codegen_emit_ir(ctx, lbl);
+    ir_free(ctx);
+    return (JitPpFn)fn;
+}
+
+JitRegion *
+jit_compile_stateful_sub_entry(pTHX_ JitEntry *entry)
+{
+    PERL_CONTEXT *cx;
+    CV *cv;
+    JitSubSlot *slot;
+    JitRegion *reg, *attached;
+    JitPpFn wrap_fn;
+
+    if (!entry || !entry->entry_op || cxstack_ix < 0) {
+        return NULL;
+    }
+    cx = CX_CUR();
+    if (CxTYPE(cx) != CXt_SUB || CxMULTICALL(cx) || !CxHASARGS(cx)) {
+        return NULL;
+    }
+    cv = cx->blk_sub.cv;
+    if (!cv || SvTYPE((SV *)cv) != SVt_PVCV || CvISXSUB(cv)
+        || CvCLONE(cv) || CvLVALUE(cv) || CvCONST(cv) || !CvROOT(cv)) {
+        return NULL;
+    }
+
+    slot = jit_sub_slot_get_or_create(aTHX_ entry->entry_op, cv);
+    if (!slot) {
+        return NULL;
+    }
+
+    /* Reuse already-compiled stateful sub region if slot was warmed from a JIT loop */
+    attached = jit_sub_slot_claim_or_attach_stateful(aTHX_ slot, NULL, NULL);
+    if (attached) {
+        jit_sub_slot_release(slot);
+        if (attached->sub_flags & JIT_SUB_HAS_LOOP) {
+            jit_region_release(aTHX_ attached, TRUE);
+            return NULL;
+        }
+        attached->orig_ppaddr = entry->orig_ppaddr;
+        if (!attached->code_fn) {
+            wrap_fn = ssub_compile_top_wrapper(aTHX_ attached, cv);
+            if (!wrap_fn) {
+                jit_region_release(aTHX_ attached, TRUE);
+                return NULL;
+            }
+            attached->code_fn = wrap_fn;
+        }
+        return attached;
+    }
+
+    if (slot->compile_tried) {
+        jit_sub_slot_release(slot);
+        return NULL;
+    }
+    slot->compile_tried = 1;
+
+    {
+        bool rejected_for_loop = FALSE;
+        reg = jit_compile_stateful_sub_ex(aTHX_ slot, cv, FALSE, &rejected_for_loop);
+        if (!reg || !reg->sub_inner_fn) {
+            if (rejected_for_loop) {
+                slot->compile_tried = 0;
+            }
+            jit_sub_slot_release(slot);
+            if (reg) {
+                jit_region_release(aTHX_ reg, TRUE);
+            }
+            return NULL;
+        }
+    }
+
+    reg->entry_op    = entry->entry_op;
+    reg->orig_ppaddr = entry->orig_ppaddr;
+    wrap_fn = ssub_compile_top_wrapper(aTHX_ reg, cv);
+    if (!wrap_fn) {
+        jit_sub_slot_release(slot);
+        jit_region_release(aTHX_ reg, TRUE);
+        return NULL;
+    }
+    reg->code_fn = wrap_fn;
+
+    attached = jit_sub_slot_claim_or_attach_stateful(aTHX_ slot, reg,
+                                                     (JitStatefulSubFn)reg->sub_inner_fn);
+    jit_sub_slot_release(slot);
+    if (attached != reg) {
+        jit_region_release(aTHX_ reg, TRUE);
+        return attached;
+    }
+    return reg;
 }

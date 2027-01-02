@@ -329,6 +329,9 @@ struct JitRegion {
 #define JIT_SUB_HAS_SCRATCH_SV 0x04
 #define JIT_SUB_CLONED_OK      0x08
 #define JIT_SUB_HAS_OUTER      0x10
+#define JIT_SUB_EXACT_ARITY    0x20
+#define JIT_SUB_HAS_LOOP       0x40
+#define JIT_SUB_IS_STATEFUL    0x80
 
 typedef enum {
     JIT_STATE_PROFILING = 0,
@@ -493,6 +496,10 @@ JitSubSlot *jit_sub_slot_get_or_create(pTHX_ OP *first_op, CV *cv);
 void       jit_sub_slot_release(JitSubSlot *slot);
 void       jit_sub_slot_publish(pTHX_ OP *first_op, JitRegion *reg, U8 kind,
                                 JitStatefulSubFn stateful_fn);
+JitRegion *jit_sub_slot_claim_or_attach_stateful(pTHX_ JitSubSlot *slot,
+                                                 JitRegion *new_reg,
+                                                 JitStatefulSubFn stateful_fn);
+OP        *jit_stateful_top_dispatch(pTHX_ JitRegion *reg);
 JitRegion *jit_runtime_lookup_op_region(pTHX_ OP *entry_op);
 I32        jit_stateful_sub_deopt(pTHX_ CV *cv, OP *deopt_op, COP *deopt_cop,
                                   PAD *saved_comppad, SV **saved_curpad,

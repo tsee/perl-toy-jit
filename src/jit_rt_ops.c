@@ -27,6 +27,9 @@ jit_sv_store_iv_safe(pTHX_ SV *sv, IV val)
         || SvMAGICAL(sv) || SvROK(sv) || SvTYPE(sv) > SVt_PVMG) {
         return FALSE;
     }
+    if (SvPADMY(sv) && !SvPADTMP(sv)) {
+        SvPADSTALE_off(sv);
+    }
     sv_setiv(sv, val);
     return TRUE;
 }
@@ -37,6 +40,9 @@ jit_sv_store_nv_safe(pTHX_ SV *sv, NV val)
     if (!sv || sv == &PL_sv_undef || SvREADONLY(sv) || (SvFLAGS(sv) & SVf_PROTECT)
         || SvMAGICAL(sv) || SvROK(sv) || SvTYPE(sv) > SVt_PVMG) {
         return FALSE;
+    }
+    if (SvPADMY(sv) && !SvPADTMP(sv)) {
+        SvPADSTALE_off(sv);
     }
     sv_setnv(sv, val);
     return TRUE;

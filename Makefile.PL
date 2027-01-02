@@ -149,7 +149,7 @@ jit_cg_arena\$(OBJ_EXT) : src/jit_cg_arena.c src/jit_codegen_internal.h src/jit_
 jit_cg_ops\$(OBJ_EXT) : src/jit_cg_ops.c src/jit_codegen_internal.h src/jit_ir_sv.h src/jit_codegen_ir.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_cg_ops.c
 
-jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_internal.h src/jit_codegen_ir.h src/jit_sub.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h src/jit_frontend.h vendor/ir/ir.h vendor/ir/ir_builder.h
+jit_codegen_ir\$(OBJ_EXT) : src/jit_codegen_ir.c src/jit_codegen_internal.h src/jit_codegen_ir.h src/jit_sub.h src/jit_stateful_sub.h src/jit_runtime.h src/jit_perl_offsets.h src/jit_ir.h src/jit_frontend.h vendor/ir/ir.h vendor/ir/ir_builder.h
 	\$(CCCMD) \$(CCCDLFLAGS) "-I\$(PERL_INC)" \$(PASTHRU_DEFINE) \$(DEFINE) src/jit_codegen_ir.c
 
 minilua\$(EXE_EXT) : vendor/ir/dynasm/minilua.c

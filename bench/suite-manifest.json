@@ -126,6 +126,13 @@
     "script": "bench/macro/d_oo_poly_dispatch.pl"
   },
   {
+    "id": "d_oo_callgraph",
+    "tier": "D",
+    "milestone": "M20",
+    "kind": "steady",
+    "script": "bench/macro/d_oo_callgraph.pl"
+  },
+  {
     "id": "e_cold_startup",
     "tier": "E",
     "milestone": "M0",

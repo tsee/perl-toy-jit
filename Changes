@@ -282,3 +282,19 @@ Revision history for Perl::JIT
         src/jit_sub.c and src/jit_stateful_sub.c, fix live callee_cv in
         jit_stateful_run_loop_nolocals(), and add
         t/34-m19-startup-and-sub-common.t.
+    - M20: standalone function/method/closure JIT via top-level entersub:
+      - Route top-level entersub candidates in jit_compile_entry() to fall
+        back from stateless jit_sub.c to DAG stateful sub-JIT
+        (jit_compile_stateful_sub_entry + ssub_compile_top_wrapper +
+        jit_stateful_top_dispatch), sharing JitSubSlot with JIT-loop callers
+        and guarding jit_runtime_lookup_sub_region() with JIT_SUB_IS_STATEFUL.
+      - Support OP_MULTIPARAM exact-arity checks (JIT_SUB_EXACT_ARITY),
+        CvCLONED closures, OP_AELEMFAST+OP_PADSV_STORE (my $self = $_[0]),
+        skip loop-containing subs at top-level (JIT_SUB_HAS_LOOP) so
+        interpreted callers hit compiled inner loops directly, and add
+        first-op bypass in jit_stateful_sub_deopt().
+      - Fix SVs_PADSTALE clearing in jit_sv_store_iv_safe()/nv_safe() and
+        fix jit_real_cx_comppad() to walk si->si_prev across nested PERL_SI
+        stacks (overload/magic callbacks).
+      - Add t/35-m20-standalone-stateful-subs.t (41 tests) and Tier D
+        benchmark bench/macro/d_oo_callgraph.pl.

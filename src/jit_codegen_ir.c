@@ -8,6 +8,7 @@
 
 #include "jit_frontend.h"
 #include "jit_sub.h"
+#include "jit_stateful_sub.h"
 #include "jit_codegen_internal.h"
 
 static bool
@@ -285,7 +286,11 @@ jit_compile_entry(pTHX_ JitEntry *entry)
         || entry->entry_op->op_type == OP_AELEMFAST
         || entry->entry_op->op_type == OP_AELEMFAST_LEX
         || entry->entry_op->op_type == OP_PADAV) {
-        return jit_compile_sub_entry(aTHX_ entry);
+        JitRegion *sreg = jit_compile_sub_entry(aTHX_ entry);
+        if (!sreg) {
+            sreg = jit_compile_stateful_sub_entry(aTHX_ entry);
+        }
+        return sreg;
     }
     if (!jit_frontend_build_ir(aTHX_ entry->entry_op, &fn, &rej)) {
         jit_runtime_record_reject(aTHX_ &rej);
