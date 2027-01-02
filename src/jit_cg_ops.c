@@ -515,7 +515,7 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
                 bool is_hv = (ins->op == JIR_RV_TO_HV);
                 bool is_wr = (!is_hv && (ins->imm_u8 & 2)) ? TRUE : FALSE;
-                val_map[cur] = jit_sv_emit_rv_to_container(&se, val_map[ins->op1], is_hv, is_wr);
+                val_map[cur] = jit_sv_emit_rv_to_container(&se, val_map[ins->op1], is_hv, is_wr, FALSE);
                 break;
             }
 

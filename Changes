@@ -501,3 +501,7 @@ Revision history for Perl::JIT
       dualvar constants as JT_SV instead of unboxing to JT_F64/JT_I64 across
       OP_CONST classifiers (src/jit_stateful_sub.c, src/jit_sub_common.c,
       src/jit_fe_cfg.c), fixing JSON-PP t/core_bools.t.
+    - Perf: gate jit_stash_allows_direct_deref() on check_amg_table in
+      jit_sv_emit_rv_to_container() (enabled for OO sub-JITs, disabled for
+      tight call-free Loop and map/grep inner loops) to avoid register spills
+      on b_array_2d_matmul (1.146 ms -> 1.058 ms, 8.36x).

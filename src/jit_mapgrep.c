@@ -1622,7 +1622,7 @@ jit_compile_mapgrep_entry(pTHX_ JitEntry *entry)
                                 r_sv = cur_sv;
                             }
                             cont_ref = jit_sv_emit_rv_to_container(&se, r_sv,
-                                           mp->steps[s].kind == JIT_SMD_RV_HV, FALSE);
+                                           mp->steps[s].kind == JIT_SMD_RV_HV, FALSE, FALSE);
                         }
                         if (mp->steps[s].kind == JIT_SMD_RV_HV || mp->steps[s].kind == JIT_SMD_PAD_HV) {
                             if (mp->steps[s].is_const_idx) {

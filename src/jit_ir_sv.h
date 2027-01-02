@@ -37,9 +37,13 @@ ir_ref jit_sv_emit_unbox_nv(const JitSvEmit *e, ir_ref sv,
 /* Perl SV boolean truthiness (undef/no/yes/IV/NV/PV/cleared-undef/non-obj ROK). */
 ir_ref jit_sv_emit_truthy(const JitSvEmit *e, ir_ref sv);
 
-/* Dereference a plain HV or AV reference (guarding SVf_ROK, SVs_GMG, SVf_AMAGIC). */
+/* Dereference a plain HV or AV reference (guarding SVf_ROK, SVs_GMG, SVf_AMAGIC).
+ * When check_amg_table is TRUE, stashes with SVf_AMAGIC are checked via
+ * jit_stash_allows_direct_deref() so string-overloaded classes deref natively;
+ * when FALSE, SVf_AMAGIC fails directly to keep tight inner loops call-free. */
 ir_ref jit_sv_emit_rv_to_container(const JitSvEmit *e, ir_ref sv,
-                                   bool is_hv, bool is_write);
+                                   bool is_hv, bool is_write,
+                                   bool check_amg_table);
 
 /* Validate a lexical pad/outer HV or AV container. */
 ir_ref jit_sv_emit_pad_container(const JitSvEmit *e, ir_ref sv, bool is_hv);

@@ -1724,7 +1724,7 @@ static ir_ref
 sub_emit_rv_to_container(ir_ctx *ctx, ir_ref thx_ref, ir_ref sv, bool is_hv)
 {
     JitSvEmit e = sub_sv_emitter(ctx, thx_ref);
-    return jit_sv_emit_rv_to_container(&e, sv, is_hv, FALSE);
+    return jit_sv_emit_rv_to_container(&e, sv, is_hv, FALSE, TRUE);
 }
 
 static ir_ref

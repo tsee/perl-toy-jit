@@ -3125,7 +3125,7 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
                     }
                     else {
                         cont_ref = jit_sv_emit_rv_to_container(&se, cur_sv, step_is_hv,
-                                                               (do_write && is_last));
+                                                               (do_write && is_last), TRUE);
                     }
 
                     if (do_write && is_last) {
@@ -3380,7 +3380,7 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
                     se.thx_ref          = thx_ref;
                     se.emit_fail        = ssub_sv_fail;
                     se.fail_ctx         = &fc;
-                    av_ref = jit_sv_emit_rv_to_container(&se, stk[sp - 1].ref, FALSE, FALSE);
+                    av_ref = jit_sv_emit_rv_to_container(&se, stk[sp - 1].ref, FALSE, FALSE, TRUE);
                     if (op->op_flags & OPf_REF) {
                         stk[sp - 1].ref  = av_ref;
                         stk[sp - 1].type = JT_AV;
@@ -3444,7 +3444,7 @@ jit_compile_stateful_sub_ex(pTHX_ JitSubSlot *slot, CV *sample_cv,
                 se.thx_ref          = thx_ref;
                 se.emit_fail        = ssub_sv_fail;
                 se.fail_ctx         = &fc;
-                stk[sp - 1].ref        = jit_sv_emit_rv_to_container(&se, stk[sp - 1].ref, TRUE, FALSE);
+                stk[sp - 1].ref        = jit_sv_emit_rv_to_container(&se, stk[sp - 1].ref, TRUE, FALSE, TRUE);
                 stk[sp - 1].type       = JT_HV;
                 stk[sp - 1].is_lval    = FALSE;
                 stk[sp - 1].is_scratch = FALSE;

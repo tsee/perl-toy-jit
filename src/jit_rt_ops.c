@@ -1288,6 +1288,9 @@ jit_sv_bless(pTHX_ SV *rv, SV *class_sv, HV *hint_stash)
         }
     }
     sv_bless(rv, stash);
+    if (UNLIKELY(HvAMAGIC(stash))) {
+        (void)Gv_AMG(stash);
+    }
     return TRUE;
 }
 
@@ -1461,6 +1464,9 @@ bool
 jit_stash_allows_direct_deref(pTHX_ HV *stash, bool is_hv)
 {
     if (!stash) {
+        return TRUE;
+    }
+    if (!Gv_AMG(stash)) {
         return TRUE;
     }
     return gv_handler(stash, is_hv ? to_hv_amg : to_av_amg) == NULL;
