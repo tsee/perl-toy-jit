@@ -159,7 +159,7 @@ jobs:
     name: Linux x86_64 (PERL_RC_STACK + DEBUGGING)
     runs-on: ubuntu-latest
     env:
-      PERL_PREFIX: ${{ runner.temp }}/perl-5.44-rc-dbg
+      PERL_PREFIX: /home/runner/perl-5.44-rc-dbg
     steps:
       - uses: actions/checkout@v4
 
@@ -207,7 +207,7 @@ jobs:
     name: Linux x86_64 (AddressSanitizer)
     runs-on: ubuntu-latest
     env:
-      PERL_PREFIX: ${{ runner.temp }}/perl-5.44-asan
+      PERL_PREFIX: /home/runner/perl-5.44-asan
       ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
     steps:
       - uses: actions/checkout@v4
