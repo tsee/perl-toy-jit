@@ -231,13 +231,19 @@ ssub_emit_store_sv_fast(ir_ctx *ctx, ir_ref thx_ref, ir_ref dst_sv, ir_ref src_s
 
 static I32
 jit_stateful_leave_pad(pTHX_ CV *cv, PAD *old_comppad, SV **old_curpad, I32 old_depth,
-                       const PADOFFSET *locals, U16 num_locals)
+                       const PADOFFSET *locals, U16 num_locals, bool is_throw)
 {
-    SV **callee_pad = PL_curpad;
+    PADLIST *pl = CvPADLIST(cv);
+    I32 my_d = old_depth + 1;
+    PAD *my_pad = (pl && my_d >= 1 && my_d <= PadlistMAX(pl))
+                  ? PadlistARRAY(pl)[my_d] : NULL;
+    SV **callee_pad = my_pad ? PadARRAY(my_pad) : NULL;
     CvDEPTH(cv) = old_depth;
-    PL_comppad  = old_comppad;
-    PL_curpad   = old_curpad;
-    return jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals);
+    if (!is_throw || (my_pad && PL_comppad == my_pad)) {
+        PL_comppad = old_comppad;
+        PL_curpad  = old_curpad;
+    }
+    return callee_pad ? jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals) : 0;
 }
 
 static I32
@@ -1112,7 +1118,7 @@ ssub_emit_leave_pad_if_needed(ir_ctx *ctx, ir_ref thx_ref, CV *cv, bool has_loca
     }
     if (!has_locals) return;
     {
-        ir_ref args[7];
+        ir_ref args[8];
         ir_ref cjr;
         U32 n = 0;
 #ifdef MULTIPLICITY
@@ -1126,6 +1132,7 @@ ssub_emit_leave_pad_if_needed(ir_ctx *ctx, ir_ref thx_ref, CV *cv, bool has_loca
         args[n++] = ir_LOAD_I32(old_depth_slot);
         args[n++] = ir_CONST_ADDR(reg->stateful_locals);
         args[n++] = ir_CONST_U16(reg->num_stateful_locals);
+        args[n++] = ir_CONST_BOOL(check_exc ? 0 : 1);
         cjr = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_leave_pad), n, args);
         if (check_exc) {
             ir_ref if_exc = ir_IF(ir_NE(cjr, ir_CONST_I32(0)));
@@ -1686,7 +1693,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                         ssub_emit_restore_curpm_if_needed(ctx, thx_ref, has_match, saved_curpm_slot);
                     }
                     if (has_locals) {
-                        ir_ref la[7];
+                        ir_ref la[8];
                         ir_ref cjr, if_cjr;
                         U32 ln = 0;
 #ifdef MULTIPLICITY
@@ -1698,6 +1705,7 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot)
                         la[ln++] = ir_LOAD_I32(old_depth_slot);
                         la[ln++] = ir_CONST_ADDR(reg->stateful_locals);
                         la[ln++] = ir_CONST_U16(reg->num_stateful_locals);
+                        la[ln++] = ir_LT(rc, ir_CONST_I32(0));
                         cjr = ir_CALL_N(IR_I32, ir_CONST_ADDR(jit_stateful_leave_pad), ln, la);
                         if_cjr = ir_IF(ir_AND_B(ir_GT(rc, ir_CONST_I32(0)),
                                                 ir_NE(cjr, ir_CONST_I32(0))));

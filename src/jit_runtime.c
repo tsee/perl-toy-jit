@@ -2848,11 +2848,21 @@ jit_stateful_run_loop(pTHX_ JitStatefulLoopSite *site,
     g_stateful_frame = prev_sf;
     if (UNLIKELY(throw_jr != 0)) {
         if (!frame.pushed_sub_cx) {
-            SV **callee_pad = PL_curpad;
+            PADLIST *pl = CvPADLIST(cv);
+            I32 my_d = saved_depth + 1;
+            PAD *my_pad = (pl && my_d >= 1 && my_d <= PadlistMAX(pl))
+                          ? PadlistARRAY(pl)[my_d] : NULL;
+            SV **callee_pad = my_pad ? PadARRAY(my_pad) : NULL;
             CvDEPTH(cv) = saved_depth;
-            PL_comppad  = saved_comppad;
-            PL_curpad   = saved_curpad;
-            (void)jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals);
+            /* Restore PL_comppad/PL_curpad ONLY if dounwind() did not already
+             * unwind past our caller to an outer eval frame's pad. */
+            if (my_pad && PL_comppad == my_pad) {
+                PL_comppad = saved_comppad;
+                PL_curpad  = saved_curpad;
+            }
+            if (callee_pad) {
+                (void)jit_stateful_clear_locals(aTHX_ callee_pad, locals, num_locals);
+            }
         }
         PL_op = saved_op;
         jit_region_release_fast(aTHX_ lreg, TRUE);
@@ -2950,12 +2960,16 @@ jit_slot_call_loop_wrapper_slow(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv,
         g_loop_catch_throw = v_prev_catch;
     }
     else {
+        PADLIST *pl = CvPADLIST(v_cv);
+        PAD *my_pad = (pl && PadlistMAX(pl) >= 1) ? PadlistARRAY(pl)[1] : NULL;
         JMPENV_POP;
         g_loop_catch_throw = v_prev_catch;
         CvDEPTH(v_cv)      = 0;
         v_slot->in_call    = 0;
-        PL_comppad         = v_comppad;
-        PL_curpad          = v_curpad;
+        if (my_pad && PL_comppad == my_pad) {
+            PL_comppad     = v_comppad;
+            PL_curpad      = v_curpad;
+        }
         PL_op              = v_saved_op;
         g_stateful_frame   = v_saved_sf;
         jit_region_release_fast(aTHX_ v_reg, TRUE);
@@ -3002,11 +3016,15 @@ jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
 {
     if (next_op == JIT_LOOP_THROW_SENTINEL) {
         I32 jr            = g_pending_jmp_ret;
+        PADLIST *pl       = CvPADLIST(cv);
+        PAD *my_pad       = (pl && PadlistMAX(pl) >= 1) ? PadlistARRAY(pl)[1] : NULL;
         g_pending_jmp_ret = 0;
         CvDEPTH(cv)       = 0;
         slot->in_call     = 0;
-        PL_comppad        = saved_comppad;
-        PL_curpad         = saved_curpad;
+        if (my_pad && PL_comppad == my_pad) {
+            PL_comppad    = saved_comppad;
+            PL_curpad     = saved_curpad;
+        }
         PL_op             = saved_op;
         g_stateful_frame  = saved_sf;
         jit_region_release_fast(aTHX_ lreg, TRUE);
@@ -3079,11 +3097,15 @@ jit_slot_call_loop_wrapper(pTHX_ JitSubSlot *slot, JitRegion *lreg, CV *cv)
         }
         if (next_op == JIT_LOOP_THROW_SENTINEL) {
             I32 jr            = g_pending_jmp_ret;
+            PADLIST *pl       = CvPADLIST(cv);
+            PAD *my_pad       = (pl && PadlistMAX(pl) >= 1) ? PadlistARRAY(pl)[1] : NULL;
             g_pending_jmp_ret = 0;
             CvDEPTH(cv)       = 0;
             slot->in_call     = 0;
-            PL_comppad        = saved_comppad;
-            PL_curpad         = saved_curpad;
+            if (my_pad && PL_comppad == my_pad) {
+                PL_comppad    = saved_comppad;
+                PL_curpad     = saved_curpad;
+            }
             PL_op             = saved_op;
             g_stateful_frame  = saved_sf;
             jit_region_release_fast(aTHX_ lreg, TRUE);
