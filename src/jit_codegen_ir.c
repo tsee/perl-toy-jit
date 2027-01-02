@@ -1073,7 +1073,8 @@ jit_compile_entry(pTHX_ JitEntry *entry)
                 fn_has_mem_store = TRUE;
                 fn_has_mortals   = TRUE;
             }
-            if (op == JIR_ANONHASH || op == JIR_ANONLIST) {
+            if (op == JIR_ANONHASH || op == JIR_ANONLIST
+                || op == JIR_SV_BLESSED || op == JIR_SV_REFTYPE) {
                 fn_has_mortals = TRUE;
             }
             if ((((op == JIR_SV_STORE_IV || op == JIR_SV_STORE_NV) && fn.insns[iu].imm_u8 == 0)

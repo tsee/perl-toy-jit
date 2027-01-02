@@ -550,3 +550,132 @@ jit_sv_emit_store_sv_fast(ir_ctx *ctx, ir_ref thx_ref,
     ir_MERGE_2(e_fast, e_slow);
     return ir_PHI_2(IR_BOOL, ir_CONST_BOOL(1), v_slow);
 }
+
+ir_ref
+jit_sv_emit_isa(const JitSvEmit *e, ir_ref sv, ir_ref class_sv, ir_ref tmp_iv_slot)
+{
+    ir_ctx *ctx = e->ctx;
+    ir_ref thx_ref = e->thx_ref;
+    ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+    ir_ref if_gmg = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVs_GMG)), ir_CONST_U32(0)));
+    ir_ref if_rok, rv, rvf, if_obj, ok, if_fail;
+    ir_ref ends[3], vals[3];
+#ifndef MULTIPLICITY
+    (void)thx_ref;
+#endif
+    ir_IF_TRUE_cold(if_gmg);
+    e->emit_fail(ctx, e->fail_ctx);
+    ir_IF_FALSE(if_gmg);
+
+    if_rok = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVf_ROK)), ir_CONST_U32(0)));
+    ir_IF_FALSE(if_rok);
+    vals[0] = ir_CONST_BOOL(0);
+    ends[0] = ir_END();
+
+    ir_IF_TRUE(if_rok);
+    rv  = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
+    rvf = ir_LOAD_U32(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_FLAGS));
+    if_obj = ir_IF(ir_NE(ir_AND_U32(rvf, ir_CONST_U32(SVs_OBJECT)), ir_CONST_U32(0)));
+    ir_IF_FALSE(if_obj);
+    vals[1] = ir_CONST_BOOL(0);
+    ends[1] = ir_END();
+
+    ir_IF_TRUE(if_obj);
+#ifdef MULTIPLICITY
+    ok = ir_CALL_4(IR_BOOL, ir_CONST_ADDR(jit_sv_isa_check),
+                   thx_ref, sv, class_sv, tmp_iv_slot);
+#else
+    ok = ir_CALL_3(IR_BOOL, ir_CONST_ADDR(jit_sv_isa_check),
+                   sv, class_sv, tmp_iv_slot);
+#endif
+    if_fail = ir_IF(ir_EQ(ok, ir_CONST_BOOL(0)));
+    ir_IF_TRUE_cold(if_fail);
+    e->emit_fail(ctx, e->fail_ctx);
+    ir_IF_FALSE(if_fail);
+    vals[2] = ir_NE(ir_LOAD_I64(tmp_iv_slot), ir_CONST_I64(0));
+    ends[2] = ir_END();
+
+    ir_MERGE_N(3, ends);
+    return ir_PHI_N(IR_BOOL, 3, vals);
+}
+
+ir_ref
+jit_sv_emit_blessed(const JitSvEmit *e, ir_ref sv, ir_ref targ_sv)
+{
+    ir_ctx *ctx = e->ctx;
+    ir_ref thx_ref = e->thx_ref;
+    ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+    ir_ref if_gmg = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVs_GMG)), ir_CONST_U32(0)));
+    ir_ref if_rok, rv, rvf, if_obj, targ_arg;
+    ir_ref ends[3], vals[3];
+#ifndef MULTIPLICITY
+    (void)thx_ref;
+#endif
+    ir_IF_TRUE_cold(if_gmg);
+    e->emit_fail(ctx, e->fail_ctx);
+    ir_IF_FALSE(if_gmg);
+
+    if_rok = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVf_ROK)), ir_CONST_U32(0)));
+    ir_IF_FALSE(if_rok);
+    vals[0] = JIT_SV_PL_ADDR(thx_ref, sv_undef);
+    ends[0] = ir_END();
+
+    ir_IF_TRUE(if_rok);
+    rv  = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
+    rvf = ir_LOAD_U32(ir_ADD_OFFSET(rv, (intptr_t)JIT_OFF_SV_FLAGS));
+    if_obj = ir_IF(ir_NE(ir_AND_U32(rvf, ir_CONST_U32(SVs_OBJECT)), ir_CONST_U32(0)));
+    ir_IF_FALSE(if_obj);
+    vals[1] = JIT_SV_PL_ADDR(thx_ref, sv_undef);
+    ends[1] = ir_END();
+
+    ir_IF_TRUE(if_obj);
+    targ_arg = (targ_sv != IR_UNUSED) ? targ_sv : ir_CONST_ADDR(NULL);
+#ifdef MULTIPLICITY
+    vals[2] = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_sv_blessed_str),
+                        thx_ref, sv, targ_arg);
+#else
+    vals[2] = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_sv_blessed_str),
+                        sv, targ_arg);
+#endif
+    ends[2] = ir_END();
+
+    ir_MERGE_N(3, ends);
+    return ir_PHI_N(IR_ADDR, 3, vals);
+}
+
+ir_ref
+jit_sv_emit_reftype(const JitSvEmit *e, ir_ref sv, ir_ref targ_sv)
+{
+    ir_ctx *ctx = e->ctx;
+    ir_ref thx_ref = e->thx_ref;
+    ir_ref sf = ir_LOAD_U32(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_FLAGS));
+    ir_ref if_gmg = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVs_GMG)), ir_CONST_U32(0)));
+    ir_ref if_rok, rv, targ_arg;
+    ir_ref ends[2], vals[2];
+#ifndef MULTIPLICITY
+    (void)thx_ref;
+#endif
+    ir_IF_TRUE_cold(if_gmg);
+    e->emit_fail(ctx, e->fail_ctx);
+    ir_IF_FALSE(if_gmg);
+
+    if_rok = ir_IF(ir_NE(ir_AND_U32(sf, ir_CONST_U32(SVf_ROK)), ir_CONST_U32(0)));
+    ir_IF_FALSE(if_rok);
+    vals[0] = JIT_SV_PL_ADDR(thx_ref, sv_undef);
+    ends[0] = ir_END();
+
+    ir_IF_TRUE(if_rok);
+    rv = ir_LOAD_A(ir_ADD_OFFSET(sv, (intptr_t)JIT_OFF_SV_RV));
+    targ_arg = (targ_sv != IR_UNUSED) ? targ_sv : ir_CONST_ADDR(NULL);
+#ifdef MULTIPLICITY
+    vals[1] = ir_CALL_3(IR_ADDR, ir_CONST_ADDR(jit_sv_reftype_str),
+                        thx_ref, rv, targ_arg);
+#else
+    vals[1] = ir_CALL_2(IR_ADDR, ir_CONST_ADDR(jit_sv_reftype_str),
+                        rv, targ_arg);
+#endif
+    ends[1] = ir_END();
+
+    ir_MERGE_2(ends[0], ends[1]);
+    return ir_PHI_2(IR_ADDR, vals[0], vals[1]);
+}

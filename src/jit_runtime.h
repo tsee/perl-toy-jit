@@ -510,6 +510,9 @@ I32        jit_call_slot_narg_tail(pTHX_ JitPerlCallRuntime *site,
 bool       jit_sv_store_ret_arg_safe(pTHX_ SV *dst, const JitStatefulRet *ret, U8 idx);
 SV        *jit_stateful_arg_to_sv(pTHX_ const JitStatefulRet *ret, U8 idx);
 SV        *jit_sv_newmortal_iv(pTHX_ IV val);
+bool       jit_sv_isa_check(pTHX_ SV *sv, SV *class_sv, IV *out_bool);
+SV        *jit_sv_blessed_str(pTHX_ SV *sv, SV *targ);
+SV        *jit_sv_reftype_str(pTHX_ SV *rv, SV *targ);
 I32        jit_slot_loop_wrapper_finish_cold(pTHX_ JitSubSlot *slot, JitRegion *lreg,
                                              CV *cv, OP *next_op,
                                              PAD *saved_comppad, SV **saved_curpad,

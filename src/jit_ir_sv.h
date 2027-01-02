@@ -62,4 +62,10 @@ ir_ref jit_sv_emit_store_iv_fast(ir_ctx *ctx, ir_ref thx_ref,
 ir_ref jit_sv_emit_store_sv_fast(ir_ctx *ctx, ir_ref thx_ref,
                                  ir_ref dst_sv, ir_ref src_sv);
 
+/* Perl 5.44 type / OO predicate intrinsics: isa, blessed, reftype (M18c). */
+ir_ref jit_sv_emit_isa(const JitSvEmit *e, ir_ref sv, ir_ref class_sv,
+                       ir_ref tmp_iv_slot);
+ir_ref jit_sv_emit_blessed(const JitSvEmit *e, ir_ref sv, ir_ref targ_sv);
+ir_ref jit_sv_emit_reftype(const JitSvEmit *e, ir_ref sv, ir_ref targ_sv);
+
 #endif /* PERL_JIT_IR_SV_H */

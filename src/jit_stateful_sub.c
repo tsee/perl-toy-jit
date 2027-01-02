@@ -1107,6 +1107,14 @@ ssub_discover_from(pTHX_ SsubCtx *sc, OP *op, COP *cur_cop, U16 depth,
             }
             sc->ref_ops[sc->num_refs++] = op;
             break;
+        case OP_ISA:
+        case OP_BLESSED:
+        case OP_REFTYPE:
+            if ((op->op_flags & OPf_MOD) || !(op->op_flags & OPf_KIDS)
+                || (op->op_flags & OPf_WANT) != OPf_WANT_SCALAR) {
+                return FALSE;
+            }
+            break;
         case OP_MULTIPLY:
             if ((op->op_private & OPpTARGET_MY) || (op->op_flags & (OPf_MOD | OPf_STACKED))) {
                 return FALSE;
@@ -3289,6 +3297,105 @@ jit_compile_stateful_sub(pTHX_ JitSubSlot *slot, CV *sample_cv)
                 stk[sp - 1].is_lval    = FALSE;
                 stk[sp - 1].is_scratch = TRUE;
                 stk[sp - 1].is_const   = FALSE;
+                op = op->op_next;
+                break;
+            }
+
+            case OP_ISA: {
+                ir_ref bv;
+                if (sp < 2) goto compile_fail;
+                if (stk[sp - 2].type != JT_SV) {
+                    bv = ir_CONST_BOOL(0);
+                }
+                else {
+                    SsubSvFailCtx fc;
+                    JitSvEmit se;
+                    if (stk[sp - 1].type != JT_SV) goto compile_fail;
+                    fc.thx_ref          = thx_ref;
+                    fc.cv_ref           = cv_ref;
+                    fc.deopt_op         = op;
+                    fc.deopt_cop        = cur_cop;
+                    fc.has_locals       = has_locals;
+                    fc.old_comppad_slot = old_comppad_slot;
+                    fc.old_curpad_slot  = old_curpad_slot;
+                    fc.old_depth_slot   = old_depth_slot;
+                    fc.bdepth           = bdepth;
+                    fc.prologue_shifted = sc.prologue_shifted;
+                    fc.reg              = reg;
+                    fc.deopt_val_buf    = deopt_val_buf;
+                    fc.deopt_type_buf   = deopt_type_buf;
+                    fc.deopt_mark_buf   = deopt_mark_buf;
+                    fc.stk              = stk;
+                    fc.sp               = sp;
+                    fc.mark_base        = mark_base;
+                    fc.mark_sp          = mark_sp;
+                    fc.out_ret_ref      = out_ret_ref;
+                    se.ctx              = ctx;
+                    se.thx_ref          = thx_ref;
+                    se.emit_fail        = ssub_sv_fail;
+                    se.fail_ctx         = &fc;
+                    bv = jit_sv_emit_isa(&se, stk[sp - 2].ref, stk[sp - 1].ref, tmp_iv_slot);
+                }
+                sp -= 2;
+                stk[sp].ref        = bv;
+                stk[sp].type       = JT_BOOL;
+                stk[sp].is_lval    = FALSE;
+                stk[sp].is_outer   = FALSE;
+                stk[sp].is_scratch = FALSE;
+                stk[sp].is_const   = FALSE;
+                stk[sp].padix      = 0;
+                stk[sp].outer_sv   = NULL;
+                sp++;
+                op = op->op_next;
+                break;
+            }
+
+            case OP_BLESSED:
+            case OP_REFTYPE: {
+                if (sp < 1) goto compile_fail;
+                if (stk[sp - 1].type != JT_SV) {
+                    stk[sp - 1].ref = SSUB_PL_ADDR(thx_ref, sv_undef);
+                }
+                else {
+                    SsubSvFailCtx fc;
+                    JitSvEmit se;
+                    fc.thx_ref          = thx_ref;
+                    fc.cv_ref           = cv_ref;
+                    fc.deopt_op         = op;
+                    fc.deopt_cop        = cur_cop;
+                    fc.has_locals       = has_locals;
+                    fc.old_comppad_slot = old_comppad_slot;
+                    fc.old_curpad_slot  = old_curpad_slot;
+                    fc.old_depth_slot   = old_depth_slot;
+                    fc.bdepth           = bdepth;
+                    fc.prologue_shifted = sc.prologue_shifted;
+                    fc.reg              = reg;
+                    fc.deopt_val_buf    = deopt_val_buf;
+                    fc.deopt_type_buf   = deopt_type_buf;
+                    fc.deopt_mark_buf   = deopt_mark_buf;
+                    fc.stk              = stk;
+                    fc.sp               = sp;
+                    fc.mark_base        = mark_base;
+                    fc.mark_sp          = mark_sp;
+                    fc.out_ret_ref      = out_ret_ref;
+                    se.ctx              = ctx;
+                    se.thx_ref          = thx_ref;
+                    se.emit_fail        = ssub_sv_fail;
+                    se.fail_ctx         = &fc;
+                    if (op->op_type == OP_BLESSED) {
+                        stk[sp - 1].ref = jit_sv_emit_blessed(&se, stk[sp - 1].ref, IR_UNUSED);
+                    }
+                    else {
+                        stk[sp - 1].ref = jit_sv_emit_reftype(&se, stk[sp - 1].ref, IR_UNUSED);
+                    }
+                }
+                stk[sp - 1].type       = JT_SV;
+                stk[sp - 1].is_lval    = FALSE;
+                stk[sp - 1].is_outer   = FALSE;
+                stk[sp - 1].is_scratch = FALSE;
+                stk[sp - 1].is_const   = FALSE;
+                stk[sp - 1].padix      = 0;
+                stk[sp - 1].outer_sv   = NULL;
                 op = op->op_next;
                 break;
             }

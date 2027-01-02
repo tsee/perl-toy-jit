@@ -1879,6 +1879,28 @@ jit_cg_emit_ins(JitCgCtx *cg, U16 b_idx, const JitBlock *bb,
                 break;
             }
 
+            case JIR_SV_ISA: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                val_map[cur] = jit_sv_emit_isa(&se, val_map[ins->op1],
+                                               val_map[ins->op2], scratch_iv_slot);
+                break;
+            }
+
+            case JIR_SV_BLESSED: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                val_map[cur] = jit_sv_emit_blessed(&se, val_map[ins->op1], IR_UNUSED);
+                break;
+            }
+
+            case JIR_SV_REFTYPE: {
+                CgSvFailCtx fc;
+                JitSvEmit se = cg_sv_emitter(cg, &fc, (U16)ins->snap_id);
+                val_map[cur] = jit_sv_emit_reftype(&se, val_map[ins->op1], IR_UNUSED);
+                break;
+            }
+
             case JIR_SV_SELECT_DEFINED: {
                 ir_ref lhs = val_map[ins->op1];
                 ir_ref rhs = val_map[ins->op2];

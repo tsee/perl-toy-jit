@@ -601,7 +601,9 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             I32 v;
             bool is_dref = (op->op_next != NULL
                             && (op->op_next->op_type == OP_RV2AV
-                                || op->op_next->op_type == OP_RV2HV));
+                                || op->op_next->op_type == OP_RV2HV
+                                || op->op_next->op_type == OP_BLESSED
+                                || op->op_next->op_type == OP_REFTYPE));
             if ((op->op_private & (OPpPAD_STATE | OPpLVAL_INTRO)) || op->op_targ == 0) {
                 return FALSE;
             }
@@ -621,7 +623,8 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
                     || nt == OP_SEQ || nt == OP_SNE || nt == OP_SLT
                     || nt == OP_SLE || nt == OP_SGT || nt == OP_SGE
                     || nt == OP_TRANS || nt == OP_TRANSR || nt == OP_SUBST
-                    || nt == OP_RV2AV || nt == OP_RV2HV) {
+                    || nt == OP_RV2AV || nt == OP_RV2HV
+                    || nt == OP_ISA || nt == OP_BLESSED || nt == OP_REFTYPE) {
                     sc->vars[v].must_be_sv = TRUE;
                 }
             }
@@ -959,6 +962,22 @@ sub_discover_and_validate(pTHX_ SubCtx *sc)
             if (!(op->op_private & OPpTRUEBOOL)) {
                 sc->has_scratch_sv = TRUE;
             }
+            break;
+        case OP_ISA:
+            if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || !(op->op_flags & OPf_KIDS)
+                || (op->op_flags & OPf_MOD)) {
+                return FALSE;
+            }
+            break;
+        case OP_BLESSED:
+        case OP_REFTYPE:
+            if ((op->op_flags & OPf_WANT) != OPf_WANT_SCALAR
+                || !(op->op_flags & OPf_KIDS)
+                || (op->op_flags & OPf_MOD)) {
+                return FALSE;
+            }
+            sc->has_scratch_sv = TRUE;
             break;
         case OP_LENGTH:
         case OP_ORD:
@@ -1650,6 +1669,21 @@ sub_infer_types(pTHX_ SubCtx *sc, const U16 *rpo_rev, U16 rpo_cnt)
                 case OP_REF:
                     if (tsp >= 1) {
                         tstk[tsp - 1] = (op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_SV;
+                        lval_v[tsp - 1] = -1;
+                    }
+                    break;
+                case OP_ISA:
+                    if (tsp >= 2) {
+                        tsp -= 2;
+                        tstk[tsp] = JT_BOOL;
+                        lval_v[tsp] = -1;
+                        tsp++;
+                    }
+                    break;
+                case OP_BLESSED:
+                case OP_REFTYPE:
+                    if (tsp >= 1) {
+                        tstk[tsp - 1] = JT_SV;
                         lval_v[tsp - 1] = -1;
                     }
                     break;
@@ -3620,6 +3654,55 @@ sub_compile_inner(pTHX_ SubCtx *sc, JitRegion *reg, const U16 *rpo_rev, U16 rpo_
                 break;
             }
 
+            case OP_ISA: {
+                ir_ref bv;
+                if (sp < 2) { ir_free(ctx); return NULL; }
+                if (stk[sp - 2].type != JT_SV) {
+                    bv = ir_CONST_BOOL(0);
+                }
+                else {
+                    JitSvEmit se;
+                    if (stk[sp - 1].type != JT_SV) { ir_free(ctx); return NULL; }
+                    se = sub_sv_emitter(ctx, thx_ref);
+                    bv = jit_sv_emit_isa(&se, stk[sp - 2].ref, stk[sp - 1].ref, scratch_slot);
+                }
+                sp -= 2;
+                stk[sp].ref      = bv;
+                stk[sp].type     = JT_BOOL;
+                stk[sp].is_lval  = FALSE;
+                stk[sp].lval_var = -1;
+                sp++;
+                break;
+            }
+
+            case OP_BLESSED:
+            case OP_REFTYPE: {
+                SV *targ_sv;
+                if (sp < 1 || !reg->pinned_svs || pin_cursor >= reg->num_pinned_svs) {
+                    ir_free(ctx);
+                    return NULL;
+                }
+                targ_sv = reg->pinned_svs[pin_cursor++];
+                if (stk[sp - 1].type == JT_SV) {
+                    JitSvEmit se = sub_sv_emitter(ctx, thx_ref);
+                    if (t == OP_BLESSED) {
+                        stk[sp - 1].ref = jit_sv_emit_blessed(&se, stk[sp - 1].ref,
+                                                              ir_CONST_ADDR(targ_sv));
+                    }
+                    else {
+                        stk[sp - 1].ref = jit_sv_emit_reftype(&se, stk[sp - 1].ref,
+                                                              ir_CONST_ADDR(targ_sv));
+                    }
+                }
+                else {
+                    stk[sp - 1].ref = JIT_SUB_PL_ADDR(thx_ref, sv_undef);
+                }
+                stk[sp - 1].type     = JT_SV;
+                stk[sp - 1].is_lval  = FALSE;
+                stk[sp - 1].lval_var = -1;
+                break;
+            }
+
             case OP_LENGTH:
             case OP_ORD: {
                 void *helper = (t == OP_LENGTH) ? (void *)jit_sv_length : (void *)jit_sv_ord;
@@ -4206,7 +4289,8 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
         for (oi = 0; oi < sc.num_ops; oi++) {
             OPCODE ot = sc.ops[oi]->op_type;
             if (ot == OP_UC || ot == OP_LC || ot == OP_SUBSTR || ot == OP_SUBSTR_LEFT
-                || (ot == OP_REF && !(sc.ops[oi]->op_private & OPpTRUEBOOL))) {
+                || (ot == OP_REF && !(sc.ops[oi]->op_private & OPpTRUEBOOL))
+                || ot == OP_BLESSED || ot == OP_REFTYPE) {
                 n_pin++;
             }
         }
@@ -4227,7 +4311,8 @@ jit_compile_sub_entry(pTHX_ JitEntry *entry)
             for (oi = 0; oi < sc.num_ops; oi++) {
                 OPCODE ot = sc.ops[oi]->op_type;
                 if (ot == OP_UC || ot == OP_LC || ot == OP_SUBSTR || ot == OP_SUBSTR_LEFT
-                    || (ot == OP_REF && !(sc.ops[oi]->op_private & OPpTRUEBOOL))) {
+                    || (ot == OP_REF && !(sc.ops[oi]->op_private & OPpTRUEBOOL))
+                    || ot == OP_BLESSED || ot == OP_REFTYPE) {
                     reg->pinned_svs[pi++] = newSV(0);
                 }
             }

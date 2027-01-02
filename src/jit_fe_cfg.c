@@ -808,7 +808,9 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
                                                 || op->op_next->op_next->op_type == OP_SHIFT))))))
                            || (op->op_next->op_type == OP_RV2HV
                                && (op->op_next->op_flags & OPf_REF)
-                               && !(op->op_next->op_flags & OPf_MOD))));
+                               && !(op->op_next->op_flags & OPf_MOD))
+                           || op->op_next->op_type == OP_BLESSED
+                           || op->op_next->op_type == OP_REFTYPE));
         if (!is_dref_arg
             && (fe->fn->kind == JIT_LOOP_PATTERN_A || fe->fn->kind == JIT_LOOP_PATTERN_B
                 || fe->fn->kind == JIT_LOOP_PATTERN_LIST)
@@ -1081,6 +1083,13 @@ fe_is_whitelisted_op(pTHX_ FeCtx *fe, OP *op)
             && (op->op_flags & OPf_KIDS)
             && !(op->op_flags & OPf_MOD)
             && ((op->op_private & OPpTRUEBOOL) || op->op_targ != 0);
+
+    case OP_ISA:
+    case OP_BLESSED:
+    case OP_REFTYPE:
+        return (op->op_flags & OPf_WANT) == OPf_WANT_SCALAR
+            && (op->op_flags & OPf_KIDS)
+            && !(op->op_flags & OPf_MOD);
 
     case OP_DOR: {
         OP *rhs = cLOGOPx(op)->op_other;
@@ -2527,6 +2536,23 @@ fe_infer_types(pTHX_ FeCtx *fe, const U16 *rpo_rev, U16 rpo_cnt)
             case OP_REF:
                 if (tsp >= 1) {
                     tstk[tsp - 1] = (op->op_private & OPpTRUEBOOL) ? JT_BOOL : JT_SV;
+                    lval_pad[tsp - 1] = 0;
+                }
+                break;
+
+            case OP_ISA:
+                if (tsp >= 2) {
+                    tsp -= 2;
+                    tstk[tsp] = JT_BOOL;
+                    lval_pad[tsp] = 0;
+                    tsp++;
+                }
+                break;
+
+            case OP_BLESSED:
+            case OP_REFTYPE:
+                if (tsp >= 1) {
+                    tstk[tsp - 1] = JT_SV;
                     lval_pad[tsp - 1] = 0;
                 }
                 break;

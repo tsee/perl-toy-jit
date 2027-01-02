@@ -516,6 +516,92 @@ jit_sv_newmortal_iv(pTHX_ IV val)
 }
 
 bool
+jit_sv_isa_check(pTHX_ SV *sv, SV *class_sv, IV *out_bool)
+{
+    SV *rv;
+    HV *stash;
+    GV *isa_gv;
+    GV *u_isa_gv;
+    if (!sv || !class_sv || !out_bool || SvGMAGICAL(sv) || SvGMAGICAL(class_sv)
+        || !SvOK(class_sv) || SvROK(class_sv) || !SvPOK(class_sv)) {
+        return FALSE;
+    }
+    if (!SvROK(sv) || !(rv = SvRV(sv)) || !SvOBJECT(rv)) {
+        *out_bool = 0;
+        return TRUE;
+    }
+    stash = SvSTASH(rv);
+    if (!stash) {
+        *out_bool = 0;
+        return TRUE;
+    }
+    /* Guard against custom ->isa() overrides: only inline standard UNIVERSAL::isa */
+    isa_gv   = gv_fetchmethod_pvn_flags(stash, "isa", 3, 0);
+    u_isa_gv = gv_fetchpvs("UNIVERSAL::isa", 0, SVt_PVCV);
+    if (isa_gv && isGV_with_GP(isa_gv) && GvCV(isa_gv)) {
+        if (!u_isa_gv || !isGV_with_GP(u_isa_gv) || GvCV(isa_gv) != GvCV(u_isa_gv)) {
+            return FALSE;
+        }
+    }
+    /* Fast exact-class match before full MRO linear_isa check */
+    {
+        HEK *hek = HvNAME_HEK(stash);
+        if (hek
+            && SvCUR(class_sv) == (STRLEN)HEK_LEN(hek)
+            && (SvUTF8(class_sv) ? 1 : 0) == (HEK_UTF8(hek) ? 1 : 0)
+            && memcmp(SvPVX_const(class_sv), HEK_KEY(hek), SvCUR(class_sv)) == 0) {
+            *out_bool = 1;
+            return TRUE;
+        }
+    }
+    *out_bool = sv_derived_from_sv(sv, class_sv, 0) ? 1 : 0;
+    return TRUE;
+}
+
+SV *
+jit_sv_blessed_str(pTHX_ SV *sv, SV *targ)
+{
+    SV *rv;
+    HV *stash;
+    HEK *hek;
+    if (!sv || !SvROK(sv) || !(rv = SvRV(sv)) || !SvOBJECT(rv)) {
+        return &PL_sv_undef;
+    }
+    stash = SvSTASH(rv);
+    hek   = stash ? HvNAME_HEK(stash) : NULL;
+    if (!hek) {
+        return &PL_sv_undef;
+    }
+    if (targ) {
+        sv_setpvn(targ, HEK_KEY(hek), HEK_LEN(hek));
+        if (HEK_UTF8(hek)) SvUTF8_on(targ);
+        else SvUTF8_off(targ);
+        return targ;
+    }
+    return newSVpvn_flags(HEK_KEY(hek), HEK_LEN(hek),
+                          SVs_TEMP | (HEK_UTF8(hek) ? SVf_UTF8 : 0));
+}
+
+SV *
+jit_sv_reftype_str(pTHX_ SV *rv, SV *targ)
+{
+    const char *rt;
+    if (!rv) {
+        return &PL_sv_undef;
+    }
+    rt = sv_reftype(rv, 0);
+    if (!rt) {
+        return &PL_sv_undef;
+    }
+    if (targ) {
+        sv_setpv(targ, rt);
+        SvUTF8_off(targ);
+        return targ;
+    }
+    return newSVpvn_flags(rt, strlen(rt), SVs_TEMP);
+}
+
+bool
 jit_sv_set_undef_safe(pTHX_ SV *dst)
 {
     if (!dst || dst == &PL_sv_undef || SvREADONLY(dst)

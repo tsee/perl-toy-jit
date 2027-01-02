@@ -191,6 +191,11 @@ typedef enum {
     JIR_ANONLIST,
     JIR_BLESS,
 
+    /* M18c Perl 5.44 isa, blessed, and reftype intrinsics */
+    JIR_SV_ISA,
+    JIR_SV_BLESSED,
+    JIR_SV_REFTYPE,
+
     /* Terminators */
     JIR_JMP,
     JIR_BR,

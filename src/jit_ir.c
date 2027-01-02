@@ -795,6 +795,20 @@ jit_ir_verify(const JitFunc *fn)
                     return FALSE;
                 }
                 break;
+            case JIR_SV_ISA:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)
+                    || !jit_ir_valid_val(fn, ins->op2, JT_SV)) {
+                    return FALSE;
+                }
+                break;
+            case JIR_SV_BLESSED:
+            case JIR_SV_REFTYPE:
+                if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
+                    || !jit_ir_valid_val(fn, ins->op1, JT_SV)) {
+                    return FALSE;
+                }
+                break;
             case JIR_SV_SELECT_DEFINED:
                 if (ins->snap_id < 0 || ins->snap_id >= fn->num_snaps
                     || !jit_ir_valid_val(fn, ins->op1, JT_SV)
@@ -1012,6 +1026,11 @@ jit_ir_op_effects(JitIrOp op)
     case JIR_SV_REF_STR:
         return JIT_EFF_MAY_MUTATE_SV;
 
+    case JIR_SV_ISA:
+    case JIR_SV_BLESSED:
+    case JIR_SV_REFTYPE:
+        return JIT_EFF_NONE;
+
     case JIR_SV_TRANS:
     case JIR_SV_SUBST:
         return JIT_EFF_MAY_CROAK | JIT_EFF_MAY_MUTATE_SV;
@@ -1136,6 +1155,9 @@ jit_ir_op_name(JitIrOp op)
     case JIR_HV_DELETE_CONST:    return "hv_delete_const";
     case JIR_HV_DELETE_DYN:      return "hv_delete_dyn";
     case JIR_SV_REF_STR:         return "sv_ref_str";
+    case JIR_SV_ISA:             return "sv_isa";
+    case JIR_SV_BLESSED:         return "sv_blessed";
+    case JIR_SV_REFTYPE:         return "sv_reftype";
     case JIR_SV_SELECT_DEFINED:  return "sv_select_defined";
     case JIR_SELECT_DEFINED_IV:  return "select_defined_iv";
     case JIR_SELECT_DEFINED_NV:  return "select_defined_nv";
